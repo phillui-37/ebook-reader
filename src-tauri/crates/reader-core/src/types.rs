@@ -1,0 +1,475 @@
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+pub enum WorkStatus {
+    #[default]
+    #[serde(rename = "unread")]
+    Unread,
+    #[serde(rename = "reading")]
+    Reading,
+    #[serde(rename = "read")]
+    Read,
+}
+
+impl WorkStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unread => "unread",
+            Self::Reading => "reading",
+            Self::Read => "read",
+        }
+    }
+}
+
+impl fmt::Display for WorkStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WorkStatus {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "unread" => Ok(Self::Unread),
+            "reading" => Ok(Self::Reading),
+            "read" => Ok(Self::Read),
+            other => Err(CoreError::InvalidEnumValue {
+                kind: "WorkStatus",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ReadingDirection {
+    #[serde(rename = "auto")]
+    Auto,
+    #[default]
+    #[serde(rename = "vertical-rl")]
+    VerticalRl,
+    #[serde(rename = "horizontal-tb")]
+    HorizontalTb,
+}
+
+impl ReadingDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::VerticalRl => "vertical-rl",
+            Self::HorizontalTb => "horizontal-tb",
+        }
+    }
+}
+
+impl fmt::Display for ReadingDirection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ReadingDirection {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "vertical-rl" => Ok(Self::VerticalRl),
+            "horizontal-tb" => Ok(Self::HorizontalTb),
+            other => Err(CoreError::InvalidEnumValue {
+                kind: "ReadingDirection",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SpreadMode {
+    #[serde(rename = "paired")]
+    Paired,
+    #[serde(rename = "single")]
+    Single,
+    #[default]
+    #[serde(rename = "unknown")]
+    Unknown,
+}
+
+impl SpreadMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Paired => "paired",
+            Self::Single => "single",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for SpreadMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SpreadMode {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "paired" => Ok(Self::Paired),
+            "single" => Ok(Self::Single),
+            "unknown" => Ok(Self::Unknown),
+            other => Err(CoreError::InvalidEnumValue {
+                kind: "SpreadMode",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum CheckStatus {
+    #[default]
+    #[serde(rename = "untested")]
+    Untested,
+    #[serde(rename = "pass")]
+    Pass,
+    #[serde(rename = "partial")]
+    Partial,
+    #[serde(rename = "fail")]
+    Fail,
+}
+
+impl CheckStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Untested => "untested",
+            Self::Pass => "pass",
+            Self::Partial => "partial",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+impl fmt::Display for CheckStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CheckStatus {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "untested" => Ok(Self::Untested),
+            "pass" => Ok(Self::Pass),
+            "partial" => Ok(Self::Partial),
+            "fail" => Ok(Self::Fail),
+            other => Err(CoreError::InvalidEnumValue {
+                kind: "CheckStatus",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Stage1Capability {
+    #[serde(rename = "login")]
+    Login,
+    #[serde(rename = "session_persist")]
+    SessionPersist,
+    #[serde(rename = "open_book")]
+    OpenBook,
+    #[serde(rename = "extract_metadata")]
+    ExtractMetadata,
+    #[serde(rename = "read_position")]
+    ReadPosition,
+    #[serde(rename = "restore_position")]
+    RestorePosition,
+}
+
+impl Stage1Capability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Login => "login",
+            Self::SessionPersist => "session_persist",
+            Self::OpenBook => "open_book",
+            Self::ExtractMetadata => "extract_metadata",
+            Self::ReadPosition => "read_position",
+            Self::RestorePosition => "restore_position",
+        }
+    }
+}
+
+impl fmt::Display for Stage1Capability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Stage1Capability {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "login" => Ok(Self::Login),
+            "session_persist" => Ok(Self::SessionPersist),
+            "open_book" => Ok(Self::OpenBook),
+            "extract_metadata" => Ok(Self::ExtractMetadata),
+            "read_position" => Ok(Self::ReadPosition),
+            "restore_position" => Ok(Self::RestorePosition),
+            other => Err(CoreError::InvalidEnumValue {
+                kind: "Stage1Capability",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum PositionPrecision {
+    #[serde(rename = "first-line")]
+    FirstLine,
+    #[serde(rename = "kindle-location")]
+    KindleLocation,
+    #[default]
+    #[serde(rename = "chapter-only")]
+    ChapterOnly,
+    #[serde(rename = "manual-location")]
+    ManualLocation,
+}
+
+impl PositionPrecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FirstLine => "first-line",
+            Self::KindleLocation => "kindle-location",
+            Self::ChapterOnly => "chapter-only",
+            Self::ManualLocation => "manual-location",
+        }
+    }
+}
+
+impl fmt::Display for PositionPrecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PositionPrecision {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "first-line" => Ok(Self::FirstLine),
+            "kindle-location" => Ok(Self::KindleLocation),
+            "chapter-only" => Ok(Self::ChapterOnly),
+            "manual-location" => Ok(Self::ManualLocation),
+            other => Err(CoreError::InvalidEnumValue {
+                kind: "PositionPrecision",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SourceRelation {
+    #[default]
+    #[serde(rename = "separate")]
+    Separate,
+    #[serde(rename = "same-edition")]
+    SameEdition,
+    #[serde(rename = "translation")]
+    Translation,
+}
+
+impl SourceRelation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Separate => "separate",
+            Self::SameEdition => "same-edition",
+            Self::Translation => "translation",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RestoreMethod {
+    #[serde(rename = "first-line-dom")]
+    FirstLineDom,
+    #[serde(rename = "kindle-goto")]
+    KindleGoto,
+    #[serde(rename = "url-only")]
+    UrlOnly,
+    #[serde(rename = "manual-prompt")]
+    ManualPrompt,
+}
+
+impl RestoreMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FirstLineDom => "first-line-dom",
+            Self::KindleGoto => "kindle-goto",
+            Self::UrlOnly => "url-only",
+            Self::ManualPrompt => "manual-prompt",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcePosition {
+    #[serde(default)]
+    pub chapter_id: Option<String>,
+    #[serde(default)]
+    pub chapter_title: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub paragraph_index: Option<u32>,
+    #[serde(default)]
+    pub char_offset: Option<u32>,
+    #[serde(default)]
+    pub first_line_snippet: Option<String>,
+    #[serde(default)]
+    pub kindle_location: Option<String>,
+    pub precision: PositionPrecision,
+    pub direction: ReadingDirection,
+    pub spread_mode: SpreadMode,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRecord {
+    pub source_id: String,
+    pub edition_id: String,
+    pub work_id: String,
+    pub provider_id: String,
+    pub identity_key: String,
+    pub title: String,
+    pub author: String,
+    pub url: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    pub direction_pref: ReadingDirection,
+    #[serde(default)]
+    pub position: Option<SourcePosition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditionSummary {
+    pub edition_id: String,
+    pub work_id: String,
+    pub label: String,
+    pub sources: Vec<SourceRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkSummary {
+    pub work_id: String,
+    pub title: String,
+    pub author: String,
+    pub status: WorkStatus,
+    pub editions: Vec<EditionSummary>,
+    #[serde(default)]
+    pub last_read_source_id: Option<String>,
+    #[serde(default)]
+    pub last_read_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub hosts: Vec<String>,
+    pub raw_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stage1CheckRecord {
+    pub platform: String,
+    pub provider_id: String,
+    pub capability: Stage1Capability,
+    pub status: CheckStatus,
+    pub notes: String,
+    pub observed_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapState {
+    pub platform: String,
+    pub arch: String,
+    pub portable: bool,
+    pub data_dir: String,
+    pub works: Vec<WorkSummary>,
+    pub profiles: Vec<SiteProfileSummary>,
+    #[serde(rename = "stage1Checks")]
+    pub stage1_checks: Vec<Stage1CheckRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeResult {
+    pub url: String,
+    pub page_title: String,
+    #[serde(default)]
+    pub matched_page_id: Option<String>,
+    #[serde(default)]
+    pub restricted_message: Option<String>,
+    #[serde(default)]
+    pub identity_key: Option<String>,
+    #[serde(default)]
+    pub work_id_from_site: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    pub position: SourcePosition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertSourceInput {
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub target_work_id: Option<String>,
+    #[serde(default)]
+    pub relation: Option<SourceRelation>,
+    pub provider_id: String,
+    pub identity_key: String,
+    pub title: String,
+    pub author: String,
+    pub url: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub direction_pref: Option<ReadingDirection>,
+    #[serde(default)]
+    pub position: Option<SourcePosition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreOutcome {
+    pub restored: bool,
+    pub method: RestoreMethod,
+    pub target_url: String,
+    pub detail: String,
+}
