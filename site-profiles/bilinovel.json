@@ -1,0 +1,208 @@
+{
+  "schemaVersion": 1,
+  "version": 3,
+  "id": "bilinovel",
+  "name": "Bilinovel",
+  "enabled": true,
+  "categories": [
+    "ebook"
+  ],
+  "hosts": [
+    "www.bilinovel.net",
+    "m.bilinovel.com"
+  ],
+  "maxPages": 20,
+  "pages": [
+    {
+      "id": "detail",
+      "pattern": "/novel/(?<workId>\\d+)\\.html",
+      "support": "verified",
+      "fields": {
+        "productId": {
+          "method": "url",
+          "pattern": "/novel/(?<id>\\d+)",
+          "capture": "id"
+        },
+        "title": {
+          "method": "css",
+          "selector": "h1.book-title",
+          "transforms": [
+            {
+              "transform": "trim"
+            }
+          ],
+          "required": true
+        },
+        "author": {
+          "method": "css",
+          "selector": "span.authorname",
+          "transforms": [
+            {
+              "transform": "trim"
+            }
+          ]
+        },
+        "introduction": {
+          "method": "css",
+          "selector": "#bookSummary",
+          "transforms": [
+            {
+              "transform": "trim"
+            }
+          ]
+        },
+        "aliases": {
+          "method": "css",
+          "selector": "span.bkname-body",
+          "transforms": [
+            {
+              "transform": "trim"
+            },
+            {
+              "transform": "split",
+              "separator": "\uff5c"
+            }
+          ]
+        },
+        "tags": {
+          "method": "css",
+          "selector": "span.tag-small-group a",
+          "transforms": [
+            {
+              "transform": "trim"
+            }
+          ],
+          "many": true
+        }
+      },
+      "reason": "Local fixtures and the visible macOS client passed on 2026-10-19 using book 9. Other platforms remain unverified."
+    },
+    {
+      "id": "catalog",
+      "pattern": "/novel/(?<workId>\\d+)/catalog",
+      "support": "verified",
+      "fields": {
+        "title": {
+          "method": "css",
+          "selector": "h1.book-title",
+          "transforms": [
+            {
+              "transform": "trim"
+            }
+          ]
+        }
+      },
+      "records": [
+        {
+          "name": "volumes",
+          "selector": ".catalog-volume",
+          "fields": {
+            "title": {
+              "method": "css",
+              "selector": ".chapter-bar h3",
+              "transforms": [
+                {
+                  "transform": "trim"
+                }
+              ]
+            },
+            "url": {
+              "method": "css",
+              "selector": ".chapter-bar a",
+              "transforms": [
+                {
+                  "transform": "resolveUrl"
+                }
+              ],
+              "attribute": "href"
+            }
+          },
+          "records": [
+            {
+              "name": "chapters",
+              "selector": "li.jsChapter a",
+              "fields": {
+                "title": {
+                  "method": "css",
+                  "selector": "span",
+                  "transforms": [
+                    {
+                      "transform": "trim"
+                    }
+                  ]
+                },
+                "url": {
+                  "method": "css",
+                  "selector": ":scope",
+                  "attribute": "href",
+                  "transforms": [
+                    {
+                      "transform": "resolveUrl"
+                    }
+                  ]
+                },
+                "id": {
+                  "method": "css",
+                  "selector": ":scope",
+                  "attribute": "href",
+                  "transforms": [
+                    {
+                      "transform": "replace",
+                      "pattern": "^.*/(\\d+)\\.html.*$",
+                      "value": "$1"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "catalogOrder": "oldest-first",
+      "reason": "Local fixtures and the visible macOS client passed on 2026-10-19 using book 9. Other platforms remain unverified."
+    },
+    {
+      "id": "chapter",
+      "pattern": "/novel/(?<workId>\\d+)/(?<chapterId>\\d+)\\.html",
+      "support": "verified",
+      "fields": {
+        "workId": {
+          "method": "url",
+          "pattern": "/novel/(?<id>\\d+)",
+          "capture": "id"
+        },
+        "chapterId": {
+          "method": "url",
+          "pattern": "/(?<id>\\d+)\\.html",
+          "capture": "id"
+        },
+        "title": {
+          "method": "css",
+          "selector": "#atitle",
+          "required": true,
+          "transforms": [
+            {
+              "transform": "trim"
+            }
+          ]
+        }
+      },
+      "conditions": [
+        {
+          "selector": "body",
+          "pattern": "\u6c92\u6709\u53ef\u95b1\u8b80\u7684\u7ae0\u7bc0|\u9700\u8981\u8db3\u5920\u7684\u6b0a\u9650",
+          "status": "restricted",
+          "message": "The current account cannot read this chapter."
+        }
+      ],
+      "steps": [
+        {
+          "op": "wait",
+          "selector": "#acontent p, #acontent img",
+          "timeoutMs": 10000
+        }
+      ],
+      "reason": "Local fixtures and the visible Android client passed on 2026-10-19 using public chapter 2041 of book 9. Restricted chapters, login, and other platforms remain unverified."
+    }
+  ]
+}
