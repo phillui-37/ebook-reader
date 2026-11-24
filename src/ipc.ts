@@ -2,7 +2,7 @@
 // (docs/stage1-contract.md §3). Inside the Tauri runtime every call goes to the real host;
 // the in-memory mock is used ONLY when `__TAURI_INTERNALS__` is absent (vite dev / preview).
 
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, addPluginListener } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   BootstrapState,
@@ -100,7 +100,23 @@ export async function onExternalReaderNavigated(
   cb: (payload: ExternalReaderNavigatedPayload) => void,
 ): Promise<() => void> {
   if (isTauri) {
-    return listen<ExternalReaderNavigatedPayload>(EXTERNAL_READER_NAVIGATED, (event) => cb(event.payload));
+    const unlistenDesktop = await listen<ExternalReaderNavigatedPayload>(EXTERNAL_READER_NAVIGATED, (event) =>
+      cb(event.payload),
+    );
+    let pluginListener: { unregister: () => Promise<void> } | null = null;
+    try {
+      pluginListener = await addPluginListener<ExternalReaderNavigatedPayload>(
+        "external-webview",
+        EXTERNAL_READER_NAVIGATED,
+        (payload) => cb(payload),
+      );
+    } catch {
+      // Desktop uses host event emission directly; mobile plugin listener is Android-only.
+    }
+    return () => {
+      unlistenDesktop();
+      void pluginListener?.unregister();
+    };
   }
   await loadMock();
   return mockListen!(cb);

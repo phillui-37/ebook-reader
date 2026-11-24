@@ -8,14 +8,16 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "package:win-portable": "node scripts/package-win-portable.mjs",
+    "package:android-apk": "node scripts/build-android-apk.mjs"
   },
   "dependencies": {
     "@fontsource/noto-sans-jp": "^5.3.1",
     "@fontsource/noto-sans-tc": "^5.3.1",
     "@fontsource/noto-serif-jp": "^5.3.1",
     "@fontsource/noto-serif-tc": "^5.3.1",
-    "@tauri-apps/api": "^2.0.0"
+    "@tauri-apps/api": "^2.12.5"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.6",

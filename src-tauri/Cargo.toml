@@ -1,7 +1,7 @@
 [package]
 name = "yean-reader"
 version = "0.1.0"
-description = "頁岸閱讀器 (Yean Reader) - Stage 1 Tauri 2 WebView spike"
+description = "Yean Reader - Cross-platform e-book and web reader"
 edition = "2021"
 rust-version = "1.90"
 publish = false
@@ -24,4 +24,5 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
 base64 = "0.22"
+reader_core = { path = "crates/reader-core" }
 tauri-plugin-external-webview = { path = "plugins/external-webview" }
