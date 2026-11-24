@@ -8,9 +8,14 @@ target/
 src-tauri/target/
 src-tauri/gen/schemas/
 src-tauri/gen/android/.gradle/
+src-tauri/gen/android/.kotlin/
+src-tauri/gen/android/.tauri/
 src-tauri/gen/android/app/build/
+src-tauri/gen/android/app/src/main/jniLibs/
 src-tauri/gen/android/build/
 src-tauri/gen/android/local.properties
+src-tauri/plugins/**/android/.tauri/
+src-tauri/plugins/**/android/build/
 
 # Local runtime state, portable packages & backups
 data/

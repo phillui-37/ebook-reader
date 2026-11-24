@@ -1,73 +1,128 @@
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::AppHandle;
 
 #[cfg(desktop)]
 mod desktop {
-    use super::*;
-    use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex}};
+    use std::{
+        collections::HashMap,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
     use tauri::{
-        webview::{Webview, WebviewBuilder},
-        LogicalPosition, LogicalSize, Wry, WebviewUrl,
+        webview::{PageLoadEvent, Webview, WebviewBuilder},
+        AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, Wry,
     };
     use tokio::sync::oneshot;
     use uuid::Uuid;
 
+    struct LayoutMeta {
+        visible: bool,
+        header_height_logical: f64,
+    }
+
     pub struct ExternalWebviewState {
         webview: Mutex<Option<Webview<Wry>>>,
+        layout: Mutex<LayoutMeta>,
+        profile_dir: PathBuf,
         pending: Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>,
     }
 
     impl ExternalWebviewState {
-        pub fn new() -> Self {
-            Self { webview: Mutex::new(None), pending: Arc::new(Mutex::new(HashMap::new())) }
+        pub fn new(profile_dir: PathBuf) -> Self {
+            Self {
+                webview: Mutex::new(None),
+                layout: Mutex::new(LayoutMeta {
+                    visible: false,
+                    header_height_logical: 48.0,
+                }),
+                profile_dir,
+                pending: Arc::new(Mutex::new(HashMap::new())),
+            }
         }
     }
 
-    pub fn data_directory(app: &AppHandle) -> Result<PathBuf, String> {
-        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-        let exe_dir = exe.parent().ok_or("Executable has no parent directory")?;
-        let (data_dir, _) = if exe_dir.join("portable.marker").exists() {
-            (exe_dir.join("data"), true)
-        } else {
-            (app.path().app_data_dir().map_err(|error| error.to_string())?, false)
-        };
-        let profile_dir = data_dir.join("webview-profile");
-        std::fs::create_dir_all(&profile_dir).map_err(|error| error.to_string())?;
-        Ok(profile_dir)
+    fn apply_bounds(
+        app: &AppHandle,
+        webview: &Webview<Wry>,
+        header_height_logical: f64,
+    ) -> Result<(), String> {
+        let window = app.get_window("main").ok_or("Main window not found")?;
+        let factor = window.scale_factor().map_err(|e| e.to_string())?;
+        let physical = window.inner_size().map_err(|e| e.to_string())?;
+        let width = (physical.width as f64 / factor).max(200.0);
+        let height = (physical.height as f64 / factor - header_height_logical).max(120.0);
+        webview
+            .set_position(LogicalPosition::new(0.0, header_height_logical))
+            .map_err(|e| e.to_string())?;
+        webview
+            .set_size(LogicalSize::new(width, height))
+            .map_err(|e| e.to_string())
     }
 
-    fn update_bounds(app: &AppHandle, webview: &Webview<Wry>, header_height_logical: f64) -> Result<(), String> {
-        let window = app.get_webview_window("main").ok_or("Main window not found")?;
-        let factor = window.scale_factor().map_err(|error| error.to_string())?;
-        let physical = window.inner_size().map_err(|error| error.to_string())?;
-        let width = physical.width as f64 / factor;
-        let height = physical.height as f64 / factor;
-        webview.set_position(LogicalPosition::new(0.0, header_height_logical)).map_err(|error| error.to_string())?;
-        webview.set_size(LogicalSize::new(width, (height - header_height_logical).max(120.0))).map_err(|error| error.to_string())
+    pub fn sync_bounds(app: &AppHandle) -> Result<(), String> {
+        let state = app.state::<ExternalWebviewState>();
+        let meta = state.layout.lock().map_err(|e| e.to_string())?;
+        if !meta.visible {
+            return Ok(());
+        }
+        let header = meta.header_height_logical;
+        drop(meta);
+        let guard = state.webview.lock().map_err(|e| e.to_string())?;
+        if let Some(webview) = guard.as_ref() {
+            apply_bounds(app, webview, header)?;
+        }
+        Ok(())
+    }
+
+    pub fn current_url(app: &AppHandle) -> Option<String> {
+        let state = app.state::<ExternalWebviewState>();
+        let guard = state.webview.lock().ok()?;
+        guard.as_ref()?.url().ok().map(|u| u.to_string())
     }
 
     pub fn open(app: &AppHandle, url: &str, header_height_logical: f64) -> Result<String, String> {
+        let parsed_url: url::Url = url.parse().map_err(|e: url::ParseError| e.to_string())?;
         let state = app.state::<ExternalWebviewState>();
-        let mut current = state.webview.lock().map_err(|error| error.to_string())?;
+        {
+            let mut meta = state.layout.lock().map_err(|e| e.to_string())?;
+            meta.visible = true;
+            meta.header_height_logical = header_height_logical;
+        }
+        std::fs::create_dir_all(&state.profile_dir).map_err(|e| e.to_string())?;
+
+        let mut current = state.webview.lock().map_err(|e| e.to_string())?;
         if let Some(webview) = current.as_ref() {
-            webview.navigate(url.parse().map_err(|error: url::ParseError| error.to_string())?).map_err(|error| error.to_string())?;
-            update_bounds(app, webview, header_height_logical)?;
-            webview.show().map_err(|error| error.to_string())?;
+            let same_url = webview
+                .url()
+                .ok()
+                .is_some_and(|existing| existing == parsed_url);
+            if !same_url {
+                webview.navigate(parsed_url).map_err(|e| e.to_string())?;
+            }
+            apply_bounds(app, webview, header_height_logical)?;
+            webview.show().map_err(|e| e.to_string())?;
         } else {
             let pending = state.pending.clone();
-            let app_handle = app.clone();
+            let app_for_title = app.clone();
             let webview_builder = WebviewBuilder::new(
                 "external-reader",
-                WebviewUrl::External(url.parse().map_err(|error: url::ParseError| error.to_string())?),
+                WebviewUrl::External(parsed_url),
             )
-            .data_directory(data_directory(app)?)
+            .data_directory(state.profile_dir.clone())
             .on_page_load({
                 let app_handle = app.clone();
-                move |webview, payload| {
-                    let _ = app_handle.emit("external-reader-navigated", serde_json::json!({
-                        "url": payload.url().as_str(),
-                        "pageTitle": webview.url().ok().and_then(|_| None::<String>)
-                    }));
+                move |_webview, payload| {
+                    if matches!(payload.event(), PageLoadEvent::Started | PageLoadEvent::Finished) {
+                        let _ = app_handle.emit_to(
+                            "main",
+                            "external-reader-navigated",
+                            serde_json::json!({
+                                "url": payload.url().as_str(),
+                                "pageTitle": None::<String>
+                            }),
+                        );
+                    }
                 }
             })
             .on_document_title_changed(move |webview, title| {
@@ -81,36 +136,52 @@ mod desktop {
                         }
                     }
                 }
-                let url = webview.url().map(|url| url.to_string()).unwrap_or_default();
-                let _ = app_handle.emit("external-reader-navigated", serde_json::json!({
-                    "url": url,
-                    "pageTitle": title
-                }));
+                let live_url = webview.url().map(|u| u.to_string()).unwrap_or_default();
+                let _ = app_for_title.emit_to(
+                    "main",
+                    "external-reader-navigated",
+                    serde_json::json!({
+                        "url": live_url,
+                        "pageTitle": title
+                    }),
+                );
             });
+
             let window = app.get_window("main").ok_or("Main window not found")?;
-            let factor = window.scale_factor().map_err(|error| error.to_string())?;
-            let physical = window.inner_size().map_err(|error| error.to_string())?;
-            let width = physical.width as f64 / factor;
-            let height = physical.height as f64 / factor;
-            let child = window.add_child(
-                webview_builder,
-                LogicalPosition::new(0.0, header_height_logical),
-                LogicalSize::new(width, (height - header_height_logical).max(120.0)),
-            ).map_err(|error| error.to_string())?;
+            let factor = window.scale_factor().map_err(|e| e.to_string())?;
+            let physical = window.inner_size().map_err(|e| e.to_string())?;
+            let width = (physical.width as f64 / factor).max(200.0);
+            let height = (physical.height as f64 / factor - header_height_logical).max(120.0);
+            let child = window
+                .add_child(
+                    webview_builder,
+                    LogicalPosition::new(0.0, header_height_logical),
+                    LogicalSize::new(width, height),
+                )
+                .map_err(|e| e.to_string())?;
             *current = Some(child);
         }
         Ok(url.to_owned())
     }
 
-    pub fn set_visible(app: &AppHandle, visible: bool, header_height_logical: f64) -> Result<(), String> {
+    pub fn set_visible(
+        app: &AppHandle,
+        visible: bool,
+        header_height_logical: f64,
+    ) -> Result<(), String> {
         let state = app.state::<ExternalWebviewState>();
-        let guard = state.webview.lock().map_err(|error| error.to_string())?;
+        {
+            let mut meta = state.layout.lock().map_err(|e| e.to_string())?;
+            meta.visible = visible;
+            meta.header_height_logical = header_height_logical;
+        }
+        let guard = state.webview.lock().map_err(|e| e.to_string())?;
         if let Some(webview) = guard.as_ref() {
             if visible {
-                update_bounds(app, webview, header_height_logical)?;
-                webview.show().map_err(|error| error.to_string())?;
+                apply_bounds(app, webview, header_height_logical)?;
+                webview.show().map_err(|e| e.to_string())?;
             } else {
-                webview.hide().map_err(|error| error.to_string())?;
+                webview.hide().map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -118,81 +189,229 @@ mod desktop {
 
     pub fn close(app: &AppHandle) -> Result<(), String> {
         let state = app.state::<ExternalWebviewState>();
-        if let Some(webview) = state.webview.lock().map_err(|error| error.to_string())?.take() {
-            webview.close().map_err(|error| error.to_string())?;
+        {
+            let mut meta = state.layout.lock().map_err(|e| e.to_string())?;
+            meta.visible = false;
+        }
+        if let Some(webview) = state.webview.lock().map_err(|e| e.to_string())?.take() {
+            webview.close().map_err(|e| e.to_string())?;
         }
         Ok(())
     }
 
-    pub async fn eval_js_with_result(app: &AppHandle, script: &str, timeout: Duration) -> Result<String, String> {
+    pub async fn eval_js_with_result(
+        app: &AppHandle,
+        script: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
         let state = app.state::<ExternalWebviewState>();
-        let webview = state.webview.lock().map_err(|error| error.to_string())?.clone().ok_or("External WebView is not open")?;
+        let webview = state
+            .webview
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone()
+            .ok_or("External WebView is not open")?;
         let request_id = Uuid::new_v4().to_string();
         let (sender, receiver) = oneshot::channel();
-        state.pending.lock().map_err(|error| error.to_string())?.insert(request_id.clone(), sender);
+        state
+            .pending
+            .lock()
+            .map_err(|e| e.to_string())?
+            .insert(request_id.clone(), sender);
+
+        let req_id_json = serde_json::to_string(&request_id).map_err(|e| e.to_string())?;
         let wrapped = format!(
-            "(async()=>{{const __id={};const __old=document.title;try{{const __v=await (async()=>{{ {} }})();document.title='__YEAN_IPC__'+__id+':'+JSON.stringify(__v)}}catch(__e){{document.title='__YEAN_IPC__'+__id+':'+JSON.stringify({{error:String(__e)}})}}setTimeout(()=>{{if(document.title.startsWith('__YEAN_IPC__'+__id+':'))document.title=__old}},30)}})()",
-            serde_json::to_string(&request_id).map_err(|error| error.to_string())?, script
+            "(async()=>{{const __id={req_id_json};const __old=document.title;try{{const __v=await (\n{script}\n);document.title='__YEAN_IPC__'+__id+':'+JSON.stringify({{ok:true,data:__v}});}}catch(__e){{document.title='__YEAN_IPC__'+__id+':'+JSON.stringify({{ok:false,error:String(__e&&__e.message?__e.message:__e)}});}}setTimeout(()=>{{if(document.title.startsWith('__YEAN_IPC__'+__id+':'))document.title=__old;}},35);}})()"
         );
-        webview.eval(&wrapped).map_err(|error| error.to_string())?;
-        match tokio::time::timeout(timeout, receiver).await {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(_)) => Err("External WebView result channel closed".into()),
+        webview.eval(&wrapped).map_err(|e| e.to_string())?;
+
+        let raw_envelope = match tokio::time::timeout(timeout, receiver).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => return Err("External WebView IPC channel closed".into()),
             Err(_) => {
-                state.pending.lock().map_err(|error| error.to_string())?.remove(&request_id);
-                Err("Timed out waiting for external WebView result".into())
+                if let Ok(mut pending) = state.pending.lock() {
+                    pending.remove(&request_id);
+                }
+                return Err("Timed out waiting for external WebView script result".into());
             }
+        };
+
+        let envelope: serde_json::Value =
+            serde_json::from_str(&raw_envelope).map_err(|e| e.to_string())?;
+        if envelope.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            serde_json::to_string(envelope.get("data").unwrap_or(&serde_json::Value::Null))
+                .map_err(|e| e.to_string())
+        } else {
+            Err(envelope
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown JS evaluation error")
+                .to_owned())
         }
     }
 }
 
 #[cfg(desktop)]
-pub use desktop::ExternalWebviewState;
+pub use desktop::{sync_bounds, ExternalWebviewState};
 
 #[cfg(desktop)]
-pub fn open(app: &AppHandle, provider_id: &str, url: &str, header_height_logical: f64) -> Result<String, String> {
-    let _ = provider_id;
+pub async fn current_url(app: &AppHandle) -> Option<String> {
+    desktop::current_url(app)
+}
+
+#[cfg(desktop)]
+pub async fn open(
+    app: &AppHandle,
+    _provider_id: &str,
+    url: &str,
+    header_height_logical: f64,
+) -> Result<String, String> {
     desktop::open(app, url, header_height_logical)
 }
 
 #[cfg(desktop)]
-pub fn set_visible(app: &AppHandle, visible: bool, header_height_logical: f64) -> Result<(), String> {
+pub async fn set_visible(
+    app: &AppHandle,
+    visible: bool,
+    header_height_logical: f64,
+) -> Result<(), String> {
     desktop::set_visible(app, visible, header_height_logical)
 }
 
 #[cfg(desktop)]
-pub fn close(app: &AppHandle) -> Result<(), String> { desktop::close(app) }
+pub async fn close(app: &AppHandle) -> Result<(), String> {
+    desktop::close(app)
+}
 
 #[cfg(desktop)]
-pub async fn eval_js_with_result(app: &AppHandle, script: &str, timeout: Duration) -> Result<String, String> {
+pub async fn eval_js_with_result(
+    app: &AppHandle,
+    script: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     desktop::eval_js_with_result(app, script, timeout).await
 }
 
 #[cfg(target_os = "android")]
-pub fn open(app: &AppHandle, provider_id: &str, url: &str, header_height_logical: f64) -> Result<String, String> {
-    let _ = provider_id;
-    app.state::<tauri_plugin_external_webview::AndroidPlugin<tauri::Wry>>()
-        .0.run_mobile_plugin("open", serde_json::json!({"url": url, "headerHeightLogical": header_height_logical}))
-        .map_err(|error| error.to_string())
+mod mobile {
+    use serde::Deserialize;
+    use std::time::Duration;
+    use tauri::{AppHandle, Manager};
+
+    #[derive(Deserialize)]
+    pub struct StringValueResponse {
+        pub value: Option<String>,
+    }
+
+    pub async fn current_url(app: &AppHandle) -> Option<String> {
+        let resp: StringValueResponse = app
+            .state::<tauri_plugin_external_webview::AndroidPlugin<tauri::Wry>>()
+            .0
+            .run_mobile_plugin_async("currentUrl", ())
+            .await
+            .ok()?;
+        resp.value
+    }
+
+    pub async fn open(
+        app: &AppHandle,
+        url: &str,
+        header_height_logical: f64,
+    ) -> Result<String, String> {
+        let resp: StringValueResponse = app
+            .state::<tauri_plugin_external_webview::AndroidPlugin<tauri::Wry>>()
+            .0
+            .run_mobile_plugin_async(
+                "open",
+                serde_json::json!({"url": url, "headerHeightLogical": header_height_logical}),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp.value.unwrap_or_else(|| url.to_owned()))
+    }
+
+    pub async fn set_visible(
+        app: &AppHandle,
+        visible: bool,
+        header_height_logical: f64,
+    ) -> Result<(), String> {
+        let _: serde_json::Value = app
+            .state::<tauri_plugin_external_webview::AndroidPlugin<tauri::Wry>>()
+            .0
+            .run_mobile_plugin_async(
+                "setVisible",
+                serde_json::json!({"visible": visible, "headerHeightLogical": header_height_logical}),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn close(app: &AppHandle) -> Result<(), String> {
+        let _: serde_json::Value = app
+            .state::<tauri_plugin_external_webview::AndroidPlugin<tauri::Wry>>()
+            .0
+            .run_mobile_plugin_async("close", ())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn eval_js_with_result(
+        app: &AppHandle,
+        script: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let state = app.state::<tauri_plugin_external_webview::AndroidPlugin<tauri::Wry>>();
+        let resp = tokio::time::timeout(
+            timeout,
+            state.0.run_mobile_plugin_async::<StringValueResponse>(
+                "evalJs",
+                serde_json::json!({"script": script}),
+            ),
+        )
+        .await
+            .map_err(|_| "Timed out waiting for Android WebView script result".to_string())?
+            .map_err(|e| e.to_string())?;
+        resp.value
+            .ok_or_else(|| "Empty response from Android WebView script".into())
+    }
 }
 
 #[cfg(target_os = "android")]
-pub fn set_visible(app: &AppHandle, visible: bool, header_height_logical: f64) -> Result<(), String> {
-    app.state::<tauri_plugin_external_webview::AndroidPlugin<tauri::Wry>>()
-        .0.run_mobile_plugin("setVisible", serde_json::json!({"visible": visible, "headerHeightLogical": header_height_logical}))
-        .map_err(|error| error.to_string())
+pub async fn current_url(app: &AppHandle) -> Option<String> {
+    mobile::current_url(app).await
 }
 
 #[cfg(target_os = "android")]
-pub fn close(app: &AppHandle) -> Result<(), String> {
-    app.state::<tauri_plugin_external_webview::AndroidPlugin<tauri::Wry>>()
-        .0.run_mobile_plugin("close", ())
-        .map_err(|error| error.to_string())
+pub async fn open(
+    app: &AppHandle,
+    _provider_id: &str,
+    url: &str,
+    header_height_logical: f64,
+) -> Result<String, String> {
+    mobile::open(app, url, header_height_logical).await
 }
 
 #[cfg(target_os = "android")]
-pub async fn eval_js_with_result(app: &AppHandle, script: &str, _timeout: Duration) -> Result<String, String> {
-    app.state::<tauri_plugin_external_webview::AndroidPlugin<tauri::Wry>>()
-        .0.run_mobile_plugin_async("evalJs", serde_json::json!({"script": script}))
-        .await.map_err(|error| error.to_string())
+pub async fn set_visible(
+    app: &AppHandle,
+    visible: bool,
+    header_height_logical: f64,
+) -> Result<(), String> {
+    mobile::set_visible(app, visible, header_height_logical).await
+}
+
+#[cfg(target_os = "android")]
+pub async fn close(app: &AppHandle) -> Result<(), String> {
+    mobile::close(app).await
+}
+
+#[cfg(target_os = "android")]
+pub async fn eval_js_with_result(
+    app: &AppHandle,
+    script: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    mobile::eval_js_with_result(app, script, timeout).await
 }

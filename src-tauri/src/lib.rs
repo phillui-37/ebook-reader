@@ -1,37 +1,99 @@
 mod backend_adapter;
 mod external_webview;
-mod models;
 
 use backend_adapter::BackendAdapter;
+use reader_core::{resolve_data_dir, ReaderStore};
 use std::path::PathBuf;
-use tauri::{Manager, WebviewWindowBuilder};
+use tauri::Manager;
 
+fn find_seed_profiles_dir(app: &tauri::App, exe_dir: Option<&std::path::Path>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("site-profiles"));
+    }
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("site-profiles"));
+        candidates.push(res_dir.clone());
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("site-profiles"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("site-profiles"));
+        }
+    }
+    candidates.into_iter().find(|p| p.join("bilinovel.json").exists())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_external_webview::init())
         .setup(|app| {
-            let config = app.config().app.windows.get(0).unwrap();
-            WebviewWindowBuilder::from_config(app, config)?.build()?;
+            let win_cfg = app
+                .config()
+                .app
+                .windows
+                .first()
+                .cloned()
+                .ok_or_else(|| std::io::Error::other("Missing main window config"))?;
 
-            let executable = std::env::current_exe()?;
-            let executable_dir = executable.parent().ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "Executable has no parent directory")
-            })?;
-            let portable = executable_dir.join("portable.marker").exists();
-            let data_dir: PathBuf = if portable {
-                executable_dir.join("data")
-            } else {
-                app.path().app_data_dir()?
-            };
-            std::fs::create_dir_all(&data_dir)?;
-            let adapter = BackendAdapter::new(data_dir.to_string_lossy().into_owned());
-            {
-                let mut state = adapter.state.lock().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-                state.portable = portable;
-            }
-            app.manage(adapter);
             #[cfg(desktop)]
-            app.manage(external_webview::ExternalWebviewState::new());
+            {
+                let window = tauri::window::WindowBuilder::from_config(app, &win_cfg)?.build()?;
+                let main_webview = tauri::webview::WebviewBuilder::new(
+                    "main",
+                    tauri::WebviewUrl::App(Default::default()),
+                )
+                .auto_resize();
+                window.add_child(
+                    main_webview,
+                    tauri::LogicalPosition::new(0.0, 0.0),
+                    tauri::LogicalSize::new(win_cfg.width, win_cfg.height),
+                )?;
+
+                let handle = app.handle().clone();
+                window.on_window_event(move |event| {
+                    if matches!(
+                        event,
+                        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
+                    ) {
+                        let _ = external_webview::sync_bounds(&handle);
+                    }
+                });
+            }
+
+            #[cfg(mobile)]
+            {
+                tauri::WebviewWindowBuilder::from_config(app, &win_cfg)?.build()?;
+            }
+
+            let fallback_data_dir = app.path().app_data_dir()?;
+            let exe_path = std::env::current_exe().unwrap_or_default();
+            let (data_dir, portable) = resolve_data_dir(&exe_path, &fallback_data_dir);
+            std::fs::create_dir_all(&data_dir)?;
+
+            let seed_dir = find_seed_profiles_dir(app, exe_path.parent());
+            let db_path = data_dir.join("reader.db");
+            let store = ReaderStore::open(&db_path, seed_dir.as_deref())
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            if store
+                .list_profiles()
+                .map(|list| list.is_empty())
+                .unwrap_or(false)
+            {
+                for raw in [
+                    include_str!("../../site-profiles/bilinovel.json"),
+                    include_str!("../../site-profiles/kindle-jp.json"),
+                ] {
+                    let _ = store.save_site_profile(raw);
+                }
+            }
+
+            app.manage(BackendAdapter::new(store, data_dir.clone(), portable));
+            #[cfg(desktop)]
+            app.manage(external_webview::ExternalWebviewState::new(
+                data_dir.join("webview-profile"),
+            ));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
