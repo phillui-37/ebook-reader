@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-HK">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <title>頁岸閱讀器 · Stage 1</title>
+  </head>
+  <body>
+    <main id="app">
+      <header class="masthead">
+        <span class="brand"><span class="mark" aria-hidden="true">◧</span> 頁岸</span>
+        <nav id="nav" aria-label="主選單"></nav>
+      </header>
+      <div id="screen"></div>
+      <p id="notice" class="notice" role="status" aria-live="polite"></p>
+      <footer id="footer" class="runtime"></footer>
+    </main>
+    <dialog id="tools" class="drawer" aria-label="閱讀工具"></dialog>
+    <dialog id="relation" class="sheet" aria-label="加入／連結書架"></dialog>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
