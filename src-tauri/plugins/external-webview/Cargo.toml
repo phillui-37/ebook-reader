@@ -1,0 +1,15 @@
+[package]
+name = "tauri-plugin-external-webview"
+version = "0.1.0"
+description = "Android native WebView child plugin and desktop bridge for Yean Reader"
+edition = "2021"
+rust-version = "1.90"
+links = "tauri-plugin-external-webview"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

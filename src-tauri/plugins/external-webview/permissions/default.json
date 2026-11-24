@@ -1,0 +1,12 @@
+{
+  "$schema": "schemas/schema.json",
+  "default": {
+    "description": "Default permissions for the external-webview plugin",
+    "permissions": [
+      "allow-open",
+      "allow-set-visible",
+      "allow-close",
+      "allow-eval-js"
+    ]
+  }
+}
