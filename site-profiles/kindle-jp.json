@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "version": 1,
+  "id": "kindle-jp",
+  "name": "Kindle Japan",
+  "enabled": true,
+  "categories": [
+    "ebook"
+  ],
+  "hosts": [
+    "www.amazon.co.jp",
+    "read.amazon.co.jp"
+  ],
+  "maxPages": 20,
+  "pages": [
+    {
+      "id": "detail",
+      "support": "unverified",
+      "reason": "Candidate product rules. Live client validation is required.",
+      "fields": {
+        "productId": {
+          "method": "template",
+          "value": "{productId}",
+          "required": true
+        },
+        "title": {
+          "method": "css",
+          "selector": "#productTitle, #ebooksProductTitle",
+          "required": true,
+          "transforms": [
+            {
+              "transform": "trim"
+            }
+          ]
+        },
+        "author": {
+          "method": "css",
+          "selector": "#bylineInfo .author a.a-link-normal",
+          "many": true,
+          "transforms": [
+            {
+              "transform": "trim"
+            }
+          ]
+        },
+        "url": {
+          "method": "template",
+          "value": "{scheme}://{host}{path}"
+        }
+      },
+      "pattern": "https://(?:www\\.)?amazon\\.co\\.jp/(?:[^?#]*/)?(?:dp|gp/product)/(?<productId>[A-Z0-9]{10})(?:[/?#]|$)"
+    },
+    {
+      "id": "library",
+      "support": "unsupported",
+      "reason": "Owned-library import is not verified in the client browser. Use manual product links.",
+      "fields": {}
+    }
+  ],
+  "searches": [
+    {
+      "label": "Search",
+      "url": "https://www.amazon.co.jp/s?k={query}&i=digital-text"
+    }
+  ]
+}

@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="zh-HK">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>頁岸 · 閱讀器互動原型</title>
+<style>
+:root{color-scheme:light dark;--ink:var(--foreground,light-dark(#242f31,#e8eeee));--dim:var(--muted-foreground,light-dark(#536664,#b5c4c1));--line:var(--border,light-dark(#d0d8d3,#45514e));--tint:light-dark(#edf1ed,#242e2b);--teal:light-dark(#15564e,#b3e0ce);--on:light-dark(#fff,#143c33);font:16px/1.55 "DM Sans","Microsoft JhengHei",system-ui,sans-serif;color:var(--ink)}
+*{box-sizing:border-box}body{margin:8px auto;max-width:1100px}header,.heading,.bar,.row,footer,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header,.heading,.row,footer{justify-content:space-between}header{padding:12px 0;border-bottom:1px solid var(--line)}.brand{font:700 24px Georgia,serif;letter-spacing:.09em}.mark{color:var(--teal)}button,select,input,textarea{font:inherit;color:inherit}button,select{cursor:pointer;border:1px solid var(--line);border-radius:6px;padding:7px 12px;background:transparent}button:hover,select:hover{border-color:var(--teal)}button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:3px solid #d6974b;outline-offset:2px}button:disabled{opacity:.42;cursor:default}button.primary{background:var(--teal);color:var(--on);border-color:var(--teal)}nav button{border:0;border-radius:0;padding:10px 4px}nav [aria-current=page]{box-shadow:inset 0 -3px var(--teal);color:var(--teal);font-weight:bold}h1,h2,h3,p{margin:0}h1,h2,h3,.reading{font-family:"STIX Two Text","Songti TC","PMingLiU",Georgia,serif}h1{font-size:clamp(25px,4vw,38px)}h2{font-size:24px}.heading{margin:20px 0 14px}small,.meta{color:var(--dim)}.hero{background:#174f49;color:#fff;border-radius:12px;display:grid;grid-template-columns:auto 1fr;gap:clamp(16px,4vw,38px);align-items:center;padding:clamp(18px,4vw,32px)}.hero small{color:#daebe5}.hero h2{font-size:clamp(25px,4vw,36px);margin:3px 0}.hero button{background:#f1eddf;color:#24443c;border:0;margin-top:14px}.cover{width:96px;aspect-ratio:2/3;border-radius:2px 6px 6px 2px;box-shadow:inset 5px 0 #0002,2px 4px 7px #0002;background:linear-gradient(154deg,transparent 53%,#d6af72 53% 56%,#254c50 56% 68%,#a3c8ba 68% 72%,#234648 72%),#e8deba;color:#223f3b;padding:12px 9px 9px 15px;font:700 17px/1.2 Georgia,"PMingLiU",serif;writing-mode:vertical-rl;letter-spacing:.1em}
+.row{padding:12px 0;border-bottom:1px solid var(--line);gap:10px}.item{flex:1;min-width:130px}.item strong{display:block}.tag{font:600 10px/1.2 "IBM Plex Mono",monospace;letter-spacing:.03em;color:var(--teal);width:47px;border-left:3px solid #87aba1;padding:6px}.panel{padding:16px;background:var(--tint);border-radius:10px;margin:12px 0}.panel>*+*,.reading>*+*{margin-top:12px}.reading{max-width:39rem;margin:24px auto;font-size:20px;line-height:1.9;min-height:145px}.reading small{font:14px system-ui}.stack{display:grid;gap:9px}input,textarea{background:transparent;border:1px solid var(--line);border-radius:5px;padding:8px;width:100%}textarea{font:14px/1.5 monospace;min-height:120px}.bar{margin-top:12px}footer{margin-top:20px;border-top:1px solid var(--line);padding:12px 0;align-items:baseline}footer button{padding:4px 8px}.notice{color:var(--teal);min-height:1.5em}code{overflow-wrap:anywhere}.strip{height:4px;background:var(--line);margin:14px 0}.strip span{display:block;height:100%;background:#559f8f}#app[data-size=phone]{max-width:382px}#app[data-size=fold]{max-width:620px}#app[data-size=tablet]{max-width:840px}#app{margin:auto;container-type:inline-size}select{max-width:100%}label small{display:block}summary{cursor:pointer}details{margin:14px 0}.reset{border:0;text-decoration:underline;color:var(--dim)}@container(max-width:470px){header{gap:5px}nav{gap:6px}.hero{gap:16px}.cover{width:64px;font-size:14px}.hero .meta{font-size:14px}.row button{padding:6px}.reading{font-size:18px}.heading{margin-top:13px}footer{gap:8px}}
+:root{--paper:light-dark(#fbf7ed,#302e29);--rule:light-dark(#cfc5ae,#585346);--accent:light-dark(#773a2e,#f0b59f);--teal:var(--accent);--on:light-dark(#fff8ed,#302622);--serif:"STIX Two Text","Songti TC","PMingLiU",Georgia,serif}
+.hero{background:var(--paper);color:var(--ink);border-block:1px solid var(--rule);border-radius:0}
+.hero small{color:var(--dim)}.hero button,.hero button:hover{background:var(--accent);color:var(--on)}
+.panel,button,select{border-radius:3px}.panel{border-left:2px solid var(--rule)}button,select,summary{min-height:44px}summary{align-content:center}
+.spread{display:grid;margin:16px 0 0;grid-template-columns:minmax(0,1fr);background:var(--paper);border-block:1px solid var(--rule)}
+.spread.paired{grid-template-columns:repeat(2,minmax(0,1fr))}
+.leaf{min-width:0;padding:clamp(18px,3.6cqw,48px);display:flex;flex-direction:column;min-height:280px;gap:16px;color:var(--ink)}
+.leaf+.leaf{border-left:1px solid var(--rule);background:linear-gradient(90deg,#86775418,transparent 18px)}
+.leaf h2{font:600 clamp(20px,3cqw,30px)/1.4 var(--serif)}.leaf p{margin:0 auto auto 0;max-width:34em;font:clamp(18px,2.1cqw,22px)/1.9 var(--serif)}
+.folio{border:0;border-top:1px solid var(--rule);border-radius:0;margin-top:12px;text-align:start;color:var(--accent);font-size:14px}
+.folio[aria-pressed=true]{font-weight:bold}.work{margin-bottom:18px}.work h3{border-bottom:1px solid var(--rule);padding-block:8px}.edition{margin-top:10px;color:var(--dim);font-size:14px}
+</style>
+<style>
+.spread{max-height:clamp(210px,48dvh,510px);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;overflow-anchor:none;align-items:start}
+.leaf p{align-self:stretch;width:100%}.folio{padding-block:8px}.work-status{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--dim)}
+#app[data-reading] > :is(header,footer){display:none}
+#app[data-reading] > .notice:empty{display:none}
+#app[data-reading] .spread{margin:0;max-height:calc(100dvh - 72px);border:0}
+#app[data-reading] .leaf{gap:14px;min-height:0;padding:clamp(20px,3.5cqw,38px)}
+#app[data-reading] .leaf+.leaf{background:none}
+#app[data-reading] .leaf h2{font-size:1rem;color:var(--dim);font-weight:400}
+.reader-bar{display:flex;align-items:center;justify-content:space-between;gap:4px;padding:2px 0}
+.reader-bar button{border:0;background:transparent;color:var(--dim);font-size:.9rem}
+#reader-tools{background:var(--paper);color:var(--ink);border:1px solid var(--rule);padding:18px;max-width:min(26rem,90%);border-radius:3px}
+#reader-tools::backdrop{background:#23231e38}
+#reader-tools>*+*{margin-top:12px}
+</style>
+<main id="app">
+<header><span class="brand"><span class="mark">◧</span> 頁岸</span><nav aria-label="主選單"></nav></header>
+<div id="screen"></div>
+<p id="notice" class="notice" role="status"></p>
+<footer><small>互動原型 v4 · 檔案、帳戶及網絡均為模擬</small><div><label>版面 <select id="size"><option value="auto">自適應</option><option value="phone">手機</option><option value="fold">摺機內屏</option><option value="tablet">平板</option></select></label> <button class="reset" id="reset">重設樣本</button></div></footer>
+</main>
+<script>
+const get = id => document.getElementById(id);
+const escapeText = value => String(value).replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[char]);
+const fixtures = {
+  epub:{key:"epub:urn:coast:night-train:1",title:"沿岸夜車",author:"林澄",kind:"EPUB",origin:"本機檔案",units:["港口","末班車","潮線","回程"],text:["月台盡頭亮起第一盞燈。她把車票摺好，聽見海在石堤另一邊。","車門合上時，魚市場的燈還亮着。列車過了橋，窗裡的臉和岸上的影子疊在一起。","天將亮，潮水把昨夜的腳印逐一填平。她在地圖上圈起一個沒有名字的小站。","下車之後，她才發覺車票一直握在掌心。紙上多了一道沿岸的摺痕。"]},
+  pdf:{key:"pdf:demo-atlas:edition-2",title:"港口觀察圖集",author:"周嵐",kind:"PDF",origin:"WebDAV",units:["封面","碼頭平面圖","東堤剖面","潮位記錄"],text:["港口觀察圖集 · 第二版","碼頭平面圖　｜　北岸、渡輪站、舊貨倉","東堤剖面　｜　低潮線與防波堤的高度","潮位記錄　｜　清晨、正午、黃昏"]},
+  web:{key:"site:coast:17",title:"島的另一面",author:"余霖",kind:"WEB",origin:"網站 WebView",units:["登岸","山徑","燈塔","來信"],text:["船靠岸時，來接她的只有一隻灰鳥。","山徑兩旁的樹向同一邊傾斜。","燈塔裡掛着一幅手繪的海圖。","來信的地址只有一個島名。"]},
+  kindle:{key:"kindle-jp:DEMOASIN01",title:"街角的書店",author:"田中葵",kind:"Kindle",origin:"Kindle JP WebView",units:["120","136","152","168"],text:["雨停了，書店門前的木箱仍然蓋着帆布。","她翻開舊書，找到一張忘記寄出的明信片。","午後的陽光越過書架，在地板上慢慢移動。","打烊之前，她把明信片放回原來那一頁。"]},
+  txt:{key:"",title:"",author:"",kind:"TXT",origin:"本機檔案",units:["1","2","3","4"],text:["渡輪時間和散步路線。","星期二到碼頭，記得帶筆。","回程沿水邊走。","整理旅途筆記。"]}
+};
+const defaultRule = {host:"coast.example",work:"[data-work]",title:"h1",author:".author",chapter:"[data-chapter]"};
+fixtures.island={...fixtures.web,key:"epub:demo:island-original",kind:"EPUB",origin:"本機檔案",language:"繁中原版",related:fixtures.web.key};
+fixtures.translated={key:"kindle-jp:DEMOISLAND",title:"島の向こう側",author:"余霖",language:"日譯 · 小川澪 譯",kind:"Kindle",origin:"Kindle JP WebView",related:fixtures.web.key,units:["81","94","127","168"],text:["船が着いたとき、出迎えたのは灰色の鳥だけだった。","山道の両側で、木々が同じ方角に傾いていた。","灯台には手描きの海図が掛かっていた。","手紙の宛先には島の名前しかなかった。"]};
+function initial(){
+  const books = [fixtures.epub,fixtures.web].map(book=>({...book,pos:book===fixtures.epub?1:0,dirty:false,cached:false}));
+  return {books,remote:Object.fromEntries(books.map(book=>[book.key,book.pos])),last:books[0].key,online:true,login:false,conflicts:{},rule:{...defaultRule}};
+}
+const storageKey="reader-demo-v1.0";
+let state=initial(),persistent=true;
+try{const stored=localStorage.getItem(storageKey);if(stored)state=JSON.parse(stored)}catch{persistent=false}
+const statuses=["unread","reading","read"];
+const workKey=book=>book.work||book.key;
+function prepareState(){
+  state.statuses??={};state.remoteStatuses??={};state.changedStatuses??={};state.remoteOffsets??={};
+  for(const book of state.books){
+    book.offset??=0;
+    const key=workKey(book);
+    if(!Object.hasOwn(state.statuses,key)){
+      const started=state.books.some(item=>workKey(item)===key&&(item.pos>0||item.key===state.last));
+      state.statuses[key]=started?"reading":"unread";
+      state.remoteStatuses[key]=state.statuses[key];
+    }
+  }
+}
+prepareState();
+function setStatus(key,status){
+  if(state.statuses[key]===status)return;
+  state.statuses[key]=status;state.changedStatuses[key]=true;
+}
+function beginReading(book){
+  if(["WEB","Kindle"].includes(book.kind)&&!state.online)return;
+  if((state.statuses[workKey(book)]||"unread")==="unread")setStatus(workKey(book),"reading");
+}
+const extendedText=" 她翻開手中的記事本，找出昨夜記下的站名。月台對面的小店剛剛開門，玻璃上的水珠沿着窗框落下。遠處傳來兩下汽笛，賣報的人把今天的報紙壓在一塊小石頭下面。她收起筆，沿着牆上一幅泛黃的海岸地圖慢慢走。有人用鉛筆畫了一條小徑，由舊碼頭穿過樹林，一直通往山後的村落。她想起早班車的司機說過，天晴的日子，從那個山口可以望見對岸的燈塔。";
+const bodyText=(book,pos)=>book.text[pos]+(book.key===fixtures.epub.key?extendedText:"");
+const offsetLabel=offset=>offset?` · 字位 ${offset+1}`:"";
+let page=location.hash==="#read"?"read":"library",source="epub",draftRule="",issue="";
+const tabs={library:"書架",add:"加入書籍",sync:"同步"};
+const button=(label,action,primary=false,disabled=false)=>`<button type="button" data-action="${action}" ${primary?'class="primary"':''} ${disabled?"disabled":""}>${label}</button>`;
+const last=()=>state.books.find(book=>book.key===state.last);
+const locationText=(book,pos=book.pos)=>({EPUB:`第 ${pos+1} 章 · ${book.units[pos]}`,PDF:`第 ${pos+1} 頁`,TXT:`第 ${pos+1} 段`,WEB:`第 ${pos+1} 章 · ${book.units[pos]}`,Kindle:`Location ${book.units[pos]}`})[book.kind];
+function save(){
+  try{localStorage.setItem(storageKey,JSON.stringify(state))}catch{persistent=false}
+}
+function paint(message=""){
+  save();
+  document.querySelector("nav").innerHTML=Object.entries(tabs).map(([key,text])=>`<button data-action="${key}" ${page===key?'aria-current="page"':""}>${text}</button>`).join("");
+  get("screen").innerHTML=({library,add,sync,read})[page]();
+  get("app").toggleAttribute("data-reading",page==="read"&&!!document.querySelector(".spread"));
+  if(get("reading-size"))get("reading-size").value=get("size").value;
+  get("notice").textContent=[message,persistent?"":"此預覽只保留本次開啟期間的操作。"].filter(Boolean).join(" ");
+}
+function library(){
+  const book=last();
+  const groups=Map.groupBy(state.books,item=>item.work||item.key);
+  const shelves=Array.from(groups.values(),items=>{
+    const editions=Map.groupBy(items,item=>item.edition||item.key);
+    const status=state.statuses[workKey(items[0])];
+    const control=`<label class="work-status">作品狀態 <select aria-label="${escapeText(items[0].workTitle||items[0].title)} 作品狀態" data-status="${state.books.indexOf(items[0])}">${statuses.map(value=>`<option ${status===value?"selected":""}>${value}</option>`).join("")}</select></label>`;
+    return `<section class="work">${items.length>1?`<h3>${escapeText(items[0].workTitle)} <small>· ${editions.size} 個版本</small></h3>`:""}${control}${Array.from(editions.values(),entries=>`${items.length>1?`<p class="edition">${escapeText(entries[0].language||"原版")} · ${entries.length} 個來源</p>`:""}${entries.map(item=>{
+      const index=state.books.indexOf(item);
+      return `<div class="row"><span class="tag">${item.kind}</span><div class="item"><strong>${escapeText(item.title)}</strong><small>${locationText(item)} · ${item.cached?"已快取":item.origin}${item.dirty?" · 待同步":""}</small></div>${button("打開",`open-${index}`)}${items.length>1?button("獨立成書",`detach-${index}`):""}</div>`;
+    }).join("")}`).join("")}</section>`;
+  }).join("");
+  return `<div class="heading"><h1>我的書架</h1>${button("＋ 加入書籍","add")}</div>
+  <section class="hero"><div class="cover" aria-hidden="true">${escapeText(book.title)}</div><div><small>上次閱讀 · ${book.kind}</small><h2>${escapeText(book.title)}</h2><small>${locationText(book)}　·　${book.origin}</small><br>${button("繼續閱讀　→","resume")}</div></section>
+  <div class="heading"><h2>所有作品</h2><small>${groups.size} 部 · ${state.books.length} 個來源</small></div>${shelves}`;
+}
+const choices={epub:"本機 EPUB",pdf:"本機 PDF",txt:"本機 TXT",dav:"WebDAV · PDF",rename:"WebDAV · 改名 EPUB",web:"網站",kindle:"Kindle JP",island:"本機 EPUB · 島的另一面",translated:"Kindle JP · 島的另一面（日譯）"};
+function sample(){return fixtures[source==="dav"?"pdf":source==="rename"?"epub":source]}
+function websiteMetadata(rule){
+  const dom=new DOMParser().parseFromString('<article data-work="17" data-chapter="1"><h1>島的另一面</h1><span class="author">余霖</span></article>',"text/html");
+  if(rule.host!=="coast.example")throw Error("網域不符");
+  const select=field=>{if(typeof rule[field]!=="string"||!rule[field])throw Error(`欠缺 ${field} 選擇器`);return dom.querySelector(rule[field])};
+  const id=select("work")?.getAttribute("data-work"), title=select("title")?.textContent.trim(),author=select("author")?.textContent.trim(),chapter=select("chapter")?.getAttribute("data-chapter");
+  if(!id||!title||!chapter)throw Error("找不到書籍 ID、書名或章節");
+  return {key:`site:coast:${id}`,title,author:author||"",chapter};
+}
+function add(){
+  const book=sample(),dav=source==="dav"||source==="rename";
+  const label={rename:"/旅行/新版檔名.epub",dav:"/圖集/港口.pdf",epub:"沿岸夜車.epub",pdf:"港口圖集.pdf",txt:"notes.txt",web:"coast.example/books/17/1",kindle:"Kindle Japan · 模擬帳戶",island:"島的另一面.epub",translated:"Kindle Japan · 小川澪譯本"}[source];
+  let description=source==="txt"?"輸入書名建立閱讀記錄。下次加入同一份筆記時可沿用此書名。":`${escapeText(book.title)}　·　${book.author}<br><small>識別鍵 <code>${book.key}</code></small>`;
+  if(source==="web"){try{const data=websiteMetadata(state.rule);description=`${escapeText(data.title)} · ${escapeText(data.author)} · 章節 ${data.chapter}<br><small>識別鍵 <code>${data.key}</code></small>`}catch{description="規則未能識別書籍"}}
+  const existing=state.books.some(item=>item.key===book.key);
+  const unavailable=dav&&!state.online&&!state.books.some(item=>item.key===book.key&&item.cached);
+  const signedOut=book.kind==="Kindle"&&!state.login;
+  const match=state.books.find(item=>item.key===book.related);
+  const saved=state.books.find(item=>item.key===book.key);
+  const sameWork=match?.work&&saved?.work===match.work;
+  const sameEdition=sameWork&&(saved.edition||saved.key)===(match.edition||match.key);
+  return `<div class="heading"><h1>加入書籍</h1></div><div class="stack"><label>選擇來源樣本 <select id="source">${Object.entries(choices).map(([key,text])=>`<option value="${key}" ${key===source?"selected":""}>${text}</option>`).join("")}</select></label></div>
+  <section class="panel"><small>${label}</small><h2>${signedOut?"登入 Kindle":source==="txt"?"補上書籍資料":"核對書籍資料"}</h2><p>${signedOut?"在平台視窗登入後，讀取目前書籍的資料。":description}</p>
+  ${source==="txt"?'<label>書名<input id="txtTitle" placeholder="例如：渡輪筆記" maxlength="80"></label><label>版本（選填）<input id="txtEdition" placeholder="例如：2026 冬季" maxlength="80"></label>':""}
+  ${source==="web"?`<details ${draftRule||issue?"open":""}><summary>編輯網站規則 · JSON</summary><p><small>在內置章節 HTML 上測試選擇器，成功後套用。</small></p><textarea aria-label="網站規則" id="rules">${escapeText(draftRule||JSON.stringify(state.rule,null,2))}</textarea>${button("測試並套用","rule")}</details>`:""}
+  ${issue?`<p role="alert">${escapeText(issue)}</p>`:""}
+  ${match&&!signedOut?`<label>與書架上《${escapeText(match.title)}》的關係 <small>${escapeText(book.language)} · ${escapeText(book.author)}</small><select id="relation"><option value="separate">獨立成書</option><option value="edition" ${sameEdition?"selected":""}>同一版本，另加來源</option><option value="translation" ${sameWork&&!sameEdition?"selected":""}>同一作品，另一譯本／版本</option></select></label>`:""}
+  <p class="meta">${signedOut?"登入、書架及 Location 均為樣本。":unavailable?"離線，這本書未下載。連線後可以再試。":existing?"與書架上的記錄相符，會沿用原有進度。":dav?"下載至本機後可離線重開。":"加入後會開啟第一個閱讀位置。"}</p>
+  ${signedOut?button("模擬登入","login",true,!state.online):button(dav?"快取並閱讀":existing?"沿用記錄並閱讀":"加入並閱讀","import",true,unavailable||!!issue||(source==="web"||book.kind==="Kindle")&&!state.online)}
+  ${button("取消","library")}</section>`;
+}
+const isWide=()=>get("app").getBoundingClientRect().width>=600;
+function read(){
+  const book=last(),pos=book.pos,remote=["WEB","Kindle"].includes(book.kind);
+  if(remote&&!state.online)return `<div class="heading"><h1>${escapeText(book.title)}</h1></div><section class="panel"><p>此來源需要連線。已保留 ${locationText(book)}。</p>${button("連線後重試","online")}</section>`;
+  const wide=isWide(),start=pos;
+  const pages=book.text.slice(start,start+(wide?2:1));
+  return `<section class="spread ${wide?"paired":""}" tabindex="0" data-start="${start}" aria-label="${escapeText(book.title)} · ${wide?"對頁":"單頁"}">${pages.map((text,offset)=>{
+    const leaf=start+offset;
+    const from=offset===0?book.offset||0:0;
+    return `<article class="leaf"><h2>${locationText(book,leaf)}</h2><p data-leaf="${leaf}" data-offset="${from}">${escapeText(bodyText(book,leaf).slice(from))}</p></article>`;
+  }).join("")}</section>
+  <div class="reader-bar">${button(book.offset?"回本節開頭":wide?"← 上一對頁":"← 上一頁","prev",false,start===0&&!book.offset)}<button popovertarget="reader-tools">閱讀工具</button>${button(wide?"下一對頁 →":"下一頁 →","next",false,start+pages.length>=book.text.length)}</div>
+  <aside id="reader-tools" popover aria-label="閱讀工具"><h2>${escapeText(book.title)}</h2><small>${escapeText(book.author||"私人筆記")} · ${book.origin}${remote?" · WebView 樣本":""}</small><p><span id="anchor">${locationText(book)}${offsetLabel(book.offset)}</span> · ${state.statuses[workKey(book)]}</p>
+  <label>版面 <select id="reading-size">${get("size").innerHTML}</select></label><details><summary>來源識別</summary><code>${escapeText(book.key)}</code></details>
+  <div class="bar">${button("← 書架","library")}<button popovertarget="reader-tools" popovertargetaction="hide">返回正文</button></div></aside>`;
+}
+let layoutWidth=get("app").clientWidth,layoutHeight=window.innerHeight;
+function captureRow(){
+  const spread=document.querySelector(".spread");
+  if(!spread||get("app").clientWidth!==layoutWidth||window.innerHeight!==layoutHeight)return;
+  const bounds=spread.getBoundingClientRect(),top=Math.max(0,bounds.top+spread.clientTop),bottom=Math.min(innerHeight,bounds.bottom);
+  if(bottom<=top)return;
+  let first;
+  for(const paragraph of spread.querySelectorAll("[data-leaf]")){
+    const node=paragraph.firstChild;
+    if(!node)continue;
+    const range=document.createRange();
+    let low=0,high=node.length;
+    while(low<high){
+      const mid=Math.floor((low+high)/2);range.setStart(node,mid);range.setEnd(node,mid+1);
+      if(range.getBoundingClientRect().bottom<=top)low=mid+1;else high=mid;
+    }
+    if(low===node.length)continue;
+    range.setStart(node,low);range.setEnd(node,low+1);
+    const row=Math.max(top,range.getBoundingClientRect().top);
+    if(row>=bottom||first&&row>=first.row-1)continue;
+    first={row,pos:Number(paragraph.dataset.leaf),offset:Number(paragraph.dataset.offset)+low};
+  }
+  const book=last();
+  if(first&&(book.pos!==first.pos||book.offset!==first.offset)){
+    book.pos=first.pos;book.offset=first.offset;book.dirty=true;save();
+    get("anchor").textContent=locationText(book)+offsetLabel(book.offset);
+  }
+}
+function sync(){
+  const pending=state.books.filter(book=>book.dirty);
+  const book=last(), conflict=Object.keys(state.conflicts).length;
+  return `<div class="heading"><h1>閱讀進度同步</h1>${button(state.online?"切換離線":"恢復連線","online")}</div>
+  <section class="panel"><small>WebDAV · 模擬儲存空間</small><h2>${state.online?"已連線":"離線"} · ${pending.length} 個來源位置、${Object.keys(state.changedStatuses).length} 個作品狀態待同步</h2>${button("立即同步","send",true,!state.online)}</section>
+  <h2>裝置記錄</h2>${state.books.map((item,index)=>`<div class="row"><div class="item"><strong>${escapeText(item.title)}</strong><small>本機　${locationText(item)}${offsetLabel(item.offset)} · ${state.statuses[workKey(item)]}<br>遠端　${state.remote[item.key]===undefined?"尚無記錄":locationText(item,state.remote[item.key])+offsetLabel(state.remoteOffsets[item.key])} · ${state.remoteStatuses[workKey(item)]||"尚無狀態"}</small></div>${state.conflicts[item.key]?`<div>${button("保留本機",`local-${index}`)} ${button("採用遠端",`remote-${index}`)}</div>`:""}</div>`).join("")}
+  <details><summary>試另一部裝置續讀</summary><p>用「${escapeText(book.title)}」試收取手機位置，或試兩部裝置各自更改後揀選位置。</p><div class="bar">${button("手機讀到另一節","advance",false,book.dirty||!state.online)}${button("產生位置衝突","conflict",false,!!conflict||!state.online)}</div></details>`;
+}
+function act(action){
+  if(page==="read")captureRow();
+  if(Object.hasOwn(tabs,action)){page=action;issue="";draftRule="";paint();return}
+  const book=last();let message="";
+  if(action.startsWith("detach-")){
+    const item=state.books[Number(action.slice(7))],status=state.statuses[workKey(item)];delete item.work;delete item.workTitle;delete item.edition;setStatus(item.key,status);message="已獨立成書，保留作品狀態及閱讀位置。";
+  }else if(action.startsWith("open-")||action==="resume"){
+    if(action!=="resume")state.last=state.books[Number(action.slice(5))].key;
+    page="read";beginReading(last());
+  }else if(action==="online"){state.online=!state.online;if(page==="read")beginReading(last())}
+  else if(action==="login"){state.login=true;message="模擬登入完成，可以核對書籍資料。"}
+  else if(action==="rule"){
+    draftRule=get("rules").value;
+    try{const parsed=JSON.parse(draftRule);websiteMetadata(parsed);state.rule=parsed;issue="";message="樣本成功擷取書名、書籍 ID 及章節。"}catch(error){issue=`規則測試失敗 · ${error.message}`}
+  }else if(action==="import"){
+    const entry={...sample()};
+    if(source==="txt"){
+      entry.title=get("txtTitle").value.trim().normalize("NFC");if(!entry.title){get("notice").textContent="請先輸入書名。";get("txtTitle").focus();return}
+      const edition=get("txtEdition").value.trim().normalize("NFC");
+      entry.key="manual:"+JSON.stringify([entry.title,edition]);
+      if(edition)entry.title+=`（${edition}）`;
+      if(state.books.some(item=>item.key===entry.key)&&!confirm("同書名及版本已經有記錄。沿用該閱讀記錄？取消後可以修改版本。"))return;
+    }
+    if(source==="web")Object.assign(entry,websiteMetadata(state.rule));
+    const dav=source==="dav"||source==="rename";
+    const existing=state.books.find(item=>item.key===entry.key);
+    const relation=get("relation")?.value;
+    const target=state.books.find(item=>item.key===entry.related);
+    const catalogItem=existing||entry;
+    if(target&&relation&&relation!=="separate"){
+      const combined=statuses[Math.max(statuses.indexOf(state.statuses[workKey(target)]),statuses.indexOf(state.statuses[workKey(catalogItem)]),0)];
+      target.work??=crypto.randomUUID();target.workTitle??=target.title;
+      catalogItem.work=target.work;catalogItem.workTitle=target.workTitle;
+      catalogItem.edition=relation==="edition"?(target.edition||target.key):catalogItem.key;
+      setStatus(target.work,combined);
+    }else if(target&&relation==="separate"){
+      const status=state.statuses[workKey(catalogItem)]||"unread";
+      delete catalogItem.work;delete catalogItem.workTitle;delete catalogItem.edition;
+      setStatus(catalogItem.key,status);
+    }
+    if(existing){if(dav)existing.cached=true;message="沿用原有書籍及閱讀位置。"}
+    else state.books.push({...entry,origin:dav?"WebDAV":source==="pdf"?"本機檔案":entry.origin,pos:0,dirty:true,cached:dav});
+    state.last=entry.key;page="read";beginReading(last());
+  }else if(action==="next"||action==="prev"){
+    const step=isWide()?2:1;
+    const start=Number(document.querySelector(".spread").dataset.start);
+    const visibleStart=Number(document.querySelector(".spread [data-leaf]").dataset.offset);
+    book.pos=action==="prev"&&visibleStart?start:Math.max(0,Math.min(book.text.length-1,start+(action==="next"?step:-step)));book.offset=0;book.dirty=true;
+  }else if(action==="advance"){state.remote[book.key]=(book.pos+1)%4;state.remoteOffsets[book.key]=0;message="手機位置已更新，按「立即同步」收取。"}
+  else if(action==="conflict"){book.dirty=true;state.remote[book.key]=(book.pos+2)%4;state.remoteOffsets[book.key]=0;state.conflicts[book.key]=true;message="兩部裝置各有更新，請選擇續讀位置。"}
+  else if(action.startsWith("local-")||action.startsWith("remote-")){
+    const [choice,index]=action.split("-"),item=state.books[Number(index)];
+    if(!state.online){paint("請恢復連線後選擇。");return}
+    if(choice==="remote"){item.pos=state.remote[item.key];item.offset=state.remoteOffsets[item.key]||0}
+    else{state.remote[item.key]=item.pos;state.remoteOffsets[item.key]=item.offset||0}
+    item.dirty=false;delete state.conflicts[item.key];message="已套用所選位置。";
+  }else if(action==="send"){
+    for(const item of state.books){
+      if(state.conflicts[item.key])continue;
+      if(item.dirty){state.remote[item.key]=item.pos;state.remoteOffsets[item.key]=item.offset||0;item.dirty=false}
+      else if(state.remote[item.key]!==undefined){item.pos=state.remote[item.key];item.offset=state.remoteOffsets[item.key]||0}
+    }
+    for(const key of new Set(state.books.map(workKey))){
+      if(state.changedStatuses[key])state.remoteStatuses[key]=state.statuses[key];
+      else if(state.remoteStatuses[key])state.statuses[key]=state.remoteStatuses[key];
+    }
+    state.changedStatuses={};
+    message=Object.keys(state.conflicts).length?"其餘記錄已同步，請處理不同位置。":"本機與模擬遠端位置一致。";
+  }
+  paint(message);
+}
+get("app").addEventListener("click",event=>{const target=event.target.closest("[data-action]");if(target&&!target.disabled)act(target.dataset.action)});
+get("app").addEventListener("change",event=>{
+  if(event.target.hasAttribute("data-status")){
+    const item=state.books[Number(event.target.dataset.status)];setStatus(workKey(item),event.target.value);paint("已更新整部作品的狀態。");
+  }
+  if(event.target.id==="source"){source=event.target.value;issue="";draftRule="";paint()}
+  if(event.target.id==="size"||event.target.id==="reading-size"){
+    captureRow();
+    get("size").value=event.target.value;
+    get("app").dataset.size=event.target.value;
+  }
+});
+get("reset").onclick=()=>{state=initial();prepareState();page="library";source="epub";issue="";draftRule="";paint("已重設原型樣本。")};
+function reflow(){
+  const width=get("app").clientWidth,height=innerHeight;
+  if(width===layoutWidth&&height===layoutHeight)return;
+  layoutWidth=width;layoutHeight=height;
+  if(page==="read"){
+    paint();
+    const spread=document.querySelector(".spread");
+    if(spread&&spread.getBoundingClientRect().top<0)spread.scrollIntoView({block:"start"});
+  }
+}
+new ResizeObserver(reflow).observe(get("app"));
+window.addEventListener("resize",reflow);
+document.addEventListener("scroll",event=>{if(event.target===document||event.target.matches?.(".spread"))captureRow()},true);
+window.addEventListener("pagehide",captureRow);
+if(page==="read")beginReading(last());
+paint();
+</script>
+</html>
