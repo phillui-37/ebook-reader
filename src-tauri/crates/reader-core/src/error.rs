@@ -60,4 +60,10 @@ pub enum CoreError {
 
     #[error("Invalid enum value '{value}' for {kind}")]
     InvalidEnumValue { kind: &'static str, value: String },
+
+    #[error("Unsupported local book format for '{path}': {detail}")]
+    UnsupportedFormat { path: String, detail: String },
+
+    #[error("Local document parse error ({format}): {detail}")]
+    LocalParse { format: &'static str, detail: String },
 }

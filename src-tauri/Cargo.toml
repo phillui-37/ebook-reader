@@ -26,3 +26,6 @@ chrono = "0.4"
 base64 = "0.22"
 reader_core = { path = "crates/reader-core" }
 tauri-plugin-external-webview = { path = "plugins/external-webview" }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+rfd = "0.15"

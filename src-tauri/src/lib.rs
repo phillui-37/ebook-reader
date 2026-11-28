@@ -108,7 +108,16 @@ pub fn run() {
             backend_adapter::restore_external_position,
             backend_adapter::set_work_status,
             backend_adapter::detach_source,
-            backend_adapter::save_stage1_check
+            backend_adapter::save_stage1_check,
+            backend_adapter::pick_local_book_file,
+            backend_adapter::import_local_file_bytes,
+            backend_adapter::inspect_local_file,
+            backend_adapter::match_local_candidates,
+            backend_adapter::open_local_book,
+            backend_adapter::relink_local_source_file,
+            backend_adapter::load_epub_chapter,
+            backend_adapter::read_local_book_bytes,
+            backend_adapter::save_local_position
         ])
         .run(tauri::generate_context!())
         .expect("error while running Yean Reader");

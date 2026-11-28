@@ -10,9 +10,10 @@ use uuid::Uuid;
 use crate::error::CoreError;
 use crate::rules::parse_site_profile;
 use crate::types::{
-    BootstrapState, CheckStatus, EditionSummary, PositionPrecision, ReadingDirection,
-    SiteProfileSummary, SourcePosition, SourceRecord, SourceRelation, SpreadMode,
-    Stage1Capability, Stage1CheckRecord, UpsertSourceInput, WorkStatus, WorkSummary,
+    BootstrapState, CandidateMatch, CandidateMatchKind, CheckStatus, EditionSummary,
+    PositionPrecision, ReadingDirection, SiteProfileSummary, SourcePosition, SourceRecord,
+    SourceRelation, SpreadMode, Stage1Capability, Stage1CheckRecord, UpsertSourceInput, WorkStatus,
+    WorkSummary,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -122,6 +123,7 @@ impl ReaderStore {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         conn.execute_batch(SCHEMA_SQL)?;
+        ensure_stage2_columns(&conn)?;
 
         let store = Self { conn };
         if let Some(dir) = seed_profiles_dir {
@@ -324,7 +326,8 @@ impl ReaderStore {
         let row = self
             .conn
             .query_row(
-                "SELECT source_id, edition_id, work_id, provider_id, identity_key, title, author, url, language, direction_pref
+                "SELECT source_id, edition_id, work_id, provider_id, identity_key, title, author, url,
+                        language, file_hash, file_size, edition_label, detected_direction, direction_pref
                  FROM sources
                  WHERE source_id = ?1",
                 params![source_id],
@@ -339,7 +342,11 @@ impl ReaderStore {
                         row.get::<_, String>(6)?,
                         row.get::<_, String>(7)?,
                         row.get::<_, Option<String>>(8)?,
-                        row.get::<_, String>(9)?,
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, Option<i64>>(10)?,
+                        row.get::<_, Option<String>>(11)?,
+                        row.get::<_, Option<String>>(12)?,
+                        row.get::<_, String>(13)?,
                     ))
                 },
             )
@@ -355,12 +362,20 @@ impl ReaderStore {
             author,
             url,
             language,
+            file_hash,
+            file_size,
+            edition_label,
+            detected_dir_str,
             dir_str,
         )) = row
         else {
             return Ok(None);
         };
 
+        let detected_direction = detected_dir_str
+            .as_deref()
+            .map(ReadingDirection::from_str)
+            .transpose()?;
         let position = self.load_position(&sid)?;
         Ok(Some(SourceRecord {
             source_id: sid,
@@ -372,6 +387,10 @@ impl ReaderStore {
             author,
             url,
             language,
+            file_hash,
+            file_size: file_size.and_then(|v| u64::try_from(v).ok()),
+            edition_label,
+            detected_direction,
             direction_pref: ReadingDirection::from_str(&dir_str)?,
             position,
         }))
@@ -382,7 +401,8 @@ impl ReaderStore {
             .conn
             .query_row(
                 "SELECT chapter_id, chapter_title, url, paragraph_index, char_offset,
-                        first_line_snippet, kindle_location, precision, direction, spread_mode, updated_at
+                        first_line_snippet, kindle_location, epub_cfi, page_number, page_ratio,
+                        content_hash, precision, direction, spread_mode, updated_at
                  FROM source_positions
                  WHERE source_id = ?1",
                 params![source_id],
@@ -395,10 +415,14 @@ impl ReaderStore {
                         row.get::<_, Option<u32>>(4)?,
                         row.get::<_, Option<String>>(5)?,
                         row.get::<_, Option<String>>(6)?,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, String>(8)?,
-                        row.get::<_, String>(9)?,
-                        row.get::<_, String>(10)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<u32>>(8)?,
+                        row.get::<_, Option<f64>>(9)?,
+                        row.get::<_, Option<String>>(10)?,
+                        row.get::<_, String>(11)?,
+                        row.get::<_, String>(12)?,
+                        row.get::<_, String>(13)?,
+                        row.get::<_, String>(14)?,
                     ))
                 },
             )
@@ -412,6 +436,10 @@ impl ReaderStore {
             char_offset,
             first_line_snippet,
             kindle_location,
+            epub_cfi,
+            page_number,
+            page_ratio,
+            content_hash,
             precision_str,
             direction_str,
             spread_str,
@@ -429,6 +457,10 @@ impl ReaderStore {
             char_offset,
             first_line_snippet,
             kindle_location,
+            epub_cfi,
+            page_number,
+            page_ratio,
+            content_hash,
             precision: PositionPrecision::from_str(&precision_str)?,
             direction: ReadingDirection::from_str(&direction_str)?,
             spread_mode: SpreadMode::from_str(&spread_str)?,
@@ -439,7 +471,8 @@ impl ReaderStore {
     pub fn list_works(&self) -> Result<Vec<WorkSummary>, CoreError> {
         let mut pos_stmt = self.conn.prepare(
             "SELECT source_id, chapter_id, chapter_title, url, paragraph_index, char_offset,
-                    first_line_snippet, kindle_location, precision, direction, spread_mode, updated_at
+                    first_line_snippet, kindle_location, epub_cfi, page_number, page_ratio,
+                    content_hash, precision, direction, spread_mode, updated_at
              FROM source_positions",
         )?;
         let pos_rows = pos_stmt.query_map([], |row| {
@@ -452,10 +485,14 @@ impl ReaderStore {
                 row.get::<_, Option<u32>>(5)?,
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, Option<String>>(7)?,
-                row.get::<_, String>(8)?,
-                row.get::<_, String>(9)?,
-                row.get::<_, String>(10)?,
-                row.get::<_, String>(11)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<u32>>(9)?,
+                row.get::<_, Option<f64>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, String>(13)?,
+                row.get::<_, String>(14)?,
+                row.get::<_, String>(15)?,
             ))
         })?;
 
@@ -470,6 +507,10 @@ impl ReaderStore {
                 char_offset,
                 first_line_snippet,
                 kindle_location,
+                epub_cfi,
+                page_number,
+                page_ratio,
+                content_hash,
                 precision_str,
                 direction_str,
                 spread_str,
@@ -485,6 +526,10 @@ impl ReaderStore {
                     char_offset,
                     first_line_snippet,
                     kindle_location,
+                    epub_cfi,
+                    page_number,
+                    page_ratio,
+                    content_hash,
                     precision: PositionPrecision::from_str(&precision_str)?,
                     direction: ReadingDirection::from_str(&direction_str)?,
                     spread_mode: SpreadMode::from_str(&spread_str)?,
@@ -494,7 +539,8 @@ impl ReaderStore {
         }
 
         let mut src_stmt = self.conn.prepare(
-            "SELECT source_id, edition_id, work_id, provider_id, identity_key, title, author, url, language, direction_pref
+            "SELECT source_id, edition_id, work_id, provider_id, identity_key, title, author, url,
+                    language, file_hash, file_size, edition_label, detected_direction, direction_pref
              FROM sources
              ORDER BY created_at ASC, source_id ASC",
         )?;
@@ -509,7 +555,11 @@ impl ReaderStore {
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
                 row.get::<_, Option<String>>(8)?,
-                row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<i64>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, String>(13)?,
             ))
         })?;
 
@@ -525,9 +575,17 @@ impl ReaderStore {
                 author,
                 url,
                 language,
+                file_hash,
+                file_size,
+                edition_label,
+                detected_dir_str,
                 dir_str,
             ) = row?;
             let position = positions_by_source.remove(&source_id);
+            let detected_direction = detected_dir_str
+                .as_deref()
+                .map(ReadingDirection::from_str)
+                .transpose()?;
             sources_by_edition
                 .entry(edition_id.clone())
                 .or_default()
@@ -541,6 +599,10 @@ impl ReaderStore {
                     author,
                     url,
                     language,
+                    file_hash,
+                    file_size: file_size.and_then(|v| u64::try_from(v).ok()),
+                    edition_label,
+                    detected_direction,
                     direction_pref: ReadingDirection::from_str(&dir_str)?,
                     position,
                 });
@@ -656,6 +718,18 @@ impl ReaderStore {
                     .clone()
                     .filter(|s| !s.trim().is_empty())
                     .or(existing.language.clone());
+                let new_file_hash = input
+                    .file_hash
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(existing.file_hash.clone());
+                let new_file_size = input.file_size.or(existing.file_size);
+                let new_edition_label = input
+                    .edition_label
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(existing.edition_label.clone());
+                let new_detected_dir = input.detected_direction.or(existing.detected_direction);
 
                 let target_work_move = input
                     .target_work_id
@@ -666,15 +740,17 @@ impl ReaderStore {
                 if let Some(target_wid) = target_work_move {
                     let old_work_status = get_work_status_tx(&tx, &existing.work_id)?;
                     let target_work_status = get_work_status_tx(&tx, target_wid)?;
-                    let merged_status = old_work_status
-                        .max(target_work_status)
-                        .max(WorkStatus::Reading);
+                    let mut merged_status = old_work_status.max(target_work_status);
+                    if input.position.is_some() || !input.provider_id.starts_with("local-") {
+                        merged_status = merged_status.max(WorkStatus::Reading);
+                    }
 
                     let dest_edition_id = resolve_or_create_edition_tx(
                         &tx,
                         target_wid,
                         relation,
                         new_lang.as_deref(),
+                        new_edition_label.as_deref(),
                         &input.provider_id,
                         &now,
                     )?;
@@ -682,8 +758,10 @@ impl ReaderStore {
                     tx.execute(
                         "UPDATE sources
                          SET edition_id = ?1, work_id = ?2, provider_id = ?3, identity_key = ?4,
-                             title = ?5, author = ?6, url = ?7, language = ?8, direction_pref = ?9, updated_at = ?10
-                         WHERE source_id = ?11",
+                             title = ?5, author = ?6, url = ?7, language = ?8,
+                             file_hash = ?9, file_size = ?10, edition_label = ?11, detected_direction = ?12,
+                             direction_pref = ?13, updated_at = ?14
+                         WHERE source_id = ?15",
                         params![
                             dest_edition_id,
                             target_wid,
@@ -693,6 +771,10 @@ impl ReaderStore {
                             new_author,
                             new_url,
                             new_lang,
+                            new_file_hash,
+                            new_file_size.and_then(|v| i64::try_from(v).ok()),
+                            new_edition_label,
+                            new_detected_dir.map(|d| d.as_str()),
                             direction_pref.as_str(),
                             now,
                             existing.source_id,
@@ -710,8 +792,10 @@ impl ReaderStore {
                     tx.execute(
                         "UPDATE sources
                          SET provider_id = ?1, identity_key = ?2, title = ?3, author = ?4,
-                             url = ?5, language = ?6, direction_pref = ?7, updated_at = ?8
-                         WHERE source_id = ?9",
+                             url = ?5, language = ?6,
+                             file_hash = ?7, file_size = ?8, edition_label = ?9, detected_direction = ?10,
+                             direction_pref = ?11, updated_at = ?12
+                         WHERE source_id = ?13",
                         params![
                             input.provider_id,
                             input.identity_key,
@@ -719,6 +803,10 @@ impl ReaderStore {
                             new_author,
                             new_url,
                             new_lang,
+                            new_file_hash,
+                            new_file_size.and_then(|v| i64::try_from(v).ok()),
+                            new_edition_label,
+                            new_detected_dir.map(|d| d.as_str()),
                             direction_pref.as_str(),
                             now,
                             existing.source_id,
@@ -726,7 +814,11 @@ impl ReaderStore {
                     )?;
 
                     let cur_status = get_work_status_tx(&tx, &existing.work_id)?;
-                    let next_status = cur_status.max(WorkStatus::Reading);
+                    let next_status = if input.position.is_some() || !input.provider_id.starts_with("local-") {
+                        cur_status.max(WorkStatus::Reading)
+                    } else {
+                        cur_status
+                    };
                     tx.execute(
                         "UPDATE works SET status = ?1, updated_at = ?2 WHERE work_id = ?3",
                         params![next_status.as_str(), now, existing.work_id],
@@ -746,6 +838,13 @@ impl ReaderStore {
                 let clean_author = input.author.trim().to_string();
                 let clean_url = input.url.trim().to_string();
                 let clean_lang = input.language.clone().filter(|s| !s.trim().is_empty());
+                let clean_hash = input.file_hash.clone().filter(|s| !s.trim().is_empty());
+                let clean_edition_label = input.edition_label.clone().filter(|s| !s.trim().is_empty());
+                let initial_status = if input.position.is_some() || !input.provider_id.starts_with("local-") {
+                    WorkStatus::Reading
+                } else {
+                    WorkStatus::Unread
+                };
 
                 let attach_work_id = input
                     .target_work_id
@@ -755,7 +854,7 @@ impl ReaderStore {
 
                 let (work_id, edition_id) = if let Some(target_wid) = attach_work_id {
                     let target_status = get_work_status_tx(&tx, target_wid)?;
-                    let merged_status = target_status.max(WorkStatus::Reading);
+                    let merged_status = target_status.max(initial_status);
                     tx.execute(
                         "UPDATE works SET status = ?1, updated_at = ?2 WHERE work_id = ?3",
                         params![merged_status.as_str(), now, target_wid],
@@ -765,6 +864,7 @@ impl ReaderStore {
                         target_wid,
                         relation,
                         clean_lang.as_deref(),
+                        clean_edition_label.as_deref(),
                         &input.provider_id,
                         &now,
                     )?;
@@ -778,7 +878,7 @@ impl ReaderStore {
                             wid,
                             clean_title,
                             clean_author,
-                            WorkStatus::Reading.as_str(),
+                            initial_status.as_str(),
                             source_id,
                             now,
                             now,
@@ -786,8 +886,9 @@ impl ReaderStore {
                         ],
                     )?;
                     let ed_id = Uuid::new_v4().to_string();
-                    let label = clean_lang
+                    let label = clean_edition_label
                         .clone()
+                        .or_else(|| clean_lang.clone())
                         .unwrap_or_else(|| "原版".to_string());
                     tx.execute(
                         "INSERT INTO editions (edition_id, work_id, label, language, sort_order, created_at)
@@ -800,8 +901,9 @@ impl ReaderStore {
                 tx.execute(
                     "INSERT INTO sources (
                         source_id, edition_id, work_id, provider_id, identity_key,
-                        title, author, url, language, direction_pref, created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        title, author, url, language, file_hash, file_size, edition_label,
+                        detected_direction, direction_pref, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                     params![
                         source_id,
                         edition_id,
@@ -812,6 +914,10 @@ impl ReaderStore {
                         clean_author,
                         clean_url,
                         clean_lang,
+                        clean_hash,
+                        input.file_size.and_then(|v| i64::try_from(v).ok()),
+                        clean_edition_label,
+                        input.detected_direction.map(|d| d.as_str()),
                         direction_pref.as_str(),
                         now,
                         now,
@@ -823,48 +929,7 @@ impl ReaderStore {
         };
 
         if let Some(pos) = input.position {
-            let pos_ts = if pos.updated_at.trim().is_empty() {
-                now.clone()
-            } else {
-                pos.updated_at.clone()
-            };
-            tx.execute(
-                "INSERT INTO source_positions (
-                    source_id, chapter_id, chapter_title, url, paragraph_index, char_offset,
-                    first_line_snippet, kindle_location, precision, direction, spread_mode, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                ON CONFLICT(source_id) DO UPDATE SET
-                    chapter_id = excluded.chapter_id,
-                    chapter_title = excluded.chapter_title,
-                    url = excluded.url,
-                    paragraph_index = excluded.paragraph_index,
-                    char_offset = excluded.char_offset,
-                    first_line_snippet = excluded.first_line_snippet,
-                    kindle_location = excluded.kindle_location,
-                    precision = excluded.precision,
-                    direction = excluded.direction,
-                    spread_mode = excluded.spread_mode,
-                    updated_at = excluded.updated_at",
-                params![
-                    source_id,
-                    pos.chapter_id,
-                    pos.chapter_title,
-                    pos.url,
-                    pos.paragraph_index,
-                    pos.char_offset,
-                    pos.first_line_snippet,
-                    pos.kindle_location,
-                    pos.precision.as_str(),
-                    pos.direction.as_str(),
-                    pos.spread_mode.as_str(),
-                    pos_ts,
-                ],
-            )?;
-
-            tx.execute(
-                "UPDATE works SET last_read_source_id = ?1, last_read_at = ?2, updated_at = ?3 WHERE work_id = ?4",
-                params![source_id, pos_ts, now, final_work_id],
-            )?;
+            upsert_position_tx(&tx, &source_id, &final_work_id, &pos, &now)?;
         } else {
             recompute_work_last_read_tx(&tx, &final_work_id, Some(&source_id), &now)?;
         }
@@ -963,6 +1028,329 @@ impl ReaderStore {
         tx.commit()?;
         self.list_works()
     }
+
+    pub fn get_work(&self, work_id: &str) -> Result<Option<WorkSummary>, CoreError> {
+        Ok(self.list_works()?.into_iter().find(|w| w.work_id == work_id))
+    }
+
+    pub fn mark_work_opened(&self, work_id: &str, source_id: &str) -> Result<(), CoreError> {
+        let now = now_utc_iso();
+        self.conn.execute(
+            "UPDATE works
+             SET status = CASE WHEN status = 'unread' THEN 'reading' ELSE status END,
+                 last_read_source_id = ?1,
+                 last_read_at = COALESCE(last_read_at, ?2),
+                 updated_at = ?2
+             WHERE work_id = ?3",
+            params![source_id, now, work_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_local_source_file(
+        &mut self,
+        source_id: &str,
+        new_path: &str,
+        file_hash: &str,
+        file_size: u64,
+        detected_direction: Option<ReadingDirection>,
+    ) -> Result<SourceRecord, CoreError> {
+        let now = now_utc_iso();
+        let existing = self
+            .get_source(source_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("source '{source_id}'")))?;
+        let final_detected = detected_direction.or(existing.detected_direction);
+        self.conn.execute(
+            "UPDATE sources
+             SET url = ?1, file_hash = ?2, file_size = ?3, detected_direction = ?4, updated_at = ?5
+             WHERE source_id = ?6",
+            params![
+                new_path,
+                file_hash,
+                i64::try_from(file_size).ok(),
+                final_detected.map(|d| d.as_str()),
+                now,
+                source_id
+            ],
+        )?;
+        self.get_source(source_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("source '{source_id}'")))
+    }
+
+    pub fn save_local_position(
+        &mut self,
+        source_id: &str,
+        position: SourcePosition,
+        direction_pref: Option<ReadingDirection>,
+    ) -> Result<Vec<WorkSummary>, CoreError> {
+        let tx = self.conn.transaction()?;
+        let now = now_utc_iso();
+        let work_id: String = tx
+            .query_row(
+                "SELECT work_id FROM sources WHERE source_id = ?1",
+                params![source_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("source '{source_id}'")))?;
+
+        if let Some(dir) = direction_pref {
+            tx.execute(
+                "UPDATE sources SET direction_pref = ?1, updated_at = ?2 WHERE source_id = ?3",
+                params![dir.as_str(), now, source_id],
+            )?;
+        }
+
+        let cur_status = get_work_status_tx(&tx, &work_id)?;
+        let next_status = cur_status.max(WorkStatus::Reading);
+        tx.execute(
+            "UPDATE works SET status = ?1, updated_at = ?2 WHERE work_id = ?3",
+            params![next_status.as_str(), now, work_id],
+        )?;
+
+        upsert_position_tx(&tx, source_id, &work_id, &position, &now)?;
+        tx.commit()?;
+        self.list_works()
+    }
+
+    pub fn find_local_candidates(
+        &self,
+        provider_id: &str,
+        file_hash: Option<&str>,
+        identity_key: Option<&str>,
+        title: Option<&str>,
+        author: Option<&str>,
+        edition_label: Option<&str>,
+    ) -> Result<Vec<CandidateMatch>, CoreError> {
+        let mut out = Vec::new();
+        let mut seen_sources = std::collections::HashSet::new();
+        let mut seen_work_title = std::collections::HashSet::new();
+
+        let works = self.list_works()?;
+
+        if let Some(hash) = file_hash.filter(|h| !h.trim().is_empty()) {
+            for work in &works {
+                for ed in &work.editions {
+                    for src in &ed.sources {
+                        if src.file_hash.as_deref() == Some(hash) && src.provider_id == provider_id {
+                            seen_sources.insert(src.source_id.clone());
+                            out.push(CandidateMatch {
+                                kind: CandidateMatchKind::ExactSourceHash,
+                                work_id: work.work_id.clone(),
+                                work_title: work.title.clone(),
+                                work_author: work.author.clone(),
+                                edition_id: Some(ed.edition_id.clone()),
+                                edition_label: Some(ed.label.clone()),
+                                source_id: Some(src.source_id.clone()),
+                                source_provider_id: Some(src.provider_id.clone()),
+                                source_url: Some(src.url.clone()),
+                                content_changed: false,
+                                reason: "檔案 SHA-256 完全相同（可能僅改名或移動位置）".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ikey) = identity_key.filter(|k| !k.trim().is_empty()) {
+            for work in &works {
+                for ed in &work.editions {
+                    for src in &ed.sources {
+                        if src.identity_key == ikey && !seen_sources.contains(&src.source_id) {
+                            seen_sources.insert(src.source_id.clone());
+                            let content_changed = match (src.file_hash.as_deref(), file_hash) {
+                                (Some(old), Some(new)) => old != new,
+                                _ => false,
+                            };
+                            let reason = if content_changed {
+                                "識別鍵相符但檔案內容雜湊已變更（同來源更新或改版）".to_string()
+                            } else {
+                                format!("識別鍵相符（{ikey}）")
+                            };
+                            out.push(CandidateMatch {
+                                kind: CandidateMatchKind::ExactIdentityKey,
+                                work_id: work.work_id.clone(),
+                                work_title: work.title.clone(),
+                                work_author: work.author.clone(),
+                                edition_id: Some(ed.edition_id.clone()),
+                                edition_label: Some(ed.label.clone()),
+                                source_id: Some(src.source_id.clone()),
+                                source_provider_id: Some(src.provider_id.clone()),
+                                source_url: Some(src.url.clone()),
+                                content_changed,
+                                reason,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let norm_title = title.map(normalize_match_text).unwrap_or_default();
+        let norm_author = author.map(normalize_match_text).unwrap_or_default();
+        let norm_edition = edition_label.map(normalize_match_text).unwrap_or_default();
+
+        if !norm_title.is_empty() {
+            for work in &works {
+                if seen_work_title.contains(&work.work_id) {
+                    continue;
+                }
+                let work_norm_title = normalize_match_text(&work.title);
+                let work_norm_author = normalize_match_text(&work.author);
+                let title_matches = work_norm_title == norm_title
+                    || work
+                        .editions
+                        .iter()
+                        .flat_map(|e| e.sources.iter())
+                        .any(|s| normalize_match_text(&s.title) == norm_title);
+
+                if !title_matches {
+                    continue;
+                }
+
+                let same_author = !norm_author.is_empty()
+                    && !work_norm_author.is_empty()
+                    && norm_author == work_norm_author;
+
+                let matching_ed = work.editions.iter().find(|e| {
+                    !norm_edition.is_empty() && normalize_match_text(&e.label) == norm_edition
+                });
+                let sample_src = matching_ed
+                    .and_then(|e| e.sources.first())
+                    .or_else(|| work.editions.first().and_then(|e| e.sources.first()));
+
+                if sample_src.is_some_and(|s| seen_sources.contains(&s.source_id))
+                    && work.editions.len() == 1
+                {
+                    continue;
+                }
+
+                seen_work_title.insert(work.work_id.clone());
+                let reason = if same_author {
+                    "書名與作者相符，請確認是否為同版來源、另一版本或同名異作".to_string()
+                } else {
+                    "書名相符（作者缺值或不同），請確認是否連結或獨立成書".to_string()
+                };
+                out.push(CandidateMatch {
+                    kind: CandidateMatchKind::SameTitleAuthor,
+                    work_id: work.work_id.clone(),
+                    work_title: work.title.clone(),
+                    work_author: work.author.clone(),
+                    edition_id: matching_ed.map(|e| e.edition_id.clone()),
+                    edition_label: matching_ed.map(|e| e.label.clone()),
+                    source_id: sample_src.map(|s| s.source_id.clone()),
+                    source_provider_id: sample_src.map(|s| s.provider_id.clone()),
+                    source_url: sample_src.map(|s| s.url.clone()),
+                    content_changed: false,
+                    reason,
+                });
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+fn ensure_stage2_columns(conn: &Connection) -> Result<(), CoreError> {
+    ensure_column(conn, "sources", "file_hash", "TEXT")?;
+    ensure_column(conn, "sources", "file_size", "INTEGER")?;
+    ensure_column(conn, "sources", "edition_label", "TEXT")?;
+    ensure_column(conn, "sources", "detected_direction", "TEXT")?;
+    ensure_column(conn, "source_positions", "epub_cfi", "TEXT")?;
+    ensure_column(conn, "source_positions", "page_number", "INTEGER")?;
+    ensure_column(conn, "source_positions", "page_ratio", "REAL")?;
+    ensure_column(conn, "source_positions", "content_hash", "TEXT")?;
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_sources_file_hash ON sources(file_hash);")?;
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, col_type: &str) -> Result<(), CoreError> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == column) {
+        let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {col_type}");
+        conn.execute(&alter, [])?;
+    }
+    Ok(())
+}
+
+fn normalize_match_text(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '《' | '》' | '「' | '」' | '『' | '』' | '【' | '】' | '〈' | '〉' | '·' | '・'
+                )
+        })
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn upsert_position_tx(
+    tx: &Transaction<'_>,
+    source_id: &str,
+    work_id: &str,
+    pos: &SourcePosition,
+    now: &str,
+) -> Result<(), CoreError> {
+    let pos_ts = if pos.updated_at.trim().is_empty() {
+        now.to_string()
+    } else {
+        pos.updated_at.clone()
+    };
+    tx.execute(
+        "INSERT INTO source_positions (
+            source_id, chapter_id, chapter_title, url, paragraph_index, char_offset,
+            first_line_snippet, kindle_location, epub_cfi, page_number, page_ratio,
+            content_hash, precision, direction, spread_mode, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        ON CONFLICT(source_id) DO UPDATE SET
+            chapter_id = excluded.chapter_id,
+            chapter_title = excluded.chapter_title,
+            url = excluded.url,
+            paragraph_index = excluded.paragraph_index,
+            char_offset = excluded.char_offset,
+            first_line_snippet = excluded.first_line_snippet,
+            kindle_location = excluded.kindle_location,
+            epub_cfi = excluded.epub_cfi,
+            page_number = excluded.page_number,
+            page_ratio = excluded.page_ratio,
+            content_hash = excluded.content_hash,
+            precision = excluded.precision,
+            direction = excluded.direction,
+            spread_mode = excluded.spread_mode,
+            updated_at = excluded.updated_at",
+        params![
+            source_id,
+            pos.chapter_id,
+            pos.chapter_title,
+            pos.url,
+            pos.paragraph_index,
+            pos.char_offset,
+            pos.first_line_snippet,
+            pos.kindle_location,
+            pos.epub_cfi,
+            pos.page_number,
+            pos.page_ratio,
+            pos.content_hash,
+            pos.precision.as_str(),
+            pos.direction.as_str(),
+            pos.spread_mode.as_str(),
+            pos_ts,
+        ],
+    )?;
+
+    tx.execute(
+        "UPDATE works SET last_read_source_id = ?1, last_read_at = ?2, updated_at = ?3 WHERE work_id = ?4",
+        params![source_id, pos_ts, now, work_id],
+    )?;
+    Ok(())
 }
 
 struct ExistingSourceRow {
@@ -973,6 +1361,10 @@ struct ExistingSourceRow {
     author: String,
     url: String,
     language: Option<String>,
+    file_hash: Option<String>,
+    file_size: Option<u64>,
+    edition_label: Option<String>,
+    detected_direction: Option<ReadingDirection>,
     direction_pref: ReadingDirection,
 }
 
@@ -985,9 +1377,16 @@ fn find_existing_source(
             return Ok(Some(found));
         }
     }
-    if !input.identity_key.trim().is_empty() {
+    if !input.identity_key.trim().is_empty() && !input.provider_id.starts_with("local-") {
         if let Some(found) = query_source_by_provider_and_key(tx, &input.provider_id, &input.identity_key)? {
             return Ok(Some(found));
+        }
+    }
+    if let Some(hash) = input.file_hash.as_deref().filter(|h| !h.trim().is_empty()) {
+        if let Some(found) = query_source_by_clause(tx, "file_hash = ?1", hash)? {
+            if found.edition_id != "" {
+                return Ok(Some(found));
+            }
         }
     }
     Ok(None)
@@ -999,7 +1398,8 @@ fn query_source_by_clause(
     param: &str,
 ) -> Result<Option<ExistingSourceRow>, CoreError> {
     let sql = format!(
-        "SELECT source_id, edition_id, work_id, title, author, url, language, direction_pref
+        "SELECT source_id, edition_id, work_id, title, author, url, language,
+                file_hash, file_size, edition_label, detected_direction, direction_pref
          FROM sources WHERE {where_clause} LIMIT 1"
     );
     let row = tx
@@ -1012,24 +1412,46 @@ fn query_source_by_clause(
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, Option<String>>(6)?,
-                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, String>(11)?,
             ))
         })
         .optional()?;
 
     match row {
-        Some((source_id, edition_id, work_id, title, author, url, language, dir_str)) => {
-            Ok(Some(ExistingSourceRow {
-                source_id,
-                edition_id,
-                work_id,
-                title,
-                author,
-                url,
-                language,
-                direction_pref: ReadingDirection::from_str(&dir_str)?,
-            }))
-        }
+        Some((
+            source_id,
+            edition_id,
+            work_id,
+            title,
+            author,
+            url,
+            language,
+            file_hash,
+            file_size,
+            edition_label,
+            detected_dir_str,
+            dir_str,
+        )) => Ok(Some(ExistingSourceRow {
+            source_id,
+            edition_id,
+            work_id,
+            title,
+            author,
+            url,
+            language,
+            file_hash,
+            file_size: file_size.and_then(|v| u64::try_from(v).ok()),
+            edition_label,
+            detected_direction: detected_dir_str
+                .as_deref()
+                .map(ReadingDirection::from_str)
+                .transpose()?,
+            direction_pref: ReadingDirection::from_str(&dir_str)?,
+        })),
         None => Ok(None),
     }
 }
@@ -1041,7 +1463,8 @@ fn query_source_by_provider_and_key(
 ) -> Result<Option<ExistingSourceRow>, CoreError> {
     let row = tx
         .query_row(
-            "SELECT source_id, edition_id, work_id, title, author, url, language, direction_pref
+            "SELECT source_id, edition_id, work_id, title, author, url, language,
+                    file_hash, file_size, edition_label, detected_direction, direction_pref
              FROM sources
              WHERE provider_id = ?1 AND identity_key = ?2
              ORDER BY created_at ASC
@@ -1056,25 +1479,47 @@ fn query_source_by_provider_and_key(
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, Option<String>>(6)?,
-                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, String>(11)?,
                 ))
             },
         )
         .optional()?;
 
     match row {
-        Some((source_id, edition_id, work_id, title, author, url, language, dir_str)) => {
-            Ok(Some(ExistingSourceRow {
-                source_id,
-                edition_id,
-                work_id,
-                title,
-                author,
-                url,
-                language,
-                direction_pref: ReadingDirection::from_str(&dir_str)?,
-            }))
-        }
+        Some((
+            source_id,
+            edition_id,
+            work_id,
+            title,
+            author,
+            url,
+            language,
+            file_hash,
+            file_size,
+            edition_label,
+            detected_dir_str,
+            dir_str,
+        )) => Ok(Some(ExistingSourceRow {
+            source_id,
+            edition_id,
+            work_id,
+            title,
+            author,
+            url,
+            language,
+            file_hash,
+            file_size: file_size.and_then(|v| u64::try_from(v).ok()),
+            edition_label,
+            detected_direction: detected_dir_str
+                .as_deref()
+                .map(ReadingDirection::from_str)
+                .transpose()?,
+            direction_pref: ReadingDirection::from_str(&dir_str)?,
+        })),
         None => Ok(None),
     }
 }
@@ -1098,10 +1543,23 @@ fn resolve_or_create_edition_tx(
     work_id: &str,
     relation: SourceRelation,
     language: Option<&str>,
+    edition_label: Option<&str>,
     provider_id: &str,
     now: &str,
 ) -> Result<String, CoreError> {
     if relation == SourceRelation::SameEdition {
+        if let Some(lbl) = edition_label.filter(|s| !s.trim().is_empty()) {
+            let matching_ed: Option<String> = tx
+                .query_row(
+                    "SELECT edition_id FROM editions WHERE work_id = ?1 AND label = ?2 ORDER BY sort_order ASC, created_at ASC LIMIT 1",
+                    params![work_id, lbl],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(ed_id) = matching_ed {
+                return Ok(ed_id);
+            }
+        }
         if let Some(lang) = language {
             let matching_ed: Option<String> = tx
                 .query_row(
@@ -1134,14 +1592,18 @@ fn resolve_or_create_edition_tx(
     )?;
 
     let edition_id = Uuid::new_v4().to_string();
-    let label = match relation {
-        SourceRelation::Translation => language
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("譯本 ({provider_id})")),
-        _ => language
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| "原版".to_string()),
-    };
+    let label = edition_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| match relation {
+            SourceRelation::Translation => language
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("譯本 ({provider_id})")),
+            _ => language
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| "原版".to_string()),
+        });
 
     tx.execute(
         "INSERT INTO editions (edition_id, work_id, label, language, sort_order, created_at)

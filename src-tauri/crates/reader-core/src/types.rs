@@ -239,6 +239,12 @@ impl FromStr for Stage1Capability {
 pub enum PositionPrecision {
     #[serde(rename = "first-line")]
     FirstLine,
+    #[serde(rename = "epub-cfi")]
+    EpubCfi,
+    #[serde(rename = "pdf-page")]
+    PdfPage,
+    #[serde(rename = "txt-offset")]
+    TxtOffset,
     #[serde(rename = "kindle-location")]
     KindleLocation,
     #[default]
@@ -252,6 +258,9 @@ impl PositionPrecision {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::FirstLine => "first-line",
+            Self::EpubCfi => "epub-cfi",
+            Self::PdfPage => "pdf-page",
+            Self::TxtOffset => "txt-offset",
             Self::KindleLocation => "kindle-location",
             Self::ChapterOnly => "chapter-only",
             Self::ManualLocation => "manual-location",
@@ -271,6 +280,9 @@ impl FromStr for PositionPrecision {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "first-line" => Ok(Self::FirstLine),
+            "epub-cfi" => Ok(Self::EpubCfi),
+            "pdf-page" => Ok(Self::PdfPage),
+            "txt-offset" => Ok(Self::TxtOffset),
             "kindle-location" => Ok(Self::KindleLocation),
             "chapter-only" => Ok(Self::ChapterOnly),
             "manual-location" => Ok(Self::ManualLocation),
@@ -326,7 +338,7 @@ impl RestoreMethod {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourcePosition {
     #[serde(default)]
@@ -343,13 +355,21 @@ pub struct SourcePosition {
     pub first_line_snippet: Option<String>,
     #[serde(default)]
     pub kindle_location: Option<String>,
+    #[serde(default)]
+    pub epub_cfi: Option<String>,
+    #[serde(default)]
+    pub page_number: Option<u32>,
+    #[serde(default)]
+    pub page_ratio: Option<f64>,
+    #[serde(default)]
+    pub content_hash: Option<String>,
     pub precision: PositionPrecision,
     pub direction: ReadingDirection,
     pub spread_mode: SpreadMode,
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceRecord {
     pub source_id: String,
@@ -362,12 +382,20 @@ pub struct SourceRecord {
     pub url: String,
     #[serde(default)]
     pub language: Option<String>,
+    #[serde(default)]
+    pub file_hash: Option<String>,
+    #[serde(default)]
+    pub file_size: Option<u64>,
+    #[serde(default)]
+    pub edition_label: Option<String>,
+    #[serde(default)]
+    pub detected_direction: Option<ReadingDirection>,
     pub direction_pref: ReadingDirection,
     #[serde(default)]
     pub position: Option<SourcePosition>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditionSummary {
     pub edition_id: String,
@@ -376,7 +404,7 @@ pub struct EditionSummary {
     pub sources: Vec<SourceRecord>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkSummary {
     pub work_id: String,
@@ -410,7 +438,7 @@ pub struct Stage1CheckRecord {
     pub observed_at: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapState {
     pub platform: String,
@@ -423,7 +451,7 @@ pub struct BootstrapState {
     pub stage1_checks: Vec<Stage1CheckRecord>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeResult {
     pub url: String,
@@ -443,7 +471,7 @@ pub struct ProbeResult {
     pub position: SourcePosition,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpsertSourceInput {
     #[serde(default)]
@@ -460,6 +488,14 @@ pub struct UpsertSourceInput {
     #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]
+    pub file_hash: Option<String>,
+    #[serde(default)]
+    pub file_size: Option<u64>,
+    #[serde(default)]
+    pub edition_label: Option<String>,
+    #[serde(default)]
+    pub detected_direction: Option<ReadingDirection>,
+    #[serde(default)]
     pub direction_pref: Option<ReadingDirection>,
     #[serde(default)]
     pub position: Option<SourcePosition>,
@@ -472,4 +508,201 @@ pub struct RestoreOutcome {
     pub method: RestoreMethod,
     pub target_url: String,
     pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LocalFormat {
+    #[serde(rename = "epub")]
+    Epub,
+    #[serde(rename = "pdf")]
+    Pdf,
+    #[serde(rename = "txt")]
+    Txt,
+}
+
+impl LocalFormat {
+    pub fn provider_id(self) -> &'static str {
+        match self {
+            Self::Epub => "local-epub",
+            Self::Pdf => "local-pdf",
+            Self::Txt => "local-txt",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IdentifierQuality {
+    #[serde(rename = "isbn")]
+    Isbn,
+    #[serde(rename = "publisher-id")]
+    PublisherId,
+    #[serde(rename = "pdf-id")]
+    PdfId,
+    #[serde(rename = "manual")]
+    Manual,
+    #[serde(rename = "none")]
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFileInspection {
+    pub format: LocalFormat,
+    pub provider_id: String,
+    pub file_path: String,
+    pub file_name: String,
+    pub file_hash: String,
+    pub file_size: u64,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub edition_label: Option<String>,
+    #[serde(default)]
+    pub identity_key: Option<String>,
+    pub identifier_quality: IdentifierQuality,
+    #[serde(default)]
+    pub raw_identifiers: Vec<String>,
+    #[serde(default)]
+    pub detected_direction: Option<ReadingDirection>,
+    pub metadata_incomplete: bool,
+    #[serde(default)]
+    pub encoding: Option<String>,
+    #[serde(default)]
+    pub page_count: Option<u32>,
+    #[serde(default)]
+    pub chapter_count: Option<u32>,
+    #[serde(default)]
+    pub total_chars: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CandidateMatchKind {
+    #[serde(rename = "exact-source-hash")]
+    ExactSourceHash,
+    #[serde(rename = "exact-identity-key")]
+    ExactIdentityKey,
+    #[serde(rename = "same-title-author")]
+    SameTitleAuthor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateMatch {
+    pub kind: CandidateMatchKind,
+    pub work_id: String,
+    pub work_title: String,
+    pub work_author: String,
+    #[serde(default)]
+    pub edition_id: Option<String>,
+    #[serde(default)]
+    pub edition_label: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub source_provider_id: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    pub content_changed: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalInspectionResponse {
+    pub inspection: LocalFileInspection,
+    pub candidates: Vec<CandidateMatch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpubSpineItem {
+    pub index: usize,
+    pub idref: String,
+    pub href: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpubTocItem {
+    pub title: String,
+    pub href: String,
+    #[serde(default)]
+    pub spine_index: Option<usize>,
+    pub level: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpubManifestPayload {
+    pub title: String,
+    pub author: String,
+    #[serde(default)]
+    pub detected_direction: Option<ReadingDirection>,
+    pub spine: Vec<EpubSpineItem>,
+    pub toc: Vec<EpubTocItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpubChapterPayload {
+    pub spine_index: usize,
+    pub href: String,
+    pub title: String,
+    pub html: String,
+    #[serde(default)]
+    pub detected_direction: Option<ReadingDirection>,
+    pub plain_text_len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TxtParagraph {
+    pub index: u32,
+    pub char_start: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TxtSectionPayload {
+    pub index: usize,
+    pub title: String,
+    pub char_start: u64,
+    pub char_end: u64,
+    pub paragraphs: Vec<TxtParagraph>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TxtDocumentPayload {
+    pub encoding: String,
+    pub total_chars: u64,
+    pub sections: Vec<TxtSectionPayload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalBookOpenResult {
+    pub source: SourceRecord,
+    pub work: WorkSummary,
+    pub format: LocalFormat,
+    pub file_missing: bool,
+    pub content_changed: bool,
+    #[serde(default)]
+    pub previous_hash: Option<String>,
+    #[serde(default)]
+    pub current_hash: Option<String>,
+    #[serde(default)]
+    pub epub: Option<EpubManifestPayload>,
+    #[serde(default)]
+    pub txt: Option<TxtDocumentPayload>,
+    #[serde(default)]
+    pub pdf_page_count: Option<u32>,
+    #[serde(default)]
+    pub detected_direction: Option<ReadingDirection>,
 }

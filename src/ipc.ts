@@ -6,12 +6,18 @@ import { invoke, addPluginListener } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   BootstrapState,
+  CandidateMatch,
   CheckStatus,
+  EpubChapterPayload,
   ExternalReaderNavigatedPayload,
+  LocalBookOpenResult,
+  LocalInspectionResponse,
   OpenExternalReaderResult,
   ProbeResult,
+  ReadingDirection,
   RestoreOutcome,
   SiteProfileSummary,
+  SourcePosition,
   Stage1Capability,
   Stage1CheckRecord,
   UpsertSourceInput,
@@ -44,6 +50,31 @@ interface CommandMap {
   save_stage1_check: {
     args: { platform: string; providerId: string; capability: Stage1Capability; status: CheckStatus; notes: string };
     result: Stage1CheckRecord[];
+  };
+  pick_local_book_file: { args: undefined; result: string | null };
+  import_local_file_bytes: {
+    args: { fileName: string; bytes: number[] };
+    result: LocalInspectionResponse;
+  };
+  inspect_local_file: { args: { path: string }; result: LocalInspectionResponse };
+  match_local_candidates: {
+    args: {
+      providerId: string;
+      fileHash?: string | null;
+      identityKey?: string | null;
+      title?: string | null;
+      author?: string | null;
+      editionLabel?: string | null;
+    };
+    result: CandidateMatch[];
+  };
+  open_local_book: { args: { sourceId: string }; result: LocalBookOpenResult };
+  relink_local_source_file: { args: { sourceId: string; newPath: string }; result: LocalBookOpenResult };
+  load_epub_chapter: { args: { sourceId: string; spineIndex: number }; result: EpubChapterPayload };
+  read_local_book_bytes: { args: { sourceId: string }; result: ArrayBuffer };
+  save_local_position: {
+    args: { sourceId: string; position: SourcePosition; directionPref?: ReadingDirection | null };
+    result: WorkSummary[];
   };
 }
 
@@ -93,6 +124,29 @@ export const ipc = {
     status: CheckStatus,
     notes: string,
   ) => call("save_stage1_check", { platform, providerId, capability, status, notes }),
+  pickLocalBookFile: () => call("pick_local_book_file", undefined),
+  importLocalFileBytes: (fileName: string, buffer: ArrayBuffer) =>
+    call("import_local_file_bytes", { fileName, bytes: Array.from(new Uint8Array(buffer)) }),
+  inspectLocalFile: (path: string) => call("inspect_local_file", { path }),
+  matchLocalCandidates: (params: {
+    providerId: string;
+    fileHash?: string | null;
+    identityKey?: string | null;
+    title?: string | null;
+    author?: string | null;
+    editionLabel?: string | null;
+  }) => call("match_local_candidates", params),
+  openLocalBook: (sourceId: string) => call("open_local_book", { sourceId }),
+  relinkLocalSourceFile: (sourceId: string, newPath: string) =>
+    call("relink_local_source_file", { sourceId, newPath }),
+  loadEpubChapter: (sourceId: string, spineIndex: number) =>
+    call("load_epub_chapter", { sourceId, spineIndex }),
+  readLocalBookBytes: (sourceId: string) => call("read_local_book_bytes", { sourceId }),
+  saveLocalPosition: (
+    sourceId: string,
+    position: SourcePosition,
+    directionPref?: ReadingDirection | null,
+  ) => call("save_local_position", { sourceId, position, directionPref: directionPref ?? null }),
 };
 
 /** Subscribe to host navigation events of the external child WebView. Returns an unlisten function. */

@@ -13,6 +13,15 @@ export type Stage1Capability =
   | "read_position"
   | "restore_position";
 
+export type PositionPrecision =
+  | "first-line"
+  | "epub-cfi"
+  | "pdf-page"
+  | "txt-offset"
+  | "kindle-location"
+  | "chapter-only"
+  | "manual-location";
+
 export interface SourcePosition {
   chapterId?: string | null;
   chapterTitle?: string | null;
@@ -21,7 +30,11 @@ export interface SourcePosition {
   charOffset?: number | null;
   firstLineSnippet?: string | null;
   kindleLocation?: string | null;
-  precision: "first-line" | "kindle-location" | "chapter-only" | "manual-location";
+  epubCfi?: string | null;
+  pageNumber?: number | null;
+  pageRatio?: number | null;
+  contentHash?: string | null;
+  precision: PositionPrecision;
   direction: ReadingDirection;
   spreadMode: SpreadMode;
   updatedAt: string; // ISO-8601 UTC
@@ -31,12 +44,16 @@ export interface SourceRecord {
   sourceId: string;
   editionId: string;
   workId: string;
-  providerId: string; // e.g. "bilinovel" | "kindle-jp" | "custom-web"
-  identityKey: string; // e.g. "site:bilinovel:9" | "kindle-jp:B00..."
+  providerId: string; // e.g. "bilinovel" | "kindle-jp" | "local-epub" | "local-pdf" | "local-txt"
+  identityKey: string; // e.g. "site:bilinovel:9" | "kindle-jp:B00..." | "isbn:978..."
   title: string;
   author: string;
   url: string;
   language?: string | null;
+  fileHash?: string | null;
+  fileSize?: number | null;
+  editionLabel?: string | null;
+  detectedDirection?: ReadingDirection | null;
   directionPref: ReadingDirection; // defaults to "vertical-rl" when unspecified
   position?: SourcePosition | null;
 }
@@ -108,8 +125,122 @@ export interface UpsertSourceInput {
   author: string;
   url: string;
   language?: string | null;
+  fileHash?: string | null;
+  fileSize?: number | null;
+  editionLabel?: string | null;
+  detectedDirection?: ReadingDirection | null;
   directionPref?: ReadingDirection;
   position?: SourcePosition | null;
+}
+
+export type LocalFormat = "epub" | "pdf" | "txt";
+export type IdentifierQuality = "isbn" | "publisher-id" | "pdf-id" | "manual" | "none";
+export type CandidateMatchKind = "exact-source-hash" | "exact-identity-key" | "same-title-author";
+
+export interface LocalFileInspection {
+  format: LocalFormat;
+  providerId: string;
+  filePath: string;
+  fileName: string;
+  fileHash: string;
+  fileSize: number;
+  title?: string | null;
+  author?: string | null;
+  language?: string | null;
+  editionLabel?: string | null;
+  identityKey?: string | null;
+  identifierQuality: IdentifierQuality;
+  rawIdentifiers: string[];
+  detectedDirection?: ReadingDirection | null;
+  metadataIncomplete: boolean;
+  encoding?: string | null;
+  pageCount?: number | null;
+  chapterCount?: number | null;
+  totalChars?: number | null;
+}
+
+export interface CandidateMatch {
+  kind: CandidateMatchKind;
+  workId: string;
+  workTitle: string;
+  workAuthor: string;
+  editionId?: string | null;
+  editionLabel?: string | null;
+  sourceId?: string | null;
+  sourceProviderId?: string | null;
+  sourceUrl?: string | null;
+  contentChanged: boolean;
+  reason: string;
+}
+
+export interface LocalInspectionResponse {
+  inspection: LocalFileInspection;
+  candidates: CandidateMatch[];
+}
+
+export interface EpubSpineItem {
+  index: number;
+  idref: string;
+  href: string;
+  title: string;
+}
+
+export interface EpubTocItem {
+  title: string;
+  href: string;
+  spineIndex?: number | null;
+  level: number;
+}
+
+export interface EpubManifestPayload {
+  title: string;
+  author: string;
+  detectedDirection?: ReadingDirection | null;
+  spine: EpubSpineItem[];
+  toc: EpubTocItem[];
+}
+
+export interface EpubChapterPayload {
+  spineIndex: number;
+  href: string;
+  title: string;
+  html: string;
+  detectedDirection?: ReadingDirection | null;
+  plainTextLen: number;
+}
+
+export interface TxtParagraph {
+  index: number;
+  charStart: number;
+  text: string;
+}
+
+export interface TxtSectionPayload {
+  index: number;
+  title: string;
+  charStart: number;
+  charEnd: number;
+  paragraphs: TxtParagraph[];
+}
+
+export interface TxtDocumentPayload {
+  encoding: string;
+  totalChars: number;
+  sections: TxtSectionPayload[];
+}
+
+export interface LocalBookOpenResult {
+  source: SourceRecord;
+  work: WorkSummary;
+  format: LocalFormat;
+  fileMissing: boolean;
+  contentChanged: boolean;
+  previousHash?: string | null;
+  currentHash?: string | null;
+  epub?: EpubManifestPayload | null;
+  txt?: TxtDocumentPayload | null;
+  pdfPageCount?: number | null;
+  detectedDirection?: ReadingDirection | null;
 }
 
 export interface RestoreOutcome {

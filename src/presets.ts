@@ -150,7 +150,18 @@ export const PLATFORM_LABELS: Record<string, string> = {
 export const PROVIDER_LABELS: Record<string, string> = {
   bilinovel: "Bilinovel",
   "kindle-jp": "Kindle JP",
+  "local-epub": "本機 EPUB",
+  "local-pdf": "本機 PDF",
+  "local-txt": "本機 TXT",
   "custom-web": "自訂網站",
+};
+
+export const IDENTIFIER_QUALITY_LABELS: Record<string, string> = {
+  isbn: "ISBN（已驗證）",
+  "publisher-id": "出版識別碼",
+  "pdf-id": "PDF 文件 ID（弱識別）",
+  manual: "手動輸入",
+  none: "缺少可信識別碼",
 };
 
 export function esc(value: unknown): string {
@@ -195,10 +206,22 @@ export function formatPositionSummary(pos?: SourcePosition | null): string {
         ? `手動 Location ${pos.kindleLocation}`
         : `Kindle Location ${pos.kindleLocation}`,
     );
+  } else if (typeof pos.pageNumber === "number" && pos.pageNumber > 0) {
+    const ratioPct =
+      typeof pos.pageRatio === "number" && pos.pageRatio > 0.01
+        ? ` (${Math.round(pos.pageRatio * 100)}%)`
+        : "";
+    parts.push(`第 ${pos.pageNumber} 頁${ratioPct}`);
+    if (pos.firstLineSnippet) {
+      const snippet = pos.firstLineSnippet.trim();
+      parts.push(`「${snippet.length > 22 ? `${snippet.slice(0, 22)}…` : snippet}」`);
+    }
   } else {
     if (pos.chapterTitle) parts.push(pos.chapterTitle);
     else if (pos.chapterId) parts.push(`章節 ${pos.chapterId}`);
-    if (typeof pos.paragraphIndex === "number") {
+    if (pos.precision === "txt-offset" && typeof pos.charOffset === "number") {
+      parts.push(`字位 ${pos.charOffset}`);
+    } else if (typeof pos.paragraphIndex === "number") {
       const charPart = typeof pos.charOffset === "number" && pos.charOffset > 0 ? `:${pos.charOffset}` : "";
       parts.push(`段 ${pos.paragraphIndex + 1}${charPart}`);
     }
@@ -214,7 +237,11 @@ export function formatPositionSummary(pos?: SourcePosition | null): string {
 }
 
 export function effectiveDirection(source: SourceRecord): ReadingDirection {
-  return source.position?.direction || source.directionPref || "vertical-rl";
+  const posDir = source.position?.direction;
+  if (posDir && posDir !== "auto") return posDir;
+  if (source.directionPref && source.directionPref !== "auto") return source.directionPref;
+  if (source.detectedDirection && source.detectedDirection !== "auto") return source.detectedDirection;
+  return "vertical-rl";
 }
 
 export function pickHeroEntry(works: WorkSummary[]): { work: WorkSummary; editionLabel: string; source: SourceRecord } | null {
