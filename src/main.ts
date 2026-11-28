@@ -35,6 +35,7 @@ import {
   pickHeroEntry,
   PLATFORM_LABELS,
   PROFILE_FIXTURES,
+  PROVIDER_LABELS,
   RELATION_LABELS,
   SOURCE_PRESETS,
   SPREAD_LABELS,
@@ -43,8 +44,10 @@ import {
   STAGE1_PROVIDERS,
   WORK_STATUS_LABELS,
 } from "./presets";
+import { startLocalImportFlow } from "./local-import";
+import { LocalReaderController } from "./local-reader";
 
-type Screen = "library" | "sources" | "stage1-checks" | "external-reader";
+type Screen = "library" | "sources" | "stage1-checks" | "external-reader" | "local-reader";
 
 interface ActiveSession {
   providerId: string;
@@ -70,6 +73,7 @@ let state: BootstrapState = {
 
 let currentScreen: Screen = "library";
 let activeSession: ActiveSession | null = null;
+let localReader: LocalReaderController | null = null;
 
 const elScreen = document.getElementById("screen")!;
 const elNav = document.getElementById("nav")!;
@@ -126,8 +130,13 @@ async function switchScreen(target: Screen) {
       console.warn("closeExternalReader err:", e);
     }
   }
+  if (currentScreen === "local-reader" && target !== "local-reader") {
+    localReader?.destroy();
+    localReader = null;
+  }
   currentScreen = target;
-  document.body.dataset.mode = target === "external-reader" ? "reader" : "standard";
+  document.body.dataset.mode =
+    target === "external-reader" || target === "local-reader" ? "reader" : "standard";
   render();
   if (target === "external-reader") {
     updateReaderOcclusion();
@@ -146,7 +155,25 @@ async function reloadState() {
 // -------------------------------------------------------------------------------------------------
 // External Reader Actions
 // -------------------------------------------------------------------------------------------------
+async function openLocalReaderForSource(source: SourceRecord) {
+  await switchScreen("local-reader");
+  localReader = new LocalReaderController(elScreen, dlgTools, {
+    onWorksUpdated: (works) => {
+      state.works = works;
+    },
+    onExit: () => {
+      void switchScreen("library");
+    },
+    onNotice: (msg) => setNotice(msg),
+  });
+  await localReader.mount(source);
+}
+
 async function openReaderForSource(source: SourceRecord, work: WorkSummary) {
+  if (source.providerId.startsWith("local-")) {
+    await openLocalReaderForSource(source);
+    return;
+  }
   const targetUrl = source.position?.url || source.url;
   activeSession = {
     providerId: source.providerId,
@@ -568,7 +595,7 @@ function openToolsDrawer() {
 // Screen Renderers
 // -------------------------------------------------------------------------------------------------
 function renderNav() {
-  if (currentScreen === "external-reader") {
+  if (currentScreen === "external-reader" || currentScreen === "local-reader") {
     elNav.innerHTML = "";
     return;
   }
@@ -593,7 +620,7 @@ function renderNav() {
 }
 
 function renderFooter() {
-  if (currentScreen === "external-reader") {
+  if (currentScreen === "external-reader" || currentScreen === "local-reader") {
     elFooter.innerHTML = "";
     return;
   }
@@ -604,7 +631,7 @@ function renderFooter() {
       <span>資料目錄：<code>${esc(state.dataDir || "預設路徑")}</code></span>
     </div>
     <div>
-      <small>頁岸閱讀器 Stage 1 · Wabi-sabi 侘寂排印</small>
+      <small>頁岸閱讀器 · Wabi-sabi 侘寂排印</small>
     </div>
   `;
 }
@@ -636,7 +663,7 @@ function renderLibrary(): string {
                 const posSummary = formatPositionSummary(source.position);
                 return `
                   <div class="source">
-                    <span class="tag">${esc(source.providerId)}</span>
+                    <span class="tag">${esc(PROVIDER_LABELS[source.providerId] || source.providerId)}</span>
                     <div class="item">
                       <strong>${esc(source.title)}</strong>
                       <div class="pos">
@@ -662,7 +689,10 @@ function renderLibrary(): string {
   return `
     <div class="heading">
       <h1 class="serif">我的書架</h1>
-      <button type="button" class="btn" id="btn-go-sources">＋ 加入／開啟來源</button>
+      <div class="row-actions">
+        <button type="button" class="btn primary" id="btn-add-local-book">＋ 加入本機書籍</button>
+        <button type="button" class="btn" id="btn-go-sources">＋ 開啟網站／Kindle</button>
+      </div>
     </div>
 
     ${hero ? `
@@ -694,10 +724,26 @@ function renderSources(): string {
 
   return `
     <div class="heading">
-      <h1 class="serif">開啟／加入網站與 Kindle</h1>
+      <h1 class="serif">開啟／加入書籍與來源</h1>
     </div>
 
     <section class="stack">
+      <div class="panel">
+        <div class="work-head" style="border-bottom: 0; padding-bottom: 0;">
+          <div>
+            <h3 class="serif">加入本機書籍（EPUB / PDF / TXT）</h3>
+            <small class="meta">自動檢驗 ISBN／出版識別碼、排版方向（無指示預設直排 vertical-rl）與雜湊重複比對。</small>
+          </div>
+          <button type="button" class="btn primary" id="btn-sources-add-local">選擇檔案…</button>
+        </div>
+        <form id="form-local-path" class="urlbar" style="grid-template-columns: 1fr auto;">
+          <label>或輸入本機檔案路徑
+            <input type="text" id="local-path-input" placeholder="D:\\Nextcloud\\..." />
+          </label>
+          <button type="submit" class="btn">檢視並加入</button>
+        </form>
+      </div>
+
       <div class="presets">
         ${SOURCE_PRESETS.map((preset) => `
           <article class="preset">
@@ -925,7 +971,24 @@ function render() {
   }
 }
 
+function triggerLocalImport(presetPath?: string) {
+  void startLocalImportFlow(
+    dlgRelation,
+    {
+      works: state.works,
+      platform: state.platform,
+      onImported: (works, source) => {
+        state.works = works;
+        void openLocalReaderForSource(source);
+      },
+      onNotice: (msg) => setNotice(msg),
+    },
+    presetPath,
+  );
+}
+
 function bindLibraryEvents() {
+  elScreen.querySelector("#btn-add-local-book")?.addEventListener("click", () => triggerLocalImport());
   elScreen.querySelector("#btn-go-sources")?.addEventListener("click", () => switchScreen("sources"));
 
   elScreen.querySelector("#btn-hero-resume")?.addEventListener("click", (e) => {
@@ -976,6 +1039,13 @@ function bindLibraryEvents() {
 }
 
 function bindSourcesEvents() {
+  elScreen.querySelector("#btn-sources-add-local")?.addEventListener("click", () => triggerLocalImport());
+  elScreen.querySelector("#form-local-path")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const p = (elScreen.querySelector("#local-path-input") as HTMLInputElement).value.trim();
+    if (p) triggerLocalImport(p);
+  });
+
   elScreen.querySelectorAll(".btn-launch-preset").forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn as HTMLElement;

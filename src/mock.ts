@@ -6,14 +6,20 @@ import bilinovelRaw from "../site-profiles/bilinovel.json?raw";
 import kindleRaw from "../site-profiles/kindle-jp.json?raw";
 import type {
   BootstrapState,
+  CandidateMatch,
   EditionSummary,
+  EpubChapterPayload,
   ExternalReaderNavigatedPayload,
+  LocalBookOpenResult,
+  LocalInspectionResponse,
   ProbeResult,
+  ReadingDirection,
   RestoreOutcome,
   SiteProfileSummary,
   SourcePosition,
   SourceRecord,
   Stage1CheckRecord,
+  TxtDocumentPayload,
   UpsertSourceInput,
   WorkStatus,
   WorkSummary,
@@ -47,6 +53,48 @@ const state: BootstrapState = {
   profiles: [summarize(bilinovelRaw), summarize(kindleRaw)],
   stage1Checks: [],
   works: [
+    {
+      workId: "w-sample-local-epub",
+      title: "沿岸夜車",
+      author: "夏目遙",
+      status: "reading",
+      lastReadSourceId: "s-sample-local-epub",
+      lastReadAt: now(),
+      editions: [
+        {
+          editionId: "e-sample-local-epub",
+          workId: "w-sample-local-epub",
+          label: "繁體中文版",
+          sources: [
+            {
+              sourceId: "s-sample-local-epub",
+              editionId: "e-sample-local-epub",
+              workId: "w-sample-local-epub",
+              providerId: "local-epub",
+              identityKey: "isbn:9789860000012",
+              title: "沿岸夜車",
+              author: "夏目遙",
+              url: "sample://coastal-night-train.epub",
+              language: "zh-Hant",
+              fileHash: "mock-hash-epub-1",
+              fileSize: 24576,
+              editionLabel: "繁體中文版",
+              detectedDirection: "vertical-rl",
+              directionPref: "vertical-rl",
+              position: samplePosition({
+                chapterId: "0",
+                chapterTitle: "第一章　燈塔後的站牌",
+                paragraphIndex: 0,
+                charOffset: 0,
+                firstLineSnippet: "海風在十一點過後變得安靜，站牌下的影子被月光拉得很長。",
+                precision: "epub-cfi",
+                contentHash: "mock-hash-epub-1",
+              }),
+            },
+          ],
+        },
+      ],
+    },
     {
       workId: "w-sample-bili",
       title: "樣本 · Bilinovel 作品 9",
@@ -171,7 +219,7 @@ const RANK: Record<WorkStatus, number> = { unread: 0, reading: 1, read: 2 };
 function upsert(input: UpsertSourceInput): WorkSummary[] {
   let src = (input.sourceId && findSource(input.sourceId)) || allSources().find((s) => s.identityKey === input.identityKey);
   const prevStatus: WorkStatus = (src && findWork(src.workId)?.status) || "unread";
-  if (!src) {
+    if (!src) {
     src = {
       sourceId: id("s"),
       editionId: "",
@@ -182,6 +230,10 @@ function upsert(input: UpsertSourceInput): WorkSummary[] {
       author: input.author,
       url: input.url,
       language: input.language ?? null,
+      fileHash: input.fileHash ?? null,
+      fileSize: input.fileSize ?? null,
+      editionLabel: input.editionLabel ?? null,
+      detectedDirection: input.detectedDirection ?? null,
       directionPref: input.directionPref ?? "vertical-rl",
       position: input.position ?? null,
     };
@@ -193,6 +245,10 @@ function upsert(input: UpsertSourceInput): WorkSummary[] {
       author: input.author || src.author,
       url: input.url || src.url,
       language: input.language ?? src.language,
+      fileHash: input.fileHash ?? src.fileHash,
+      fileSize: input.fileSize ?? src.fileSize,
+      editionLabel: input.editionLabel ?? src.editionLabel,
+      detectedDirection: input.detectedDirection ?? src.detectedDirection,
       directionPref: input.directionPref ?? src.directionPref,
       position: input.position ?? src.position,
     });
@@ -429,6 +485,150 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
         rec,
       ];
       return clone(state.stage1Checks);
+    }
+    case "pick_local_book_file":
+      return null;
+    case "import_local_file_bytes":
+    case "inspect_local_file": {
+      const fileName = String(args.fileName || args.path || "sample.txt").split(/[\\/]/).pop() || "sample.txt";
+      const ext = fileName.split(".").pop()?.toLowerCase() || "txt";
+      const format = ext === "epub" ? "epub" : ext === "pdf" ? "pdf" : "txt";
+      const resp: LocalInspectionResponse = {
+        inspection: {
+          format,
+          providerId: `local-${format}`,
+          filePath: args.path || `mock://${fileName}`,
+          fileName,
+          fileHash: `mock-hash-${fileName}`,
+          fileSize: 12345,
+          title: format === "txt" ? null : fileName.replace(/\.[^.]+$/, ""),
+          author: format === "txt" ? null : "樣本作者",
+          language: format === "epub" ? "zh-Hant" : null,
+          editionLabel: null,
+          identityKey: format === "epub" ? "isbn:9789860000012" : null,
+          identifierQuality: format === "epub" ? "isbn" : format === "txt" ? "manual" : "none",
+          rawIdentifiers: format === "epub" ? ["9789860000012"] : [],
+          detectedDirection: format === "epub" ? "vertical-rl" : null,
+          metadataIncomplete: format !== "epub",
+          encoding: format === "txt" ? "UTF-8" : null,
+          pageCount: format === "pdf" ? 2 : null,
+          chapterCount: format === "epub" ? 2 : null,
+          totalChars: format === "txt" ? 1200 : null,
+        },
+        candidates: [],
+      };
+      return resp;
+    }
+    case "match_local_candidates": {
+      const norm = (s: string) => s.trim().toLowerCase();
+      const needle = norm(String(args.title || ""));
+      const matches: CandidateMatch[] = [];
+      for (const w of state.works) {
+        if ((args.identityKey && w.editions.some((e) => e.sources.some((s) => s.identityKey === args.identityKey))) || (needle && norm(w.title) === needle)) {
+          matches.push({
+            kind: "same-title-author",
+            workId: w.workId,
+            workTitle: w.title,
+            workAuthor: w.author,
+            editionId: w.editions[0]?.editionId ?? null,
+            editionLabel: w.editions[0]?.label ?? null,
+            sourceId: w.editions[0]?.sources[0]?.sourceId ?? null,
+            sourceProviderId: w.editions[0]?.sources[0]?.providerId ?? null,
+            sourceUrl: w.editions[0]?.sources[0]?.url ?? null,
+            contentChanged: false,
+            reason: "書名相符（預覽模擬）",
+          });
+        }
+      }
+      return matches;
+    }
+    case "open_local_book":
+    case "relink_local_source_file": {
+      const src = findSource(args.sourceId);
+      if (!src) throw new Error("找不到來源");
+      const work = findWork(src.workId)!;
+      if (work.status === "unread") work.status = "reading";
+      const fmt = src.providerId === "local-epub" ? "epub" : src.providerId === "local-pdf" ? "pdf" : "txt";
+      const sampleTxt: TxtDocumentPayload | null =
+        fmt === "txt"
+          ? {
+              encoding: "UTF-8",
+              totalChars: 420,
+              sections: [
+                {
+                  index: 0,
+                  title: "正文",
+                  charStart: 0,
+                  charEnd: 420,
+                  paragraphs: [
+                    { index: 0, charStart: 0, text: "海風在十一點過後變得安靜，站牌下的影子被月光拉得很長。" },
+                    { index: 1, charStart: 30, text: "遠處防波堤的燈號每七秒閃爍一次，像是在計算誰還沒有上車。" },
+                    { index: 2, charStart: 62, text: "她將車票夾進書頁裡，紙緣還帶著一點車站自動販賣機旁潮濕的鹹味。" },
+                  ],
+                },
+              ],
+            }
+          : null;
+      const res: LocalBookOpenResult = {
+        source: clone(src),
+        work: clone(work),
+        format: fmt,
+        fileMissing: false,
+        contentChanged: false,
+        previousHash: src.fileHash ?? null,
+        currentHash: src.fileHash ?? null,
+        epub:
+          fmt === "epub"
+            ? {
+                title: src.title,
+                author: src.author,
+                detectedDirection: "vertical-rl",
+                spine: [
+                  { index: 0, idref: "ch1", href: "ch1.xhtml", title: "第一章　燈塔後的站牌" },
+                  { index: 1, idref: "ch2", href: "ch2.xhtml", title: "第二章　末班車窗外" },
+                ],
+                toc: [
+                  { title: "第一章　燈塔後的站牌", href: "ch1.xhtml", spineIndex: 0, level: 0 },
+                  { title: "第二章　末班車窗外", href: "ch2.xhtml", spineIndex: 1, level: 0 },
+                ],
+              }
+            : null,
+        txt: sampleTxt,
+        pdfPageCount: fmt === "pdf" ? 1 : null,
+        detectedDirection: fmt === "epub" ? "vertical-rl" : null,
+      };
+      return res;
+    }
+    case "load_epub_chapter": {
+      const idx = Number(args.spineIndex) || 0;
+      const bodies = [
+        `<p>海風在十一點過後變得安靜，站牌下的影子被月光拉得很長。鐵軌旁沒有其他候車的人，只有潮水拍打防波堤的規律聲響。</p><p>她打開隨身帶著的舊筆記本，第一頁夾著去年冬天在另一座港口買下的車票。墨水已經有些褪色，但仍看得清站名。</p><p>車頭燈從山崖轉角探出來時，整條海岸線彷彿被輕輕推醒。她收好本子，站起身往黃線邊跨了一步。</p><p>列車停穩後，車門打開的聲音比想像中輕柔得多，像翻開一本厚紙書的扉頁。車廂內亮著溫暖的橘色燈泡，座位上散落著幾張未折的報紙。</p>`,
+        `<p>車廂搖晃得很慢，窗外的海面幾乎與月台同高。偶爾幾點漁火浮起，又迅速退進黑暗裡。</p><p>列車員走過身邊時只點了點頭，沒有急著驗票。前排靠窗的老人正把一本平裝小說折起一角，閉上眼睛休息。</p>`,
+      ];
+      const payload: EpubChapterPayload = {
+        spineIndex: idx,
+        href: `ch${idx + 1}.xhtml`,
+        title: idx === 0 ? "第一章　燈塔後的站牌" : "第二章　末班車窗外",
+        html: bodies[idx % bodies.length]!,
+        detectedDirection: "vertical-rl",
+        plainTextLen: 180,
+      };
+      return payload;
+    }
+    case "read_local_book_bytes":
+      return new ArrayBuffer(0);
+    case "save_local_position": {
+      const src = findSource(args.sourceId);
+      if (!src) throw new Error("找不到來源");
+      src.position = clone(args.position);
+      if (args.directionPref) src.directionPref = args.directionPref as ReadingDirection;
+      const w = findWork(src.workId);
+      if (w) {
+        if (w.status === "unread") w.status = "reading";
+        w.lastReadSourceId = src.sourceId;
+        w.lastReadAt = src.position?.updatedAt ?? now();
+      }
+      return clone(state.works);
     }
     default:
       throw new Error(`[mock] 未知指令 ${cmd}`);

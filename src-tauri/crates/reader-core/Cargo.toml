@@ -9,15 +9,22 @@ name = "reader_core"
 path = "src/lib.rs"
 
 [dependencies]
+base64 = "0.22"
+chardetng = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
+encoding_rs = "0.8"
+lopdf = { version = "0.34", default-features = false, features = ["nom_parser"] }
 regex = "1.11"
+roxmltree = "0.20"
 rusqlite = { version = "0.32", features = ["bundled"] }
 scraper = "0.20"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 thiserror = "1.0"
 url = "2.5"
 uuid = { version = "1.10", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3.12"

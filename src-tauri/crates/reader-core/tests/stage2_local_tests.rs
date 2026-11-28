@@ -1,0 +1,470 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+
+use encoding_rs::{BIG5, SHIFT_JIS};
+use lopdf::{dictionary, Document as PdfDocument, Object, Stream};
+use reader_core::local::{
+    inspect_local_file, load_epub_chapter, load_epub_manifest, load_txt_document, validate_isbn,
+};
+use reader_core::{
+    CandidateMatchKind, IdentifierQuality, PositionPrecision, ReaderStore, ReadingDirection,
+    SourcePosition, SourceRelation, SpreadMode, UpsertSourceInput, WorkStatus,
+};
+use rusqlite::Connection;
+use tempfile::tempdir;
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
+
+fn build_test_epub(
+    path: &Path,
+    identifiers: &[(&str, &str)],
+    ppd: Option<&str>,
+    css: &str,
+    chapter_body_extra: &str,
+) {
+    let file = File::create(path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default();
+
+    zip.start_file("mimetype", opts).unwrap();
+    zip.write_all(b"application/epub+zip").unwrap();
+
+    zip.start_file("META-INF/container.xml", opts).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+    )
+    .unwrap();
+
+    let id_xml: String = identifiers
+        .iter()
+        .map(|(id, val)| format!(r#"<dc:identifier id="{id}">{val}</dc:identifier>"#))
+        .collect::<Vec<_>>()
+        .join("\n    ");
+    let ppd_attr = ppd
+        .map(|d| format!(r#" page-progression-direction="{d}""#))
+        .unwrap_or_default();
+
+    let opf = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>沿岸夜車</dc:title>
+    <dc:creator>夏目遙</dc:creator>
+    <dc:language>zh-Hant</dc:language>
+    {id_xml}
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="style" href="styles/main.css" media-type="text/css"/>
+    <item id="img1" href="images/dot.png" media-type="image/png"/>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine{ppd_attr}>
+    <itemref idref="ch1"/>
+  </spine>
+</package>"#
+    );
+    zip.start_file("OEBPS/content.opf", opts).unwrap();
+    zip.write_all(opf.as_bytes()).unwrap();
+
+    zip.start_file("OEBPS/nav.xhtml", opts).unwrap();
+    zip.write_all(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <nav epub:type="toc"><ol><li><a href="text/ch1.xhtml">第一章　登車</a></li></ol></nav>
+</body>
+</html>"#
+            .as_bytes(),
+    )
+    .unwrap();
+
+    zip.start_file("OEBPS/styles/main.css", opts).unwrap();
+    zip.write_all(css.as_bytes()).unwrap();
+
+    // Minimal 1x1 transparent PNG bytes
+    let png_bytes: [u8; 67] = [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    zip.start_file("OEBPS/images/dot.png", opts).unwrap();
+    zip.write_all(&png_bytes).unwrap();
+
+    let ch1 = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>第一章　登車</title></head>
+<body>
+  <p>海風在十一點過後變得安靜。</p>
+  <img src="../images/dot.png" onload="alert(1)" />
+  <script>window.evil = true;</script>
+  {chapter_body_extra}
+</body>
+</html>"#
+    );
+    zip.start_file("OEBPS/text/ch1.xhtml", opts).unwrap();
+    zip.write_all(ch1.as_bytes()).unwrap();
+    zip.finish().unwrap();
+}
+
+fn encode_pdf_utf16be(s: &str) -> Vec<u8> {
+    let mut out = vec![0xFE, 0xFF];
+    for u in s.encode_utf16() {
+        out.push((u >> 8) as u8);
+        out.push((u & 0xFF) as u8);
+    }
+    out
+}
+
+fn build_test_pdf(
+    path: &Path,
+    title_utf16: Option<&str>,
+    direction: Option<&[u8]>,
+    isbn_subject: Option<&str>,
+) {
+    let mut doc = PdfDocument::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let contents_id = doc.add_object(Stream::new(dictionary! {}, b"BT ET".to_vec()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        "Contents" => contents_id,
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+
+    let mut catalog = dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    };
+    if let Some(dir_name) = direction {
+        let vp_id = doc.add_object(dictionary! {
+            "Direction" => Object::Name(dir_name.to_vec()),
+        });
+        catalog.set("ViewerPreferences", vp_id);
+    }
+    let catalog_id = doc.add_object(catalog);
+    doc.trailer.set("Root", catalog_id);
+
+    if title_utf16.is_some() || isbn_subject.is_some() {
+        let mut info = lopdf::Dictionary::new();
+        if let Some(t) = title_utf16 {
+            info.set("Title", Object::string_literal(encode_pdf_utf16be(t)));
+        }
+        if let Some(sub) = isbn_subject {
+            info.set("Subject", Object::string_literal(sub.as_bytes().to_vec()));
+        }
+        let info_id = doc.add_object(info);
+        doc.trailer.set("Info", info_id);
+    }
+
+    doc.save(path).unwrap();
+}
+
+#[test]
+fn test_isbn_and_epub_inspection_and_sanitization() {
+    assert_eq!(validate_isbn("urn:isbn:978-986-477-001-4").as_deref(), Some("9789864770014"));
+    assert_eq!(validate_isbn("978-986-477-001-9"), None);
+
+    let tmp = tempdir().unwrap();
+
+    // 1. Valid ISBN + spine rtl + image + script sanitization
+    let epub_isbn = tmp.path().join("isbn.epub");
+    build_test_epub(
+        &epub_isbn,
+        &[("bookid", "urn:isbn:978-986-477-001-4")],
+        Some("rtl"),
+        "body { font-size: 1em; }",
+        "",
+    );
+    let insp = inspect_local_file(&epub_isbn).unwrap();
+    assert_eq!(insp.title.as_deref(), Some("沿岸夜車"));
+    assert_eq!(insp.author.as_deref(), Some("夏目遙"));
+    assert_eq!(insp.identity_key.as_deref(), Some("isbn:9789864770014"));
+    assert_eq!(insp.identifier_quality, IdentifierQuality::Isbn);
+    assert_eq!(insp.detected_direction, Some(ReadingDirection::VerticalRl));
+    assert!(!insp.metadata_incomplete);
+
+    let manifest = load_epub_manifest(&epub_isbn).unwrap();
+    assert_eq!(manifest.spine.len(), 1);
+    assert_eq!(manifest.spine[0].title, "第一章　登車");
+
+    let ch = load_epub_chapter(&epub_isbn, 0).unwrap();
+    assert!(ch.html.contains("data:image/png;base64,"));
+    assert!(!ch.html.contains("<script"));
+    assert!(!ch.html.contains("onload="));
+
+    // 2. Placeholder ID rejection + CSS vertical-rl detection without spine attribute
+    let epub_placeholder = tmp.path().join("placeholder.epub");
+    build_test_epub(
+        &epub_placeholder,
+        &[("bookid", "urn:uuid:00000000-0000-0000-0000-000000000000"), ("alt", "unknown")],
+        None,
+        "html { writing-mode: vertical-rl; }",
+        "",
+    );
+    let insp2 = inspect_local_file(&epub_placeholder).unwrap();
+    assert_eq!(insp2.identity_key, None);
+    assert_eq!(insp2.identifier_quality, IdentifierQuality::None);
+    assert!(insp2.metadata_incomplete);
+    assert_eq!(insp2.detected_direction, Some(ReadingDirection::VerticalRl));
+}
+
+#[test]
+fn test_pdf_metadata_and_directions() {
+    let tmp = tempdir().unwrap();
+
+    let pdf_rtl = tmp.path().join("rtl.pdf");
+    build_test_pdf(
+        &pdf_rtl,
+        Some("島的另一面"),
+        Some(b"R2L"),
+        Some("ISBN 978-986-477-001-4"),
+    );
+    let insp_rtl = inspect_local_file(&pdf_rtl).unwrap();
+    assert_eq!(insp_rtl.title.as_deref(), Some("島的另一面"));
+    assert_eq!(insp_rtl.detected_direction, Some(ReadingDirection::VerticalRl));
+    assert_eq!(insp_rtl.identity_key.as_deref(), Some("isbn:9789864770014"));
+    assert_eq!(insp_rtl.page_count, Some(1));
+    assert!(!insp_rtl.metadata_incomplete);
+
+    let pdf_ltr_incomplete = tmp.path().join("ltr.pdf");
+    build_test_pdf(&pdf_ltr_incomplete, None, Some(b"L2R"), None);
+    let insp_ltr = inspect_local_file(&pdf_ltr_incomplete).unwrap();
+    assert_eq!(insp_ltr.detected_direction, Some(ReadingDirection::HorizontalTb));
+    assert!(insp_ltr.metadata_incomplete);
+}
+
+#[test]
+fn test_txt_encodings_and_no_auto_metadata() {
+    let tmp = tempdir().unwrap();
+
+    // Big5 TXT
+    let big5_path = tmp.path().join("big5.txt");
+    let sample_tc = "第一章　海邊的車站\r\n海風在十一點過後變得安靜，遠處燈塔亮起。\r\n";
+    let (big5_bytes, _, _) = BIG5.encode(sample_tc);
+    fs::write(&big5_path, &big5_bytes).unwrap();
+
+    let insp_b5 = inspect_local_file(&big5_path).unwrap();
+    assert_eq!(insp_b5.title, None);
+    assert_eq!(insp_b5.identity_key, None);
+    assert!(insp_b5.metadata_incomplete);
+    assert_eq!(insp_b5.detected_direction, None);
+
+    let doc_b5 = load_txt_document(&big5_path).unwrap();
+    assert!(doc_b5.sections[0].paragraphs.iter().any(|p| p.text.contains("海風在十一點過後")));
+
+    // Shift_JIS TXT
+    let sjis_path = tmp.path().join("sjis.txt");
+    let sample_jp = "夜汽車の窓から海が見える。";
+    let (sjis_bytes, _, _) = SHIFT_JIS.encode(sample_jp);
+    fs::write(&sjis_path, &sjis_bytes).unwrap();
+    let doc_sjis = load_txt_document(&sjis_path).unwrap();
+    assert!(doc_sjis.sections[0].paragraphs[0].text.contains("夜汽車"));
+}
+
+#[test]
+fn test_stage1_migration_and_local_identity_workflows() {
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("legacy_stage1.db");
+
+    // Create a Stage 1 schema DB without Stage 2 columns and insert a Stage 1 record
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE works (
+                work_id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'unread', last_read_source_id TEXT, last_read_at TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE editions (
+                edition_id TEXT PRIMARY KEY, work_id TEXT NOT NULL, label TEXT NOT NULL,
+                language TEXT, sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+            );
+            CREATE TABLE sources (
+                source_id TEXT PRIMARY KEY, edition_id TEXT NOT NULL, work_id TEXT NOT NULL,
+                provider_id TEXT NOT NULL, identity_key TEXT NOT NULL, title TEXT NOT NULL,
+                author TEXT NOT NULL DEFAULT '', url TEXT NOT NULL, language TEXT,
+                direction_pref TEXT NOT NULL DEFAULT 'vertical-rl', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE source_positions (
+                source_id TEXT PRIMARY KEY, chapter_id TEXT, chapter_title TEXT, url TEXT,
+                paragraph_index INTEGER, char_offset INTEGER, first_line_snippet TEXT,
+                kindle_location TEXT, precision TEXT NOT NULL, direction TEXT NOT NULL,
+                spread_mode TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            INSERT INTO works VALUES ('w1', 'Stage1 Book', 'Author', 'reading', 's1', '2026-11-24T00:00:00Z', '2026-11-24T00:00:00Z', '2026-11-24T00:00:00Z');
+            INSERT INTO editions VALUES ('e1', 'w1', '原版', NULL, 0, '2026-11-24T00:00:00Z');
+            INSERT INTO sources VALUES ('s1', 'e1', 'w1', 'bilinovel', 'site:bilinovel:9', 'Stage1 Book', 'Author', 'https://www.bilinovel.net/novel/9.html', NULL, 'vertical-rl', '2026-11-24T00:00:00Z', '2026-11-24T00:00:00Z');
+            INSERT INTO source_positions VALUES ('s1', '2041', 'Ch1', 'https://www.bilinovel.net/novel/9/2041.html', 2, 0, '首行', NULL, 'first-line', 'vertical-rl', 'single', '2026-11-24T00:00:00Z');
+            "#,
+        )
+        .unwrap();
+    }
+
+    // Reopen with Stage 2 ReaderStore -> idempotent migration keeps Stage 1 rows intact
+    let mut store = ReaderStore::open(&db_path, None).unwrap();
+    let works = store.list_works().unwrap();
+    assert_eq!(works.len(), 1);
+    assert_eq!(works[0].editions[0].sources[0].source_id, "s1");
+
+    // Add a local EPUB source (initial unread until opened/position saved)
+    let epub_works = store
+        .upsert_source_and_position(UpsertSourceInput {
+            source_id: Some("loc-epub-1".into()),
+            target_work_id: None,
+            relation: None,
+            provider_id: "local-epub".into(),
+            identity_key: "isbn:9789864770014".into(),
+            title: "沿岸夜車".into(),
+            author: "夏目遙".into(),
+            url: "D:\\books\\night-train.epub".into(),
+            language: Some("zh-Hant".into()),
+            file_hash: Some("hash-aaa".into()),
+            file_size: Some(1024),
+            edition_label: Some("台版".into()),
+            detected_direction: Some(ReadingDirection::VerticalRl),
+            direction_pref: Some(ReadingDirection::VerticalRl),
+            position: None,
+        })
+        .unwrap();
+    let epub_work = epub_works.iter().find(|w| w.title == "沿岸夜車").unwrap();
+    assert_eq!(epub_work.status, WorkStatus::Unread);
+
+    // Saving position transitions unread -> reading
+    let after_save = store
+        .save_local_position(
+            "loc-epub-1",
+            SourcePosition {
+                chapter_id: Some("0".into()),
+                chapter_title: Some("第一章".into()),
+                url: Some("D:\\books\\night-train.epub".into()),
+                paragraph_index: Some(1),
+                char_offset: Some(12),
+                first_line_snippet: Some("海風在十一點過後".into()),
+                kindle_location: None,
+                epub_cfi: Some("epubcfi(/6/2!/4/2/1:12)".into()),
+                page_number: None,
+                page_ratio: None,
+                content_hash: Some("hash-aaa".into()),
+                precision: PositionPrecision::EpubCfi,
+                direction: ReadingDirection::VerticalRl,
+                spread_mode: SpreadMode::Paired,
+                updated_at: "2026-11-28T00:00:00Z".into(),
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        after_save.iter().find(|w| w.title == "沿岸夜車").unwrap().status,
+        WorkStatus::Reading
+    );
+
+    // Same hash with renamed file triggers ExactSourceHash candidate
+    let hash_cands = store
+        .find_local_candidates(
+            "local-epub",
+            Some("hash-aaa"),
+            Some("isbn:9789864770014"),
+            Some("沿岸夜車"),
+            Some("夏目遙"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(hash_cands[0].kind, CandidateMatchKind::ExactSourceHash);
+    assert!(!hash_cands[0].content_changed);
+
+    // Different hash with same identity_key flags content_changed
+    let changed_cands = store
+        .find_local_candidates(
+            "local-epub",
+            Some("hash-bbb"),
+            Some("isbn:9789864770014"),
+            Some("沿岸夜車"),
+            Some("夏目遙"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(changed_cands[0].kind, CandidateMatchKind::ExactIdentityKey);
+    assert!(changed_cands[0].content_changed);
+
+    // Same title as separate translation creates second edition
+    let with_trans = store
+        .upsert_source_and_position(UpsertSourceInput {
+            source_id: Some("loc-epub-jp".into()),
+            target_work_id: Some(epub_work.work_id.clone()),
+            relation: Some(SourceRelation::Translation),
+            provider_id: "local-epub".into(),
+            identity_key: "isbn:9784000000018".into(),
+            title: "沿岸夜行".into(),
+            author: "夏目遙".into(),
+            url: "D:\\books\\night-train-jp.epub".into(),
+            language: Some("ja".into()),
+            file_hash: Some("hash-ccc".into()),
+            file_size: Some(2048),
+            edition_label: Some("日文原版".into()),
+            detected_direction: Some(ReadingDirection::VerticalRl),
+            direction_pref: Some(ReadingDirection::VerticalRl),
+            position: None,
+        })
+        .unwrap();
+    let updated_epub_work = with_trans.iter().find(|w| w.work_id == epub_work.work_id).unwrap();
+    assert_eq!(updated_epub_work.editions.len(), 2);
+}
+
+#[test]
+fn test_real_nextcloud_samples_if_env_set() {
+    if let Ok(epub_path) = std::env::var("YEAN_SAMPLE_EPUB") {
+        let p = Path::new(&epub_path);
+        assert!(p.exists(), "YEAN_SAMPLE_EPUB does not exist: {epub_path}");
+        let insp = inspect_local_file(p).expect("inspect real epub failed");
+        let manifest = load_epub_manifest(p).expect("load real epub manifest failed");
+        assert!(!manifest.spine.is_empty(), "real epub spine is empty");
+        let ch0 = load_epub_chapter(p, 0).expect("load real epub chapter 0 failed");
+        println!(
+            "[REAL EPUB] file={} | title={:?} | author={:?} | key={:?} ({:?}) | dir={:?} | spine={} | ch0_len={}",
+            insp.file_name,
+            insp.title,
+            insp.author,
+            insp.identity_key,
+            insp.identifier_quality,
+            insp.detected_direction,
+            manifest.spine.len(),
+            ch0.plain_text_len
+        );
+    }
+
+    if let Ok(pdf_path) = std::env::var("YEAN_SAMPLE_PDF") {
+        let p = Path::new(&pdf_path);
+        assert!(p.exists(), "YEAN_SAMPLE_PDF does not exist: {pdf_path}");
+        let insp = inspect_local_file(p).expect("inspect real pdf failed");
+        println!(
+            "[REAL PDF] file={} | title={:?} | author={:?} | key={:?} ({:?}) | dir={:?} | pages={:?} | incomplete={}",
+            insp.file_name,
+            insp.title,
+            insp.author,
+            insp.identity_key,
+            insp.identifier_quality,
+            insp.detected_direction,
+            insp.page_count,
+            insp.metadata_incomplete
+        );
+    }
+}
