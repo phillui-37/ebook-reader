@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -107,6 +108,45 @@ impl BookCache {
         Ok(())
     }
 
+    /// List cache metadata without opening book blobs. Integrity is checked on use.
+    pub fn list_cached_metadata(
+        &self, store: &ReaderStore, account_id: &str,
+    ) -> Result<HashMap<String, CachedBookEntry>, CoreError> {
+        let mut stmt = store.conn.prepare(
+            "SELECT etag,sha256,size,relative_path,cached_at,last_verified_at,stale,href
+             FROM book_cache WHERE account_id=?1",
+        )?;
+        let rows = stmt.query_map([account_id], |row| self.cached_entry(row, account_id, row.get(7)?))?;
+        let mut entries = HashMap::new();
+        for row in rows {
+            let entry = row?;
+            if self.valid_blob_path(&entry)
+                && fs::metadata(&entry.path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == entry.size)
+            {
+                entries.insert(entry.href.clone(), entry);
+            }
+        }
+        Ok(entries)
+    }
+
+    fn cached_entry(
+        &self, row: &rusqlite::Row<'_>, account_id: &str, href: String,
+    ) -> rusqlite::Result<CachedBookEntry> {
+        let name: String = row.get(3)?;
+        Ok(CachedBookEntry {
+            account_id: account_id.into(), href, etag: row.get(0)?,
+            sha256: row.get(1)?, size: row.get(2)?, path: self.root.join(name),
+            cached_at: row.get(4)?, last_verified_at: row.get(5)?, stale: row.get(6)?,
+        })
+    }
+
+    fn valid_blob_path(&self, entry: &CachedBookEntry) -> bool {
+        entry.path.parent() == Some(self.root.as_path())
+            && entry.path.extension().and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext, "epub" | "pdf" | "txt"))
+            && entry.path.file_stem().is_some_and(|stem| stem == entry.sha256.as_str())
+    }
+
     pub fn resolve_cached_path(
         &self, store: &ReaderStore, account_id: &str, href: &str,
     ) -> Result<Option<CachedBookEntry>, CoreError> {
@@ -118,21 +158,10 @@ impl BookCache {
             "SELECT etag,sha256,size,relative_path,cached_at,last_verified_at,stale
              FROM book_cache WHERE account_id=?1 AND href=?2",
             params![account_id, href],
-            |row| {
-                let name: String = row.get(3)?;
-                Ok(CachedBookEntry {
-                    account_id: account_id.into(), href: href.into(), etag: row.get(0)?,
-                    sha256: row.get(1)?, size: row.get(2)?, path: self.root.join(name),
-                    cached_at: row.get(4)?, last_verified_at: row.get(5)?, stale: row.get(6)?,
-                })
-            },
+            |row| self.cached_entry(row, account_id, href.into()),
         ).optional()?;
         Ok(entry.filter(|entry| {
-            entry.path.parent() == Some(self.root.as_path())
-                && entry.path.extension().and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| matches!(ext, "epub" | "pdf" | "txt"))
-                && entry.path.file_stem().is_some_and(|stem| stem == entry.sha256.as_str())
-                && verified(&entry.path, entry.size, &entry.sha256)
+            self.valid_blob_path(entry) && verified(&entry.path, entry.size, &entry.sha256)
         }))
     }
 

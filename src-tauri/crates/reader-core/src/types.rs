@@ -832,6 +832,14 @@ pub struct LocalBookOpenResult {
     pub work: WorkSummary,
     pub format: LocalFormat,
     pub file_missing: bool,
+    #[serde(default)]
+    pub confirmation_required: bool,
+    #[serde(default)]
+    pub mismatch_reason: Option<String>,
+    #[serde(default)]
+    pub candidate_hash: Option<String>,
+    #[serde(default)]
+    pub source_revision: Option<String>,
     pub content_changed: bool,
     #[serde(default)]
     pub previous_hash: Option<String>,

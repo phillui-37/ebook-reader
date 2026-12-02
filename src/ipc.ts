@@ -1,10 +1,24 @@
-// Typed IPC client for the 12 Stage 1 Tauri commands + "external-reader-navigated" event
+// Typed IPC client for the reader host commands and events.
 // (docs/stage1-contract.md §3). Inside the Tauri runtime every call goes to the real host;
 // the in-memory mock is used ONLY when `__TAURI_INTERNALS__` is absent (vite dev / preview).
 
 import { invoke, addPluginListener } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  BookCacheProgress,
+  CacheWebDavBookInput,
+  RecoveryConfirmation,
+  CacheWebDavBookResponse,
+  ConflictChoice,
+  DavAccountPublic,
+  DavBinding,
+  DavConnectionStatus,
+  DavDirectoryListing,
+  ResolveConflictResponse,
+  SaveDavAccountInput,
+  SyncNowInput,
+  SyncNowResponse,
+  SyncStateSummary,
   BootstrapState,
   CandidateMatch,
   CheckStatus,
@@ -26,7 +40,7 @@ import type {
   ReaderSettings,
 } from "./types";
 
-export * from "./types";
+export * from "./types.ts";
 
 export const EXTERNAL_READER_NAVIGATED = "external-reader-navigated";
 export const HEADER_HEIGHT_LOGICAL = 48;
@@ -44,7 +58,7 @@ interface CommandMap {
   set_external_reader_visible: { args: { visible: boolean; headerHeightLogical?: number }; result: void };
   close_external_reader: { args: undefined; result: void };
   probe_external_page: { args: { providerId: string }; result: ProbeResult };
-  upsert_source_and_position: { args: { input: UpsertSourceInput }; result: WorkSummary[] };
+  upsert_source_and_position: { args: { input: UpsertSourceInput; davBinding?: DavBinding }; result: WorkSummary[] };
   restore_external_position: { args: { sourceId: string }; result: RestoreOutcome };
   set_work_status: { args: { workId: string; status: WorkStatus }; result: WorkSummary[] };
   detach_source: { args: { sourceId: string }; result: WorkSummary[] };
@@ -70,7 +84,7 @@ interface CommandMap {
     result: CandidateMatch[];
   };
   open_local_book: { args: { sourceId: string }; result: LocalBookOpenResult };
-  relink_local_source_file: { args: { sourceId: string; newPath: string }; result: LocalBookOpenResult };
+  relink_local_source_file: { args: { sourceId: string; newPath: string } & RecoveryConfirmation; result: LocalBookOpenResult };
   load_epub_chapter: { args: { sourceId: string; spineIndex: number }; result: EpubChapterPayload };
   read_local_book_bytes: { args: { sourceId: string }; result: ArrayBuffer };
   save_local_position: {
@@ -78,6 +92,19 @@ interface CommandMap {
     result: WorkSummary[];
   };
   save_reader_settings: { args: { settings: ReaderSettings }; result: BootstrapState };
+  list_webdav_configs: { args: undefined; result: DavAccountPublic[] };
+  get_webdav_config: { args: { accountId: string }; result: DavAccountPublic | null };
+  save_webdav_config: { args: { input: SaveDavAccountInput }; result: DavAccountPublic };
+  test_webdav_connection: { args: { accountId: string }; result: DavConnectionStatus };
+  list_webdav_directory: { args: DavBinding; result: DavDirectoryListing };
+  cache_webdav_book: { args: CacheWebDavBookInput; result: CacheWebDavBookResponse };
+  get_sync_state: { args: { targetId: string }; result: SyncStateSummary };
+  set_sync_offline: { args: { offline: boolean; targetId?: string | null }; result: SyncStateSummary };
+  sync_now: { args: SyncNowInput; result: SyncNowResponse };
+  resolve_sync_conflict: {
+    args: { targetId: string; conflictId: string; revision: string; choice: ConflictChoice };
+    result: ResolveConflictResponse;
+  };
   save_work_cover: { args: { workId: string; coverDataUrl: string }; result: WorkSummary[] };
 }
 
@@ -89,7 +116,7 @@ let mockListen: ((cb: (p: ExternalReaderNavigatedPayload) => void) => () => void
 
 async function loadMock(): Promise<void> {
   if (mockHandler) return;
-  const mod = await import("./mock");
+  const mod = await import("./mock.ts");
   mockHandler = mod.mockInvoke as Handler;
   mockListen = mod.mockListen;
 }
@@ -116,7 +143,8 @@ export const ipc = {
     ),
   closeExternalReader: () => call("close_external_reader", undefined),
   probeExternalPage: (providerId: string) => call("probe_external_page", { providerId }),
-  upsertSourceAndPosition: (input: UpsertSourceInput) => call("upsert_source_and_position", { input }),
+  upsertSourceAndPosition: (input: UpsertSourceInput, davBinding?: DavBinding) =>
+    call("upsert_source_and_position", { input, davBinding }),
   restoreExternalPosition: (sourceId: string) => call("restore_external_position", { sourceId }),
   setWorkStatus: (workId: string, status: WorkStatus) => call("set_work_status", { workId, status }),
   detachSource: (sourceId: string) => call("detach_source", { sourceId }),
@@ -140,8 +168,20 @@ export const ipc = {
     editionLabel?: string | null;
   }) => call("match_local_candidates", params),
   openLocalBook: (sourceId: string) => call("open_local_book", { sourceId }),
-  relinkLocalSourceFile: (sourceId: string, newPath: string) =>
-    call("relink_local_source_file", { sourceId, newPath }),
+  relinkLocalSourceFile: (sourceId: string, newPath: string, confirmChanged?: boolean, expectedCandidateHash?: string | null, expectedSourceRevision?: string | null) =>
+    call("relink_local_source_file", { sourceId, newPath, confirmChanged, expectedCandidateHash, expectedSourceRevision }),
+  listWebdavConfigs: () => call("list_webdav_configs", undefined),
+  getWebdavConfig: (accountId: string) => call("get_webdav_config", { accountId }),
+  saveWebdavConfig: (input: SaveDavAccountInput) => call("save_webdav_config", { input }),
+  testWebdavConnection: (accountId: string) => call("test_webdav_connection", { accountId }),
+  listWebdavDirectory: (accountId: string, href: string) => call("list_webdav_directory", { accountId, href }),
+  cacheWebdavBook: (input: CacheWebDavBookInput) => call("cache_webdav_book", input),
+  getSyncState: (targetId: string) => call("get_sync_state", { targetId }),
+  setSyncOffline: (offline: boolean, targetId?: string | null) =>
+    call("set_sync_offline", { offline, targetId }),
+  syncNow: (input: SyncNowInput) => call("sync_now", input),
+  resolveSyncConflict: (targetId: string, conflictId: string, revision: string, choice: ConflictChoice) =>
+    call("resolve_sync_conflict", { targetId, conflictId, revision, choice }),
   loadEpubChapter: (sourceId: string, spineIndex: number) =>
     call("load_epub_chapter", { sourceId, spineIndex }),
   readLocalBookBytes: (sourceId: string) => call("read_local_book_bytes", { sourceId }),
@@ -153,6 +193,12 @@ export const ipc = {
   saveReaderSettings: (settings: ReaderSettings) => call("save_reader_settings", { settings }),
   saveWorkCover: (workId: string, coverDataUrl: string) => call("save_work_cover", { workId, coverDataUrl }),
 };
+
+export async function onBookCacheProgress(cb: (payload: BookCacheProgress) => void): Promise<() => void> {
+  if (isTauri) return listen<BookCacheProgress>("book-cache-progress", (event) => cb(event.payload));
+  const { mockListenBookCacheProgress } = await import("./mock.ts");
+  return mockListenBookCacheProgress(cb);
+}
 
 /** Subscribe to host navigation events of the external child WebView. Returns an unlisten function. */
 export async function onExternalReaderNavigated(

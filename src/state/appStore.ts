@@ -4,6 +4,16 @@ import {
   ipc,
   isTauri,
   onExternalReaderNavigated,
+  onBookCacheProgress,
+  type BookCacheProgress,
+  type CacheWebDavBookInput,
+  type CacheWebDavBookResponse,
+  type ConflictChoice,
+  type DavAccountPublic,
+  type DavBinding,
+  type LocalBookOpenResult,
+  type SyncNowInput,
+  type SyncStateSummary,
   type BootstrapState,
   type CheckStatus,
   type LocalInspectionResponse,
@@ -18,10 +28,13 @@ import {
   type WorkSummary,
 } from "../ipc";
 import { formatPositionSummary } from "../presets";
+import { applyBookCacheProgress, DEFAULT_NEXTCLOUD_URL, parseIpcErrorCode } from "../stage3-helpers";
 
 export type Screen =
   | "library"
   | "sources"
+  | "webdav"
+  | "sync"
   | "stage1-checks"
   | "external-reader"
   | "local-reader";
@@ -42,13 +55,23 @@ export type ActiveDialog =
   | { kind: "none" }
   | { kind: "external-tools" }
   | { kind: "relation"; probe: ProbeResult | null }
-  | { kind: "local-import"; response: LocalInspectionResponse };
+  | { kind: "local-import"; response: LocalInspectionResponse; davBinding?: DavBinding }
+  | { kind: "missing-content"; sourceId: string };
 
 export interface AppStoreState {
   boot: BootstrapState;
   screen: Screen;
   activeSession: ActiveSession | null;
   activeLocalSource: SourceRecord | null;
+  localOpenResult: LocalBookOpenResult | null;
+  localContentChanged: boolean;
+  bindSourceId: string | null;
+  accounts: DavAccountPublic[];
+  cacheProgress: BookCacheProgress | null;
+  syncBackend: SyncNowInput["backend"];
+  syncAccountId: string;
+  syncDirectory: string;
+  syncState: SyncStateSummary | null;
   notice: string;
   dialog: ActiveDialog;
 }
@@ -57,7 +80,18 @@ export interface AppStoreActions {
   reloadState: () => Promise<void>;
   setNotice: (msg: string) => void;
   switchScreen: (target: Screen) => Promise<void>;
-  openLocalReaderForSource: (source: SourceRecord) => Promise<void>;
+  openLocalReaderForSource: (source: SourceRecord, result?: LocalBookOpenResult, contentChanged?: boolean) => Promise<void>;
+  browseForSource: (sourceId: string | null) => void;
+  reloadDavAccounts: () => Promise<void>;
+  cacheBook: (input: Omit<CacheWebDavBookInput, "requestId">) => Promise<CacheWebDavBookResponse>;
+  inspectCachedBook: (response: CacheWebDavBookResponse) => void;
+  openBoundBook: (sourceId: string, response: CacheWebDavBookResponse) => Promise<void>;
+  syncTargetId: () => string;
+  setSyncSettings: (backend: SyncNowInput["backend"], accountId: string, directory: string) => void;
+  refreshSyncState: () => Promise<void>;
+  toggleSyncOffline: (offline: boolean) => Promise<void>;
+  syncNow: () => Promise<void>;
+  resolveConflict: (conflictId: string, revision: string, choice: ConflictChoice) => Promise<boolean>;
   openReaderForSource: (source: SourceRecord, work: WorkSummary) => Promise<void>;
   openReaderRaw: (providerId: string, url: string, titleHint?: string) => Promise<void>;
   handleProbe: () => Promise<void>;
@@ -126,6 +160,15 @@ export function createAppStore(): AppStoreValue {
     screen: "library",
     activeSession: null,
     activeLocalSource: null,
+    localOpenResult: null,
+    localContentChanged: false,
+    bindSourceId: null,
+    accounts: [],
+    cacheProgress: null,
+    syncBackend: globalThis.localStorage?.getItem("yean-sync-backend") === "directory" ? "directory" : "webdav",
+    syncAccountId: globalThis.localStorage?.getItem("yean-sync-account") ?? "",
+    syncDirectory: globalThis.localStorage?.getItem("yean-sync-directory") ?? "",
+    syncState: null,
     notice: "",
     dialog: { kind: "none" },
   });
@@ -155,7 +198,144 @@ export function createAppStore(): AppStoreValue {
     },
   );
 
+  let syncRequest = 0;
+  let downloadActive = false;
+
+  function applySyncState(targetId: string, summary: SyncStateSummary, works?: WorkSummary[]) {
+    setState((draft) => {
+      if (targetId === actions.syncTargetId()) draft.syncState = summary;
+      if (works) draft.boot.works = works;
+    });
+  }
+
   const actions: AppStoreActions = {
+    async reloadDavAccounts() {
+      const accounts = await ipc.listWebdavConfigs();
+      setState((draft) => {
+        draft.accounts = accounts;
+        if (!accounts.some((account) => account.accountId === draft.syncAccountId)) {
+          draft.syncAccountId = accounts[0]?.accountId ?? "";
+        }
+      });
+    },
+
+    browseForSource(sourceId) {
+      setState((draft) => {
+        draft.bindSourceId = sourceId;
+        draft.dialog = { kind: "none" };
+        draft.screen = sourceId ? "webdav" : "library";
+      });
+    },
+
+    async cacheBook(input) {
+      if (downloadActive) throw new Error("請等待目前的快取作業完成。");
+      downloadActive = true;
+      const requestId = crypto.randomUUID();
+      setState((draft) => {
+        draft.cacheProgress = {
+          requestId, accountId: input.accountId, href: input.href,
+          receivedBytes: 0, totalBytes: input.expectedSize ?? null, state: "queued",
+        };
+      });
+      try {
+        const result = await ipc.cacheWebdavBook({ ...input, requestId });
+        const entry = result.cached.entry;
+        setState((draft) => {
+          if (draft.cacheProgress?.requestId !== requestId) return;
+          draft.cacheProgress.receivedBytes = entry.size;
+          draft.cacheProgress.totalBytes = entry.size;
+          draft.cacheProgress.state = entry.stale ? "stale" : "ready";
+        });
+        return result;
+      } catch (error) {
+        setState((draft) => {
+          if (draft.cacheProgress?.requestId === requestId) draft.cacheProgress.state = "error";
+        });
+        throw error;
+      } finally {
+        downloadActive = false;
+      }
+    },
+
+    inspectCachedBook(response) {
+      const { accountId, href } = response.cached.entry;
+      setState((draft) => {
+        draft.dialog = { kind: "local-import", response, davBinding: { accountId, href } };
+      });
+    },
+
+    async openBoundBook(sourceId, response) {
+      if (!response.works) throw new Error("找不到更新後的書架。");
+      const source = response.works.flatMap((work) => work.editions.flatMap((edition) => edition.sources))
+        .find((entry) => entry.sourceId === sourceId);
+      if (!source) throw new Error("找不到已連結的來源。");
+      actions.updateWorks(response.works);
+      await actions.openLocalReaderForSource(source, undefined, response.contentChanged);
+    },
+
+    syncTargetId() {
+      if (state.syncBackend === "directory") return `directory:${state.syncDirectory.trim()}`;
+      const account = state.accounts.find((item) => item.accountId === state.syncAccountId);
+      if (!account) return "webdav";
+      const url = new URL(account.baseUrl || DEFAULT_NEXTCLOUD_URL);
+      return JSON.stringify(["webdav", account.accountId, account.preset, url.href, account.username, account.syncHref]);
+    },
+
+    setSyncSettings(backend, accountId, directory) {
+      setState((draft) => {
+        draft.syncBackend = backend;
+        draft.syncAccountId = accountId;
+        draft.syncDirectory = directory;
+      });
+      globalThis.localStorage?.setItem("yean-sync-backend", backend);
+      globalThis.localStorage?.setItem("yean-sync-account", accountId);
+      globalThis.localStorage?.setItem("yean-sync-directory", directory);
+    },
+
+    async refreshSyncState() {
+      const target = actions.syncTargetId();
+      const request = ++syncRequest;
+      const summary = await ipc.getSyncState(target);
+      if (request === syncRequest) applySyncState(target, summary);
+    },
+
+    async toggleSyncOffline(offline) {
+      const target = actions.syncTargetId();
+      const summary = await ipc.setSyncOffline(offline, target);
+      syncRequest += 1;
+      if (target === actions.syncTargetId()) applySyncState(target, summary);
+      else await actions.refreshSyncState();
+    },
+
+    async syncNow() {
+      const targetId = actions.syncTargetId();
+      try {
+        const response = await ipc.syncNow({
+          targetId, backend: state.syncBackend, accountId: state.syncAccountId || null,
+          directoryPath: state.syncDirectory.trim() || null,
+        });
+        syncRequest += 1;
+        applySyncState(targetId, response.state, response.works);
+      } catch (error) {
+        await actions.refreshSyncState();
+        throw error;
+      }
+    },
+
+    async resolveConflict(conflictId, revision, choice) {
+      const target = actions.syncTargetId();
+      try {
+        const response = await ipc.resolveSyncConflict(target, conflictId, revision, choice);
+        syncRequest += 1;
+        applySyncState(target, response.state, response.works);
+        return response.refreshed;
+      } catch (error) {
+        if (parseIpcErrorCode(error) !== "CONFLICT_REVISION_MISMATCH") throw error;
+        await actions.refreshSyncState();
+        return true;
+      }
+    },
+
     async reloadState() {
       try {
         const boot = await ipc.getBootstrapState();
@@ -187,13 +367,22 @@ export function createAppStore(): AppStoreValue {
       setState((draft) => {
         if (target !== "local-reader") {
           draft.activeLocalSource = null;
+          draft.localOpenResult = null;
+          draft.localContentChanged = false;
         }
         draft.dialog = { kind: "none" };
+        if (target !== "webdav") draft.bindSourceId = null;
         draft.screen = target;
       });
     },
 
-    async openLocalReaderForSource(source: SourceRecord) {
+    async openLocalReaderForSource(source, result, contentChanged = false) {
+      if (source.contentMissing) {
+        setState((draft) => {
+          draft.dialog = { kind: "missing-content", sourceId: source.sourceId };
+        });
+        return;
+      }
       if (state.screen === "external-reader") {
         try {
           await ipc.closeExternalReader();
@@ -203,6 +392,9 @@ export function createAppStore(): AppStoreValue {
       }
       setState((draft) => {
         draft.activeLocalSource = source;
+        draft.localOpenResult = result ?? null;
+        draft.localContentChanged = contentChanged;
+        draft.bindSourceId = null;
         draft.dialog = { kind: "none" };
         draft.screen = "local-reader";
       });
@@ -596,11 +788,30 @@ export function createAppStore(): AppStoreValue {
     },
   };
 
-  // Bootstrap initial state and subscribe to external WebView navigation events
+  createEffect(
+    () => [actions.syncTargetId(), state.boot.works],
+    () => {
+      void actions.refreshSyncState().catch((error) => actions.setNotice(String(error)));
+    },
+  );
+
+  // Bootstrap initial state and subscribe to host events
   onSettled(() => {
     void actions.reloadState();
+    void actions.reloadDavAccounts().catch((error) => actions.setNotice(String(error)));
 
     let disposed = false;
+    let unlistenProgress: (() => void) | null = null;
+    void onBookCacheProgress((progress) => {
+      if (disposed) return;
+      setState((draft) => {
+        const next = applyBookCacheProgress(draft.cacheProgress, progress);
+        if (next !== draft.cacheProgress) draft.cacheProgress = next;
+      });
+    }).then((unlisten) => {
+      if (disposed) unlisten();
+      else unlistenProgress = unlisten;
+    }).catch((error) => actions.setNotice(String(error)));
     let unlisten: (() => void) | null = null;
     void onExternalReaderNavigated((payload) => {
       if (disposed) return;
@@ -618,6 +829,7 @@ export function createAppStore(): AppStoreValue {
     return () => {
       disposed = true;
       unlisten?.();
+      unlistenProgress?.();
     };
   });
 

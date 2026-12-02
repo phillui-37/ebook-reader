@@ -44,6 +44,9 @@ export interface SourcePosition {
 
 export interface SourceRecord {
   sourceId: string;
+  davAccountId?: string | null;
+  davHref?: string | null;
+  contentMissing?: boolean;
   editionId: string;
   workId: string;
   providerId: string; // e.g. "bilinovel" | "kindle-jp" | "local-epub" | "local-pdf" | "local-txt"
@@ -248,8 +251,23 @@ export interface TxtDocumentPayload {
   sections: TxtSectionPayload[];
 }
 
-export interface LocalBookOpenResult {
+export interface RecoveryPreview {
+  confirmationRequired: boolean;
+  mismatchReason?: string | null;
+  candidateHash?: string | null;
+  sourceRevision?: string | null;
+}
+
+export interface RecoveryConfirmation {
+  confirmChanged?: boolean;
+  expectedCandidateHash?: string | null;
+  expectedSourceRevision?: string | null;
+}
+
+export interface LocalBookOpenResult extends RecoveryPreview {
   source: SourceRecord;
+  confirmationRequired: boolean;
+  mismatchReason?: string | null;
   work: WorkSummary;
   format: LocalFormat;
   fileMissing: boolean;
@@ -276,6 +294,136 @@ export interface OpenExternalReaderResult {
 export interface ExternalReaderNavigatedPayload {
   url: string;
   pageTitle?: string | null;
+}
+
+export type DavPreset = "nextcloud" | "custom";
+
+interface DavAccountFields {
+  accountId: string;
+  name: string;
+  preset: DavPreset;
+  baseUrl: string;
+  bookRootHref: string;
+  syncHref: string;
+  username: string;
+}
+
+export interface SaveDavAccountInput extends DavAccountFields {
+  secret?: string;
+  clearSecret?: boolean;
+}
+
+export interface DavAccountPublic extends DavAccountFields {
+  hasCredential: boolean;
+  updatedAt: string;
+}
+
+export interface DavConnectionStatus {
+  status: number;
+}
+
+export interface DavBinding {
+  accountId: string;
+  href: string;
+}
+
+export interface DavDirectoryEntry {
+  href: string;
+  displayName: string;
+  isCollection: boolean;
+  contentLength: number | null;
+  etag: string | null;
+  contentType: string | null;
+  lastModified: string | null;
+  cached: boolean;
+  stale: boolean;
+  cachedAt: string | null;
+  localSha256: string | null;
+}
+
+export interface DavDirectoryListing extends DavBinding {
+  entries: DavDirectoryEntry[];
+}
+
+export interface CacheWebDavBookInput extends DavBinding, RecoveryConfirmation {
+  requestId: string;
+  sourceId?: string | null;
+  expectedEtag?: string | null;
+  expectedSize?: number | null;
+  expectedSha256?: string | null;
+  forceRefresh?: boolean;
+}
+
+export interface CachedBookEntry extends DavBinding {
+  etag: string | null;
+  sha256: string;
+  size: number;
+  path: string;
+  cachedAt: string;
+  lastVerifiedAt: string | null;
+  stale: boolean;
+}
+
+export interface CacheWebDavBookResponse extends LocalInspectionResponse, RecoveryPreview {
+  cached: { entry: CachedBookEntry; refreshError: string | null };
+  works?: WorkSummary[];
+  contentChanged: boolean;
+}
+
+export interface BookCacheProgress extends DavBinding {
+  requestId: string;
+  receivedBytes: number;
+  totalBytes: number | null;
+  state: "queued" | "downloading" | "verifying" | "ready" | "stale" | "error";
+}
+
+export type ConflictChoice = "local" | "remote";
+
+export interface SyncConflictRecord {
+  conflictId: string;
+  targetId: string;
+  entityKey: string;
+  entityKind: string;
+  field: string;
+  label: string;
+  base: unknown;
+  local: unknown;
+  remote: unknown;
+  revision: string;
+  createdAt: string;
+}
+
+export interface SyncStateSummary {
+  pendingChangesCount: number;
+  offline: boolean;
+  lastSyncedAt: string | null;
+  lastRevision: string | null;
+  conflicts: SyncConflictRecord[];
+}
+
+export interface SyncNowInput {
+  targetId: string;
+  backend: "webdav" | "directory";
+  accountId?: string | null;
+  directoryPath?: string | null;
+}
+
+export interface SyncOutcome {
+  status: string;
+  conflicts: SyncConflictRecord[];
+  revision: string | null;
+}
+
+export interface SyncNowResponse {
+  outcome: SyncOutcome;
+  state: SyncStateSummary;
+  works: WorkSummary[];
+}
+
+export interface ResolveConflictResponse {
+  state: SyncStateSummary;
+  works: WorkSummary[];
+  refreshed: boolean;
 }
 
 export const STAGE1_PLATFORMS = ["windows", "macos", "linux", "android"] as const;

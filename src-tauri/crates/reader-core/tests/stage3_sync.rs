@@ -612,3 +612,47 @@ fn commit_time_position_conflict_persists_with_a_partial_baseline() {
     assert_eq!(settled.status, "synced");
     assert_eq!(local.get_source("local").unwrap().unwrap().position.unwrap().page_number, Some(3));
 }
+
+#[test]
+fn existing_worker_connection_reads_while_another_connection_holds_the_writer_lock() {
+    let tmp = tempdir().unwrap();
+    let db = tmp.path().join("reader.db");
+    let mut store = ReaderStore::open(&db, None).unwrap();
+    import(&mut store, "book", 'a', None);
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let worker = ReaderStore::open_existing(&db).unwrap();
+    assert!(worker.get_source("book").unwrap().is_some());
+    assert!(worker.list_dav_accounts().unwrap().is_empty());
+    writer.execute_batch("ROLLBACK").unwrap();
+
+    let absent = tmp.path().join("absent.db");
+    assert!(ReaderStore::open_existing(&absent).is_err());
+    assert!(!absent.exists());
+}
+
+#[test]
+fn recovery_compares_the_source_snapshot_before_updating_under_the_writer_lock() {
+    let tmp = tempdir().unwrap();
+    let db = tmp.path().join("reader.db");
+    let mut store = ReaderStore::open(&db, None).unwrap();
+    import(&mut store, "book", 'a', None);
+    let mut worker = ReaderStore::open_existing(&db).unwrap();
+    let preview = worker.get_source("book").unwrap().unwrap();
+
+    store.save_local_position("book", position(3), None).unwrap();
+    let current = store.get_source("book").unwrap().unwrap();
+    let rejected = worker.update_local_source_with_dav_binding(
+        "book", "recovered.pdf", &"b".repeat(64), 123, None,
+        Some(("account", "book.pdf")), Some(&preview),
+    ).unwrap();
+    assert!(rejected.is_none());
+    assert_eq!(worker.get_source("book").unwrap(), Some(current.clone()));
+
+    let updated = worker.update_local_source_with_dav_binding(
+        "book", "recovered.pdf", &"b".repeat(64), 123, None, None, Some(&current),
+    ).unwrap().unwrap();
+    assert_eq!(updated.url, "recovered.pdf");
+    assert_eq!(updated.position, current.position);
+}

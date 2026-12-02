@@ -2,7 +2,7 @@ mod backend_adapter;
 mod external_webview;
 
 use backend_adapter::BackendAdapter;
-use reader_core::{resolve_data_dir, ReaderStore};
+use reader_core::{cache::BookCache, resolve_data_dir, ReaderStore};
 use std::path::PathBuf;
 use tauri::Manager;
 
@@ -72,6 +72,7 @@ pub fn run() {
             let (data_dir, portable) = resolve_data_dir(&exe_path, &fallback_data_dir);
             std::fs::create_dir_all(&data_dir)?;
 
+            let book_cache = BookCache::new(&data_dir)?;
             let seed_dir = find_seed_profiles_dir(app, exe_path.parent());
             let db_path = data_dir.join("reader.db");
             let store = ReaderStore::open(&db_path, seed_dir.as_deref())
@@ -89,7 +90,7 @@ pub fn run() {
                 }
             }
 
-            app.manage(BackendAdapter::new(store, data_dir.clone(), portable));
+            app.manage(BackendAdapter::new(store, data_dir.clone(), db_path, book_cache, portable));
             #[cfg(desktop)]
             app.manage(external_webview::ExternalWebviewState::new(
                 data_dir.join("webview-profile"),
@@ -119,7 +120,17 @@ pub fn run() {
             backend_adapter::relink_local_source_file,
             backend_adapter::load_epub_chapter,
             backend_adapter::read_local_book_bytes,
-            backend_adapter::save_local_position
+            backend_adapter::save_local_position,
+            backend_adapter::stage3::list_webdav_configs,
+            backend_adapter::stage3::get_webdav_config,
+            backend_adapter::stage3::save_webdav_config,
+            backend_adapter::stage3::test_webdav_connection,
+            backend_adapter::stage3::list_webdav_directory,
+            backend_adapter::stage3::cache_webdav_book,
+            backend_adapter::stage3::get_sync_state,
+            backend_adapter::stage3::set_sync_offline,
+            backend_adapter::stage3::sync_now,
+            backend_adapter::stage3::resolve_sync_conflict,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Yean Reader");

@@ -87,7 +87,7 @@ pub fn collection_url(config: &WebDavConfig) -> Result<Url, CoreError> {
     Ok(url)
 }
 
-pub(crate) fn decode_segment(segment: &str) -> Option<String> {
+pub fn decode_segment(segment: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(segment.len());
     let mut input = segment.as_bytes().iter().copied();
     while let Some(byte) = input.next() {
