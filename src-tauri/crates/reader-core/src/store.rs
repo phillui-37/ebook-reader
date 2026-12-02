@@ -15,6 +15,7 @@ pub use stage3::DavSourceBinding;
 use crate::error::CoreError;
 use crate::rules::parse_site_profile;
 use crate::types::{
+    ExportedSiteProfile, ProviderSpreadAcceptance, SiteProfileVersionSummary,
     BootstrapState, CandidateMatch, CandidateMatchKind, CheckStatus, EditionSummary,
     PositionPrecision, ReadingDirection, SiteProfileSummary, SourcePosition, SourceRecord,
     SourceRelation, SpreadMode, Stage1Capability, Stage1CheckRecord, UpsertSourceInput, WorkStatus,
@@ -143,6 +144,19 @@ impl ReaderStore {
         ensure_column(&conn, "works", "volume_number", "TEXT")?;
         ensure_column(&conn, "works", "cover_path", "TEXT")?;
         stage3::migrate(&mut conn)?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS site_profile_versions (
+                profile_id TEXT NOT NULL, version INTEGER NOT NULL, raw_json TEXT NOT NULL,
+                saved_at TEXT NOT NULL, PRIMARY KEY (profile_id, version)
+            );
+            CREATE TABLE IF NOT EXISTS provider_spread_acceptances (
+                provider_id TEXT NOT NULL, platform TEXT NOT NULL, mode TEXT NOT NULL,
+                accepted INTEGER NOT NULL, updated_at TEXT NOT NULL,
+                PRIMARY KEY (provider_id, platform, mode)
+            );",
+        )?;
+        tx.commit()?;
 
         let data_dir = (db_path != Path::new(":memory:"))
             .then(|| db_path.parent().map(Path::to_path_buf))
@@ -209,6 +223,7 @@ impl ReaderStore {
             works: self.list_works()?,
             profiles: self.list_profiles()?,
             stage1_checks: self.list_stage1_checks()?,
+            spread_acceptances: self.list_provider_spread_acceptances()?,
         })
     }
 
@@ -356,23 +371,83 @@ impl ReaderStore {
         let hosts_json = serde_json::to_string(&parsed.hosts)?;
         let now = now_utc_iso();
 
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO site_profile_versions (profile_id, version, raw_json, saved_at)
+             SELECT id, (SELECT COALESCE(MAX(version), 0) + 1 FROM site_profile_versions
+                         WHERE profile_id = ?1), raw_json, updated_at
+             FROM site_profiles WHERE id = ?1 AND raw_json <> ?2",
+            params![parsed.id, profile_json],
+        )?;
+        tx.execute(
             "INSERT INTO site_profiles (id, name, hosts_json, raw_json, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(id) DO UPDATE SET
                  name = excluded.name,
                  hosts_json = excluded.hosts_json,
                  raw_json = excluded.raw_json,
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at
+             WHERE site_profiles.raw_json <> excluded.raw_json",
             params![parsed.id, parsed.name, hosts_json, profile_json, now],
         )?;
 
+        tx.commit()?;
         Ok(SiteProfileSummary {
             id: parsed.id,
             name: parsed.name,
             hosts: parsed.hosts,
             raw_json: profile_json.to_string(),
         })
+    }
+
+    pub fn export_site_profile(&self, profile_id: &str) -> Result<ExportedSiteProfile, CoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let (name, raw_json) = tx.query_row(
+            "SELECT name, raw_json FROM site_profiles WHERE id = ?1",
+            [profile_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?.ok_or_else(|| CoreError::InvalidProfile(format!("Unknown profile '{profile_id}'")))?;
+        let history = {
+            let mut stmt = tx.prepare(
+                "SELECT version, saved_at FROM site_profile_versions WHERE profile_id = ?1 ORDER BY version",
+            )?;
+            let rows = stmt.query_map([profile_id], |row| Ok(SiteProfileVersionSummary {
+                version: row.get(0)?, saved_at: row.get(1)?,
+            }))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+        Ok(ExportedSiteProfile {
+            profile_id: profile_id.to_string(), name, raw_json,
+            version: history.last().map_or(1, |entry| entry.version + 1), history,
+        })
+    }
+
+    pub fn set_provider_spread_acceptance(
+        &self, provider_id: &str, platform: &str, mode: SpreadMode, accepted: bool,
+    ) -> Result<Vec<ProviderSpreadAcceptance>, CoreError> {
+        self.conn.execute(
+            "INSERT INTO provider_spread_acceptances VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(provider_id, platform, mode) DO UPDATE SET
+             accepted = excluded.accepted, updated_at = excluded.updated_at",
+            params![provider_id, platform, mode.as_str(), accepted, now_utc_iso()],
+        )?;
+        self.list_provider_spread_acceptances()
+    }
+
+    pub fn list_provider_spread_acceptances(&self) -> Result<Vec<ProviderSpreadAcceptance>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT provider_id, platform, mode, accepted, updated_at
+             FROM provider_spread_acceptances ORDER BY provider_id, platform, mode",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((
+            row.get(0)?, row.get(1)?, row.get::<_, String>(2)?, row.get(3)?, row.get(4)?,
+        )))?;
+        rows.map(|row| {
+            let (provider_id, platform, mode, accepted, updated_at) = row?;
+            Ok(ProviderSpreadAcceptance {
+                provider_id, platform, mode: mode.parse()?, accepted, updated_at,
+            })
+        }).collect()
     }
 
     pub fn list_stage1_checks(&self) -> Result<Vec<Stage1CheckRecord>, CoreError> {
@@ -1096,6 +1171,7 @@ impl ReaderStore {
             tx.execute("UPDATE sources SET content_missing=0 WHERE source_id=?1", [&source_id])?;
         }
 
+        // Metadata-only writes leave the last anchor and its timestamp intact.
         if let Some(pos) = input.position {
             upsert_position_tx(&tx, &source_id, &final_work_id, &pos, &now)?;
         } else {

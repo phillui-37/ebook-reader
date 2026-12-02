@@ -8,10 +8,13 @@
     "ebook"
   ],
   "hosts": [
+    "www.bilinovel.com",
+    "bilinovel.com",
     "www.bilinovel.net",
     "m.bilinovel.com",
     "tw.linovelib.com",
     "www.linovelib.com",
+    "linovelib.com",
     "w.linovelib.com"
   ],
   "maxPages": 20,

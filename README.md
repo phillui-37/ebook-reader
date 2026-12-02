@@ -2,7 +2,7 @@
 
 跨平台電子書與網站閱讀器（Tauri 2 + Rust + Solid 2.0 / TypeScript / CSS + SQLite），採用非 Material 侘寂（Wabi-sabi）書刊排印與離線內嵌 Noto Sans / Noto Serif 字型。
 
-目前進度：**Stage 3（WebDAV 書庫快取、進度同步與跨裝置續讀）**。完整規格、路線圖與驗收條件見 [reader-plan.md](reader-plan.md)，Stage 1 模組與 IPC 契約見 [docs/stage1-contract.md](docs/stage1-contract.md)。
+目前進度：**Stage 4（Bilinovel、Kindle JP 與可更新網站規則）**。完整規格、路線圖與驗收條件見 [reader-plan.md](reader-plan.md)，Stage 1 模組與 IPC 契約見 [docs/stage1-contract.md](docs/stage1-contract.md)。
 
 ## WebDAV 書庫與進度同步
 
@@ -10,6 +10,13 @@
 - 在「同步」選擇 WebDAV 帳戶或本機共享資料夾，再按「立即同步」。本機資料夾預設為資料目錄下的 `sync-test-dir`。離線模式會暫停同步及遠端存取，已快取的書檔仍可從書架閱讀。
 - 直接閱讀時，若書庫標示快取已過期，會先嘗試更新。若只能使用離線快取，書庫會保留過期標記，開啟時也會顯示提示。
 - 各裝置各自儲存帳密、書檔與本機檔案路徑。遇到「尚無本機內容」時，可選擇本機書檔或從 WebDAV 快取來續讀。書檔與原有來源不符時，須確認後才會更新連結。若書檔或來源在確認前有變更，畫面會要求再次確認。進度衝突保留基準、本機、遠端三個值，由讀者選擇要採用的位置。
+
+## Bilinovel、Kindle JP 與網站規則
+
+- 在「開啟／加入書籍與來源」貼上或匯入規則 JSON，按「驗證規則」，再用樣本網址及 HTML 試跑。從外部閱讀器按「網站規則」，可用「現開頁面試跑」測試草稿，並返回同一頁。
+- 驗證通過後按「套用更新」。每次更新都保存前一版，匯出保留目前規則的原始 JSON。
+- 閱讀工具會顯示目前頁面的提取狀態和觀測版面。登入受限、缺欄位、未匹配及沒有閱讀錨點時，保留已存進度。版面接受記錄依提供方、平台及單頁／雙頁模式保存。
+- Bilinovel 會核對捲動後實際可見的首行。若文字有變或頁面無法捲到已存位置，會顯示已回到章節。Kindle Location 只由可見的閱讀進度指示器驗證。Kindle Cloud Reader 無法驗證跳轉時，可在站內跳到已存 Location，再開閱讀工具確認。跨裝置進度可帶上章節或 Kindle ASIN 及閱讀位置。登入各自在裝置的 WebView 完成。
 
 ## 快速啟動
 

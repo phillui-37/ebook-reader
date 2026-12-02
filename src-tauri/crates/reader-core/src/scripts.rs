@@ -1,5 +1,203 @@
 use crate::error::CoreError;
-use crate::types::{ProbeResult, RestoreOutcome, SourcePosition};
+use crate::types::{ProbeResult, ProviderObservationStatus, RestoreOutcome, SourcePosition};
+
+pub(crate) const KINDLE_PROGRESS_SELECTORS: &str = "#kindleReader_footer_message, #kindleReader_footer, footer, .kr-footer, [data-testid='reading-progress'], [data-testid*='location' i], [class*='footer' i], [aria-label*='Location' i], [aria-label*='\u{4f4d}\u{7f6e}'], [role='status']";
+pub(crate) const KINDLE_PROGRESS_EXCLUSIONS: &str = "#kindleReader_content, #KindleReaderIFrame, .kindleReader_page, .kr-column, .page-column, [id*='column_'], [data-testid='book-content'], article";
+pub(crate) const KINDLE_LOCATION_PATTERN: &str =
+    r"(?:\bLocation|\bLoc\.?|位置(?:\s*No\.?)?)\s*([0-9][0-9,]*)(?:\s*(?:of|/|／)\s*([0-9][0-9,]*))?";
+pub(crate) const KINDLE_LOCATION_NUMBER_PATTERN: &str =
+    r"^(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)$";
+
+fn kindle_progress_js() -> String {
+    let selectors = serde_json::Value::from(KINDLE_PROGRESS_SELECTORS);
+    let exclusions = serde_json::Value::from(KINDLE_PROGRESS_EXCLUSIONS);
+    let location_pattern = serde_json::Value::from(KINDLE_LOCATION_PATTERN);
+    let number_pattern = serde_json::Value::from(KINDLE_LOCATION_NUMBER_PATTERN);
+    format!(r#"
+  const kindleLocationPattern = new RegExp({location_pattern}, "i");
+  const kindleLocationNumberPattern = new RegExp({number_pattern});
+  function normalizeKindleLocation(token) {{
+    if (!kindleLocationNumberPattern.test(token)) return null;
+    return token.replaceAll(",", "").replace(/^0+/, "") || null;
+  }}
+
+  const kindleHiddenSelector = "[hidden], [aria-hidden='true'], [role='dialog'], input, button";
+  function isKindleElementHidden(element) {{
+    const style = window.getComputedStyle(element);
+    return style.display === "none" || style.visibility === "hidden" || style.opacity === "0";
+  }}
+
+  function collectKindleProgressText(element, parts) {{
+    for (const node of element.childNodes) {{
+      if (node.nodeType === 3) {{
+        parts.push(node.nodeValue);
+      }} else if (node.nodeType === 1) {{
+        if (node.matches(kindleHiddenSelector) || isKindleElementHidden(node)) continue;
+        if (typeof node.getBoundingClientRect === "function") {{
+          const rect = node.getBoundingClientRect();
+          if (rect.width + rect.height === 0) continue;
+        }}
+        collectKindleProgressText(node, parts);
+      }}
+    }}
+  }}
+
+  function readKindleProgress() {{
+    let fallbackPercent = null;
+    for (const indicator of document.querySelectorAll({selectors})) {{
+      if (indicator === document.body || indicator === document.documentElement
+        || indicator.closest({exclusions}) || indicator.querySelector({exclusions})
+        || indicator.closest(kindleHiddenSelector)) continue;
+      const rect = indicator.getBoundingClientRect();
+      const {{ bounds }} = readingViewport(indicator, false);
+      if (!(rect.width > 0 && rect.height > 0 && rect.bottom > bounds.top && rect.right > bounds.left
+        && rect.top < bounds.bottom && rect.left < bounds.right)) continue;
+      let visible = true;
+      for (let el = indicator; el; el = el.parentElement) {{
+        if (isKindleElementHidden(el)) {{
+          visible = false;
+          break;
+        }}
+      }}
+      if (!visible) continue;
+      const parts = [indicator.getAttribute("aria-label")];
+      collectKindleProgressText(indicator, parts);
+      const text = parts.join(" ");
+      const observed = kindleLocationPattern.exec(text);
+      const location = observed && normalizeKindleLocation(observed[1]);
+      const percentMatch = /\b(\d{{1,3}})\s*%/.exec(text);
+      const percent = percentMatch && Number(percentMatch[1]) <= 100 ? Number(percentMatch[1]) : null;
+      fallbackPercent ??= percent;
+      if (location) {{
+        const total = observed[2] && normalizeKindleLocation(observed[2]);
+        return {{
+          location,
+          total: total ? Number(total) : null,
+          percent: percent ?? fallbackPercent,
+        }};
+      }}
+    }}
+    return {{ location: null, total: null, percent: fallbackPercent }};
+  }}
+"#)
+}
+
+const FIRST_LINE_JS: &str = r##"
+  const normalizeSnippet = (text) => String(text || "").replace(/\s+/g, " ").trim();
+  const bodySelectors = PROVIDER_ID === "bilinovel" ? ["#acontent", ".chapter-content", "#nr1"] : ["article", "main"];
+  function collectBodyParagraphs(container) {
+    const ps = Array.from(container.querySelectorAll("p")).filter((el) => {
+      if (el.closest("header, footer, nav, #atitle, .chapter-title, h1, h2, h3")) return false;
+      return Boolean((el.textContent || "").trim());
+    });
+    if (ps.length > 0) return ps;
+    const blocks = Array.from(container.querySelectorAll("div.p, .content-line")).filter((el) => Boolean((el.textContent || "").trim()));
+    if (blocks.length > 0) return blocks;
+    return (container.textContent || "").trim() ? [container] : [];
+  }
+
+  function buildTextSegments(el) {
+    const segments = [];
+    let total = 0;
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const len = node.data ? node.data.length : 0;
+      if (len > 0) {
+        segments.push({ node, start: total, end: total + len });
+        total += len;
+      }
+    }
+    return { segments, total };
+  }
+
+  function measureCharRect(range, segments, charIdx) {
+    let lo = 0;
+    let hi = segments.length - 1;
+    let seg = segments[0];
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const cur = segments[mid];
+      if (charIdx < cur.start) {
+        hi = mid - 1;
+      } else if (charIdx >= cur.end) {
+        lo = mid + 1;
+      } else {
+        seg = cur;
+        break;
+      }
+    }
+    const localOffset = Math.max(0, Math.min(seg.node.data.length - 1, charIdx - seg.start));
+    range.setStart(seg.node, localOffset);
+    range.setEnd(seg.node, Math.min(seg.node.data.length, localOffset + 1));
+    return range.getBoundingClientRect();
+  }
+
+
+  function readingViewport(container, vertical) {
+    const bounds = { top: 0, left: 0, right: window.innerWidth, bottom: window.innerHeight };
+    let scroller = null;
+    for (let el = container; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+      const style = window.getComputedStyle(el);
+      const clipsX = /^(auto|scroll|hidden|clip)$/.test(style.overflowX);
+      const clipsY = /^(auto|scroll|hidden|clip)$/.test(style.overflowY);
+      if (!scroller && (vertical
+        ? clipsX && style.overflowX !== "clip" && el.scrollWidth > el.clientWidth
+        : clipsY && style.overflowY !== "clip" && el.scrollHeight > el.clientHeight)) scroller = el;
+      if (clipsX || clipsY) {
+        const rect = el.getBoundingClientRect();
+        if (clipsX) {
+          bounds.left = Math.max(bounds.left, rect.left + el.clientLeft);
+          bounds.right = Math.min(bounds.right, rect.left + el.clientLeft + el.clientWidth);
+        }
+        if (clipsY) {
+          bounds.top = Math.max(bounds.top, rect.top + el.clientTop);
+          bounds.bottom = Math.min(bounds.bottom, rect.top + el.clientTop + el.clientHeight);
+        }
+      }
+    }
+    return { bounds, scroller };
+  }
+
+  function captureFirstLine(container, vertical) {
+    const { bounds } = readingViewport(container, vertical);
+    const intersects = (rect) => rect.width > 0 && rect.height > 0
+      && rect.right > bounds.left + 1 && rect.left < bounds.right - 1
+      && rect.bottom > bounds.top + 1 && rect.top < bounds.bottom - 1;
+    const earlier = (primary, secondary, best) => !best || primary < best.primary - 1
+      || (Math.abs(primary - best.primary) <= 1 && secondary < best.secondary - 1);
+    const range = document.createRange();
+    let best = null;
+    for (const [paragraphIndex, paragraph] of collectBodyParagraphs(container).entries()) {
+      if (!intersects(paragraph.getBoundingClientRect())) continue;
+      const { segments } = buildTextSegments(paragraph);
+      const text = paragraph.textContent;
+      for (const seg of segments) {
+        const parent = seg.node.parentElement;
+        if (window.getComputedStyle(parent).visibility !== "visible") continue;
+        range.selectNodeContents(seg.node);
+        if (!Array.from(range.getClientRects()).some((rect) => intersects(rect)
+          && earlier(vertical ? -rect.right : rect.top, vertical ? rect.top : rect.left, best))) continue;
+        // A block can span CSS columns. Measure glyphs in each visible text node
+        // so the first line follows rendered reading order even across fragments.
+        for (let offset = 0; offset < seg.node.data.length; offset++) {
+          if (/\s/.test(seg.node.data[offset])) continue;
+          range.setStart(seg.node, offset);
+          range.setEnd(seg.node, offset + 1);
+          const rect = range.getBoundingClientRect();
+          if (!intersects(rect)) continue;
+          const primary = vertical ? -rect.right : rect.top;
+          const secondary = vertical ? rect.top : rect.left;
+          if (earlier(primary, secondary, best)) best = { paragraphIndex, charOffset: seg.start + offset, primary, secondary, text };
+        }
+      }
+    }
+    return best && {
+      paragraphIndex: best.paragraphIndex, charOffset: best.charOffset,
+      firstLineSnippet: Array.from(normalizeSnippet(best.text.slice(best.charOffset))).slice(0, 24).join(""),
+    };
+  }
+"##;
 
 pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
     let profile_literal = match profile_json {
@@ -13,6 +211,7 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
     };
     let provider_literal = serde_json::to_string(provider_id).unwrap_or_else(|_| "\"\"".to_string());
 
+    let kindle_progress_js = kindle_progress_js();
     format!(
         r##"(() => {{
   const PROFILE = {profile_literal};
@@ -28,7 +227,13 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
 
   const host = parsedUrl ? parsedUrl.hostname : "";
   const isKindleReaderHost = host.toLowerCase() === "read.amazon.co.jp";
-  const isKindleProvider = PROVIDER_ID === "kindle-jp" || host.toLowerCase().endsWith("amazon.co.jp");
+  const hosts = PROFILE?.hosts || [];
+  const supportedHost = PROFILE?.enabled !== false && ["http:", "https:"].includes(parsedUrl?.protocol)
+    && hosts.some((value) => String(value).trim().toLowerCase() === host);
+  {kindle_progress_js}
+  {FIRST_LINE_JS}
+  const loginWall = /(?:^|\/)(?:login|signin|sign-in)(?:\/|$)/i.test(parsedUrl?.pathname || "")
+    || Boolean(document.querySelector("form#ap_signin_form, #challenge-form, #captcha-form, #cf-challenge-running, form[action*='/login']"));
 
   function applyTransforms(values, transforms, many) {{
     let items = values.slice();
@@ -48,9 +253,19 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
         }}
         items = next;
       }} else if (tr.transform === "replace" && tr.pattern) {{
-        const re = new RegExp(tr.pattern);
+        const re = new RegExp(tr.pattern, "g");
         const rep = tr.value != null ? String(tr.value) : "";
         items = items.map((s) => String(s).replace(re, rep));
+      }} else if (tr.transform === "template") {{
+        items = items.map((s) => tr.value.replaceAll("{{value}}", () => s));
+      }} else if (tr.transform === "regex") {{
+        const re = new RegExp(tr.pattern);
+        items = items.flatMap((s) => {{
+          const m = re.exec(s);
+          if (!m) return [];
+          return [tr.value == null ? (m[1] ?? m[0]) : tr.value.replace(/\$([0-9]+|\{{\w+\}}|\w+)/g,
+            (_, key) => m[key] ?? m.groups?.[key.replace(/^\{{|\}}$/g, "")] ?? "")];
+        }});
       }} else if (tr.transform === "resolveUrl") {{
         items = items.map((s) => {{
           try {{
@@ -104,6 +319,7 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
     return null;
   }}
 
+  const missingFields = [];
   let matchedPageId = null;
   let restrictedMessage = null;
   let workIdFromSite = null;
@@ -113,16 +329,17 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
   let chapterTitle = null;
   const profileId = (PROFILE && PROFILE.id) ? String(PROFILE.id) : PROVIDER_ID;
 
-  if (PROFILE && Array.isArray(PROFILE.pages) && !isKindleReaderHost) {{
+  if (supportedHost && PROFILE && Array.isArray(PROFILE.pages) && !isKindleReaderHost) {{
     for (const page of PROFILE.pages) {{
-      if (!page.pattern) continue;
+      if (!page.pattern || page.support === "unsupported") continue;
       let re;
       try {{
         re = new RegExp(page.pattern);
       }} catch (_) {{
         continue;
       }}
-      const m = re.exec(pageUrl) || (parsedUrl ? re.exec(parsedUrl.pathname) : null);
+      const subject = page.pattern.startsWith("/") || page.pattern.startsWith("^/") ? parsedUrl.pathname : pageUrl;
+      const m = re.exec(subject);
       if (!m) continue;
       matchedPageId = page.id || null;
       const vars = {{
@@ -138,7 +355,7 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
           if (!cond.selector || !cond.pattern) continue;
           const cRe = new RegExp(cond.pattern);
           for (const el of Array.from(document.querySelectorAll(cond.selector))) {{
-            if (cRe.test(el.textContent || "") && cond.status === "restricted") {{
+            if (cRe.test(el.textContent || "") && ["restricted", "authRequired"].includes(cond.status)) {{
               restrictedMessage = cond.message || "Restricted content";
               break;
             }}
@@ -156,18 +373,24 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
         }}
         const v = extractField(rule, vars);
         if (v != null) vars[k] = v;
+        else if (rule.required) missingFields.push(k);
       }}
       for (const [k, rule] of deferred) {{
         const v = extractField(rule, vars);
         if (v != null) vars[k] = v;
+        else if (rule.required) missingFields.push(k);
       }}
 
       workIdFromSite = vars.productId || vars.workId || null;
       extractedTitle = vars.title || null;
-      extractedAuthor = vars.author || null;
+      extractedAuthor = vars.author || (PROVIDER_ID === "bilinovel" && matchedPageId === "chapter"
+        ? document.querySelector("span.authorname, [rel=author]")?.textContent?.trim() : null);
       chapterId = vars.chapterId || null;
       if (matchedPageId === "chapter") {{
         chapterTitle = vars.chapterTitle || vars.title || null;
+        if (extractedTitle && PROVIDER_ID === "bilinovel") {{
+          extractedTitle = document.querySelector(".book-title")?.textContent?.trim() || extractedTitle;
+        }}
       }} else {{
         chapterTitle = vars.chapterTitle || null;
       }}
@@ -176,23 +399,23 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
   }}
 
   let kindleLocation = null;
-  let spreadMode = "single";
+  let spreadMode = "unknown";
+  let locationTotal = null;
+  let progressPercent = null;
 
-  if (isKindleReaderHost || isKindleProvider) {{
-    if (!workIdFromSite && parsedUrl) {{
-      const qAsin = parsedUrl.searchParams.get("asin") || parsedUrl.searchParams.get("ASIN");
-      if (qAsin && /^[A-Z0-9]{{10}}$/i.test(qAsin.trim())) {{
-        workIdFromSite = qAsin.trim().toUpperCase();
-      }}
-      if (!workIdFromSite) {{
-        const mPath = pageUrl.match(/(?:\/dp\/|\/gp\/product\/|\/manga\/|[?&]asin=)(B0[A-Z0-9]{{8}}|[A-Z0-9]{{10}})/i);
-        if (mPath) workIdFromSite = mPath[1].toUpperCase();
-      }}
-      if (!workIdFromSite) {{
-        const asinEl = document.querySelector("[data-asin]");
-        const attr = asinEl && asinEl.getAttribute("data-asin");
-        if (attr && /^[A-Z0-9]{{10}}$/i.test(attr.trim())) {{
-          workIdFromSite = attr.trim().toUpperCase();
+  if (supportedHost && PROVIDER_ID === "kindle-jp") {{
+    const validAsin = (token) => token?.length === 10 && /^[A-Za-z0-9]{{10}}$/.test(token);
+    const query = [...parsedUrl.searchParams].find(([key]) => key.toLowerCase() === "asin")?.[1];
+    workIdFromSite = validAsin(query) ? query.toUpperCase() : null;
+    if (!workIdFromSite) {{
+      const segments = parsedUrl.pathname.split("/");
+      for (const [index, segment] of segments.entries()) {{
+        const name = segment.toLowerCase();
+        const candidate = name === "dp" || name === "ebook" ? segments[index + 1]
+          : name === "gp" && segments[index + 1]?.toLowerCase() === "product" ? segments[index + 2] : null;
+        if (validAsin(candidate)) {{
+          workIdFromSite = candidate.toUpperCase();
+          break;
         }}
       }}
     }}
@@ -210,30 +433,16 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
         extractedAuthor = authorEl.textContent.trim();
       }}
 
-      const bodyText = (document.body && document.body.innerText) ? document.body.innerText : (document.body ? document.body.textContent || "" : "");
-      const locMatchers = [
-        /\bLocation\s+(\d+)/i,
-        /\bLoc\.?\s+(\d+)/i,
-        /位置\s*No\.?\s*(\d+)/,
-        /位置\s*(\d+)/
-      ];
-      for (const re of locMatchers) {{
-        const m = re.exec(bodyText);
-        if (m && m[1]) {{
-          kindleLocation = m[1];
-          break;
-        }}
-      }}
-      if (!kindleLocation) {{
-        const pct = /\b(\d{{1,3}})%/.exec(bodyText);
-        if (pct && pct[1]) kindleLocation = pct[1] + "%";
-      }}
+      const progress = readKindleProgress();
+      kindleLocation = progress?.location ?? null;
+      locationTotal = progress?.total ?? null;
+      progressPercent = progress?.percent ?? null;
 
       const spreadAttrEl = document.querySelector("[data-spread]");
       const spreadAttr = spreadAttrEl ? spreadAttrEl.getAttribute("data-spread") : null;
-      if (spreadAttr === "paired" || spreadAttr === "two-page") {{
+      if (["paired", "two-page", "2"].includes(spreadAttr)) {{
         spreadMode = "paired";
-      }} else if (spreadAttr === "single" || spreadAttr === "one-page") {{
+      }} else if (["single", "one-page", "1"].includes(spreadAttr)) {{
         spreadMode = "single";
       }} else {{
         const cols = Array.from(document.querySelectorAll(".kr-column, .kindleReader_page, .page-column, [id*='column_'], iframe, canvas"))
@@ -258,62 +467,14 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
     ? (profileId === "kindle-jp" ? `kindle-jp:${{workIdFromSite}}` : `site:${{profileId}}:${{workIdFromSite}}`)
     : null;
 
-  function collectBodyParagraphs(container) {{
-    const ps = Array.from(container.querySelectorAll("p")).filter((el) => {{
-      if (el.closest("header, footer, nav, #atitle, .chapter-title, h1, h2, h3")) return false;
-      return Boolean((el.textContent || "").trim());
-    }});
-    if (ps.length > 0) return ps;
-    const blocks = Array.from(container.querySelectorAll("div.p, .content-line")).filter((el) => Boolean((el.textContent || "").trim()));
-    if (blocks.length > 0) return blocks;
-    return (container.textContent || "").trim() ? [container] : [];
-  }}
-
-  function buildTextSegments(el) {{
-    const segments = [];
-    let total = 0;
-    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    let node;
-    while ((node = walker.nextNode())) {{
-      const len = node.data ? node.data.length : 0;
-      if (len > 0) {{
-        segments.push({{ node, start: total, end: total + len }});
-        total += len;
-      }}
-    }}
-    return {{ segments, total }};
-  }}
-
-  function measureCharRect(range, segments, charIdx) {{
-    let lo = 0;
-    let hi = segments.length - 1;
-    let seg = segments[0];
-    while (lo <= hi) {{
-      const mid = (lo + hi) >> 1;
-      const cur = segments[mid];
-      if (charIdx < cur.start) {{
-        hi = mid - 1;
-      }} else if (charIdx >= cur.end) {{
-        lo = mid + 1;
-      }} else {{
-        seg = cur;
-        break;
-      }}
-    }}
-    const localOffset = Math.max(0, Math.min(seg.node.data.length - 1, charIdx - seg.start));
-    range.setStart(seg.node, localOffset);
-    range.setEnd(seg.node, Math.min(seg.node.data.length, localOffset + 1));
-    return range.getBoundingClientRect();
-  }}
-
   let direction = "vertical-rl";
   let paragraphIndex = null;
   let charOffset = null;
   let firstLineSnippet = null;
 
-  const containerSelectors = ["#acontent", ".chapter-content", "#nr1", "article", "main"];
+  const readingPage = ["chapter", "reading", "reader", "cloud-reader"].includes(matchedPageId);
   let bodyContainer = null;
-  for (const sel of containerSelectors) {{
+  for (const sel of bodySelectors) {{
     const el = document.querySelector(sel);
     if (el && (el.textContent || "").trim().length > 0) {{
       bodyContainer = el;
@@ -321,102 +482,24 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
     }}
   }}
 
-  if (bodyContainer && !isKindleReaderHost) {{
+  if (bodyContainer && readingPage && !isKindleReaderHost && !restrictedMessage && !loginWall) {{
     const cs = window.getComputedStyle(bodyContainer);
     const rootCs = window.getComputedStyle(document.documentElement);
     const wm = String((cs && cs.writingMode) || (rootCs && rootCs.writingMode) || "horizontal-tb").toLowerCase();
     const isVerticalRl = wm.includes("vertical-rl");
     direction = isVerticalRl ? "vertical-rl" : "horizontal-tb";
 
-    if (cs && parseInt(cs.columnCount || "1", 10) >= 2) {{
-      spreadMode = "paired";
-    }}
+    spreadMode = parseInt(cs.columnCount || "1", 10) >= 2 ? "paired" : "single";
 
-    const vpTop = 0;
-    const vpLeft = 0;
-    const vpRight = window.innerWidth || document.documentElement.clientWidth || 1024;
-    const vpBottom = window.innerHeight || document.documentElement.clientHeight || 768;
-
-    const paragraphs = collectBodyParagraphs(bodyContainer);
-    const candidates = [];
-    for (let idx = 0; idx < paragraphs.length; idx++) {{
-      const rect = paragraphs[idx].getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) continue;
-      if (isVerticalRl) {{
-        if (rect.left < vpRight - 1 && rect.right > vpLeft + 1 && rect.bottom > vpTop + 1 && rect.top < vpBottom - 1) {{
-          candidates.push({{ idx, el: paragraphs[idx], rect }});
-        }}
-      }} else {{
-        if (rect.bottom > vpTop + 1 && rect.top < vpBottom - 1 && rect.right > vpLeft + 1 && rect.left < vpRight - 1) {{
-          candidates.push({{ idx, el: paragraphs[idx], rect }});
-        }}
-      }}
-    }}
-
-    if (candidates.length > 0) {{
-      if (isVerticalRl) {{
-        candidates.sort((a, b) => {{
-          const ar = Math.min(a.rect.right, vpRight);
-          const br = Math.min(b.rect.right, vpRight);
-          if (Math.abs(br - ar) > 1) return br - ar;
-          return a.rect.top - b.rect.top;
-        }});
-      }} else {{
-        candidates.sort((a, b) => {{
-          const at = Math.max(a.rect.top, vpTop);
-          const bt = Math.max(b.rect.top, vpTop);
-          if (Math.abs(at - bt) > 1) return at - bt;
-          return a.rect.left - b.rect.left;
-        }});
-      }}
-
-      const chosen = candidates[0];
-      paragraphIndex = chosen.idx;
-      const {{ segments, total }} = buildTextSegments(chosen.el);
-      const fullText = chosen.el.textContent || "";
-
-      if (segments.length > 0 && total > 0) {{
-        const range = document.createRange();
-        let lo = 0;
-        let hi = total - 1;
-        let best = 0;
-
-        if (isVerticalRl) {{
-          while (lo <= hi) {{
-            const mid = (lo + hi) >> 1;
-            const r = measureCharRect(range, segments, mid);
-            if (r.left >= vpRight - 1) {{
-              lo = mid + 1;
-            }} else {{
-              best = mid;
-              hi = mid - 1;
-            }}
-          }}
-        }} else {{
-          while (lo <= hi) {{
-            const mid = (lo + hi) >> 1;
-            const r = measureCharRect(range, segments, mid);
-            if (r.bottom <= vpTop + 1) {{
-              lo = mid + 1;
-            }} else {{
-              best = mid;
-              hi = mid - 1;
-            }}
-          }}
-        }}
-
-        while (best < total && /\s/.test(fullText[best] || "")) {{
-          best++;
-        }}
-        if (best >= total) best = 0;
-
-        charOffset = best;
-        const normalizedTail = fullText.slice(best).replace(/\s+/g, " ").trim();
-        firstLineSnippet = Array.from(normalizedTail).slice(0, 24).join("") || null;
-      }}
-    }}
+    const anchor = captureFirstLine(bodyContainer, isVerticalRl);
+    if (anchor) ({{ paragraphIndex, charOffset, firstLineSnippet }} = anchor);
   }} else if (isKindleReaderHost) {{
-    const readerEl = document.querySelector("#KindleReaderIFrame, #kindleReader_content, body");
+    const contentSelector = "#kindleReader_content, .kindleReader_page, [data-testid='book-content']";
+    let readerEl = document.querySelector(contentSelector);
+    if (!readerEl) {{
+      const readerFrame = document.querySelector("iframe#KindleReaderIFrame")?.contentDocument;
+      readerEl = readerFrame?.querySelector(contentSelector) || readerFrame?.body || document.body;
+    }}
     if (readerEl) {{
       const wm = String(window.getComputedStyle(readerEl).writingMode || "").toLowerCase();
       if (wm.includes("horizontal-tb")) direction = "horizontal-tb";
@@ -430,14 +513,33 @@ pub fn build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String {
     precision = "kindle-location";
   }}
 
+  if (["detail", "chapter"].includes(matchedPageId)) {{
+    if (!identityKey) missingFields.push("identityKey");
+    if (!extractedTitle) missingFields.push("title");
+  }}
+  const status = loginWall || restrictedMessage ? "authRequired"
+    : !supportedHost || !matchedPageId ? "unmatchedUrl"
+    : missingFields.length ? "missingFields"
+    : identityKey && ((readingPage && chapterId && firstLineSnippet)
+      || (matchedPageId === "reader" && kindleLocation)) ? "ready"
+    : "positionUnavailable";
+  const messages = {{
+    authRequired: restrictedMessage || "Sign-in or browser verification is required.",
+    unmatchedUrl: "The URL does not match an enabled page rule.",
+    missingFields: "Missing fields: " + [...new Set(missingFields)].sort().join(", "),
+    positionUnavailable: "No reading anchor was found on this page."
+  }};
   return {{
+    status, missingFields: status === "missingFields" ? [...new Set(missingFields)].sort() : [],
+    diagnosticMessage: messages[status] || null,
+    canPersistPosition: status === "ready", locationTotal, progressPercent,
     url: pageUrl,
     pageTitle,
     matchedPageId,
     restrictedMessage,
     identityKey,
     workIdFromSite,
-    title: extractedTitle || (pageTitle || null),
+    title: extractedTitle,
     author: extractedAuthor,
     position: {{
       chapterId,
@@ -461,10 +563,13 @@ pub fn build_restore_js(provider_id: &str, position: &SourcePosition) -> String 
     let provider_literal = serde_json::to_string(provider_id).unwrap_or_else(|_| "\"\"".to_string());
     let position_literal = serde_json::to_string(position).unwrap_or_else(|_| "null".to_string());
 
+    let kindle_progress_js = kindle_progress_js();
     format!(
         r##"(async () => {{
   const PROVIDER_ID = {provider_literal};
   const POSITION = {position_literal} || {{}};
+  {kindle_progress_js}
+  {FIRST_LINE_JS}
   const targetUrl = String(POSITION.url || (window.location && window.location.href) || "");
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const deadline = Date.now() + 8000;
@@ -472,6 +577,15 @@ pub fn build_restore_js(provider_id: &str, position: &SourcePosition) -> String 
   const host = String((window.location && window.location.hostname) || "").toLowerCase();
   const isKindle = PROVIDER_ID === "kindle-jp" || host.endsWith("amazon.co.jp");
 
+  const samePage = () => {{
+    const target = new URL(targetUrl);
+    return location.origin === target.origin && location.pathname === target.pathname && location.search === target.search;
+  }};
+  if (!samePage()) return {{
+    restored: false, method: isKindle && POSITION.kindleLocation ? "manual-prompt" : "url-only",
+    targetUrl, kindleLocation: POSITION.kindleLocation,
+    detail: "The reader redirected or navigated away from the saved page."
+  }};
   if (isKindle) {{
     const savedLoc = POSITION.kindleLocation ? String(POSITION.kindleLocation).trim() : "";
     if (!savedLoc) {{
@@ -483,19 +597,25 @@ pub fn build_restore_js(provider_id: &str, position: &SourcePosition) -> String 
       }};
     }}
 
-    const locDigitsMatch = savedLoc.match(/\d+/);
-    const locNumber = locDigitsMatch ? locDigitsMatch[0] : savedLoc;
+    const locNumber = host === "read.amazon.co.jp" ? normalizeKindleLocation(savedLoc) : null;
+    const observe = () => readKindleProgress()?.location;
 
-    while (Date.now() < deadline) {{
+    if (locNumber && observe() === locNumber) return {{
+      restored: true, method: "kindle-goto", targetUrl, kindleLocation: locNumber,
+      detail: "The reader is already at the saved Kindle Location."
+    }};
+    let openedMenu = false;
+    while (locNumber && samePage() && Date.now() < deadline) {{
       let input = document.querySelector(
         "input[name*='location' i], input[placeholder*='Location' i], input[placeholder*='位置' i], input[aria-label*='Location' i], input[aria-label*='位置' i], #kindleReader_dialog_gotoField"
       );
 
-      if (!input) {{
+      if (!input && !openedMenu) {{
         const trigger = document.querySelector(
           "#kindleReader_button_goto, [aria-label*='Go to' i], [aria-label*='移動' i], [data-testid*='goto' i]"
         );
         if (trigger && typeof trigger.click === "function") {{
+          openedMenu = true;
           trigger.click();
           await sleep(150);
           input = document.querySelector(
@@ -515,22 +635,21 @@ pub fn build_restore_js(provider_id: &str, position: &SourcePosition) -> String 
         input.dispatchEvent(new Event("change", {{ bubbles: true }}));
         input.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Enter", code: "Enter", keyCode: 13, bubbles: true }}));
         const submitBtn = document.querySelector(
-          "#kindleReader_dialog_gotoSubmit, button[type='submit'], [data-testid*='goto-submit' i]"
+          "#kindleReader_dialog_gotoSubmit, [data-testid*='goto-submit' i]"
         );
         if (submitBtn && typeof submitBtn.click === "function") {{
           submitBtn.click();
         }}
-        return {{
-          restored: true,
-          method: "kindle-goto",
-          targetUrl,
-          detail: `Jumped to Kindle Location ${{locNumber}}.`
-        }};
-      }}
-
-      if (document.readyState === "complete") {{
+        while (samePage() && Date.now() < deadline) {{
+          if (observe() === locNumber) return {{
+            restored: true, method: "kindle-goto", targetUrl,
+            kindleLocation: locNumber, detail: "Kindle Location verified after navigation."
+          }};
+          await sleep(200);
+        }}
         break;
       }}
+
       await sleep(200);
     }}
 
@@ -538,15 +657,15 @@ pub fn build_restore_js(provider_id: &str, position: &SourcePosition) -> String 
       restored: false,
       method: "manual-prompt",
       targetUrl,
-      detail: `Kindle DOM did not expose Go-To-Location input; manually navigate to Location ${{savedLoc}}.`
+      kindleLocation: savedLoc,
+      detail: "The saved Kindle Location could not be verified. Navigate to it and confirm manually."
     }};
   }}
 
-  const containerSelectors = ["#acontent", ".chapter-content", "#nr1", "article", "main"];
   function findReadyContainer() {{
     const explicit = document.querySelector("#acontent p, #acontent img");
     if (explicit) return document.querySelector("#acontent");
-    for (const sel of containerSelectors) {{
+    for (const sel of bodySelectors) {{
       const el = document.querySelector(sel);
       if (el && (el.querySelector("p, img") || (el.textContent || "").trim().length > 0)) {{
         return el;
@@ -573,130 +692,80 @@ pub fn build_restore_js(provider_id: &str, position: &SourcePosition) -> String 
   if (POSITION.paragraphIndex == null) {{
     return {{
       restored: true,
-      method: "url-only",
+      method: "chapter-only",
       targetUrl,
       detail: "Chapter content ready (chapter-only position)."
     }};
   }}
 
-  let paragraphs = Array.from(container.querySelectorAll("p")).filter((el) => {{
-    if (el.closest("header, footer, nav, #atitle, .chapter-title, h1, h2, h3")) return false;
-    return Boolean((el.textContent || "").trim());
-  }});
-  if (paragraphs.length === 0) {{
-    paragraphs = Array.from(container.querySelectorAll("div.p, .content-line")).filter((el) => Boolean((el.textContent || "").trim()));
-  }}
-  if (paragraphs.length === 0 && (container.textContent || "").trim()) {{
-    paragraphs = [container];
-  }}
-
-  if (paragraphs.length === 0) {{
-    return {{
-      restored: false,
-      method: "url-only",
-      targetUrl,
-      detail: "Chapter container has no non-empty body paragraphs to restore."
-    }};
+  const paragraphIndex = POSITION.paragraphIndex;
+  const requestedChar = POSITION.charOffset;
+  const savedSnippet = normalizeSnippet(POSITION.firstLineSnippet);
+  const targetPara = collectBodyParagraphs(container)[paragraphIndex];
+  const chapterOnly = {{
+    restored: true, verifiedSnippet: false, method: "chapter-only", targetUrl,
+    detail: "Chapter opened. The saved first-line snippet could not be verified."
+  }};
+  if (!targetPara || !Number.isInteger(requestedChar) || requestedChar < 0
+    || requestedChar >= targetPara.textContent.length || !savedSnippet
+    || !normalizeSnippet(targetPara.textContent.slice(requestedChar)).startsWith(savedSnippet)) {{
+    container.scrollIntoView({{ block: "start", inline: "start" }});
+    return chapterOnly;
   }}
 
-  const clampedIdx = Math.max(0, Math.min(paragraphs.length - 1, Number(POSITION.paragraphIndex) || 0));
-  const targetPara = paragraphs[clampedIdx];
-  const requestedChar = Math.max(0, Number(POSITION.charOffset) || 0);
+  const {{ segments }} = buildTextSegments(targetPara);
+  const targetRect = measureCharRect(document.createRange(), segments, requestedChar);
+  if (targetRect.width === 0 && targetRect.height === 0) return chapterOnly;
 
-  const walker = document.createTreeWalker(targetPara, NodeFilter.SHOW_TEXT);
-  const segments = [];
-  let totalChars = 0;
-  let node;
-  while ((node = walker.nextNode())) {{
-    const len = node.data ? node.data.length : 0;
-    if (len > 0) {{
-      segments.push({{ node, start: totalChars, end: totalChars + len }});
-      totalChars += len;
-    }}
-  }}
+  const isVerticalRl = window.getComputedStyle(container).writingMode.includes("vertical-rl");
+  const {{ bounds, scroller }} = readingViewport(container, isVerticalRl);
+  const deltaX = isVerticalRl ? targetRect.right - bounds.right : 0;
+  const deltaY = isVerticalRl ? 0 : targetRect.top - bounds.top;
+  (scroller || window).scrollBy({{ left: deltaX, top: deltaY, behavior: "instant" }});
 
-  let targetRect = null;
-  let resolvedOffset = 0;
-  if (segments.length > 0 && totalChars > 0) {{
-    resolvedOffset = Math.min(totalChars - 1, requestedChar);
-    let chosenSeg = segments[segments.length - 1];
-    for (const seg of segments) {{
-      if (resolvedOffset >= seg.start && resolvedOffset < seg.end) {{
-        chosenSeg = seg;
-        break;
-      }}
-    }}
-    const localOffset = Math.max(0, Math.min(chosenSeg.node.data.length - 1, resolvedOffset - chosenSeg.start));
-    const range = document.createRange();
-    range.setStart(chosenSeg.node, localOffset);
-    range.setEnd(chosenSeg.node, Math.min(chosenSeg.node.data.length, localOffset + 1));
-    targetRect = range.getBoundingClientRect();
-  }}
-
-  if (!targetRect || (targetRect.width === 0 && targetRect.height === 0)) {{
-    targetRect = targetPara.getBoundingClientRect();
-  }}
-
-  const cs = window.getComputedStyle(container);
-  const rootCs = window.getComputedStyle(document.documentElement);
-  const wm = String((cs && cs.writingMode) || (rootCs && rootCs.writingMode) || "horizontal-tb").toLowerCase();
-  const isVerticalRl = wm.includes("vertical-rl");
-
-  function findScrollableAncestor(el) {{
-    let cur = el;
-    while (cur && cur !== document.body && cur !== document.documentElement) {{
-      const style = window.getComputedStyle(cur);
-      if (isVerticalRl) {{
-        if ((style.overflowX === "auto" || style.overflowX === "scroll") && cur.scrollWidth > cur.clientWidth + 2) {{
-          return cur;
-        }}
-      }} else {{
-        if ((style.overflowY === "auto" || style.overflowY === "scroll") && cur.scrollHeight > cur.clientHeight + 2) {{
-          return cur;
-        }}
-      }}
-      cur = cur.parentElement;
-    }}
-    return null;
-  }}
-
-  const scrollContainer = findScrollableAncestor(container);
-  if (isVerticalRl) {{
-    const edgeRight = scrollContainer
-      ? scrollContainer.getBoundingClientRect().right
-      : (window.innerWidth || document.documentElement.clientWidth || 1024);
-    const deltaX = targetRect.right - edgeRight;
-    if (scrollContainer) {{
-      scrollContainer.scrollLeft += deltaX;
-    }} else {{
-      window.scrollBy(deltaX, 0);
-    }}
-  }} else {{
-    const edgeTop = scrollContainer ? scrollContainer.getBoundingClientRect().top : 0;
-    const deltaY = targetRect.top - edgeTop;
-    if (scrollContainer) {{
-      scrollContainer.scrollTop += deltaY;
-    }} else {{
-      window.scrollBy(0, deltaY);
-    }}
-  }}
-
+  await sleep(100);
+  if (!samePage()) return {{ restored: false, method: "url-only", targetUrl, detail: "Reader navigated away." }};
+  container = findReadyContainer();
+  const visible = container && captureFirstLine(container, window.getComputedStyle(container).writingMode.includes("vertical-rl"));
+  if (!visible || visible.paragraphIndex !== paragraphIndex || visible.charOffset !== requestedChar
+    || normalizeSnippet(visible.firstLineSnippet) !== savedSnippet) return chapterOnly;
   return {{
     restored: true,
+    verifiedSnippet: true,
     method: "first-line-dom",
     targetUrl,
-    detail: `Restored first-line anchor at paragraph ${{clampedIdx}}, char ${{resolvedOffset}} (${{isVerticalRl ? "vertical-rl" : "horizontal-tb"}}).`
+    detail: `Restored first-line anchor at paragraph ${{paragraphIndex}}, char ${{requestedChar}} (${{isVerticalRl ? "vertical-rl" : "horizontal-tb"}}).`
   }};
 }})()"##
     )
 }
 
 pub fn parse_probe_result(raw_json: &str) -> Result<ProbeResult, CoreError> {
-    if let Ok(direct) = serde_json::from_str::<ProbeResult>(raw_json) {
-        return Ok(direct);
+    let mut probe: ProbeResult = serde_json::from_str(raw_json).or_else(|_| {
+        let inner: String = serde_json::from_str(raw_json)?;
+        serde_json::from_str(&inner)
+    })?;
+    let position = &probe.position;
+    let reading_page = matches!(
+        probe.matched_page_id.as_deref(),
+        Some("chapter" | "reading" | "reader" | "cloud-reader")
+    );
+    let text_anchor = position.chapter_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+        && position.paragraph_index.is_some() && position.char_offset.is_some()
+        && position.first_line_snippet.as_deref().is_some_and(|snippet| !snippet.trim().is_empty());
+    let kindle_anchor = probe.matched_page_id.as_deref() == Some("reader")
+        && position.kindle_location.as_deref().is_some_and(|location| {
+            location.bytes().all(|byte| byte.is_ascii_digit())
+                && location.bytes().any(|byte| (b'1'..=b'9').contains(&byte))
+        });
+    probe.can_persist_position &= probe.status == ProviderObservationStatus::Ready
+        && probe.identity_key.as_deref().is_some_and(|key| !key.trim().is_empty())
+        && reading_page && (text_anchor || kindle_anchor);
+    if probe.status == ProviderObservationStatus::Ready && !probe.can_persist_position {
+        probe.status = ProviderObservationStatus::PositionUnavailable;
+        probe.diagnostic_message = Some("The current page did not return a valid reading anchor.".into());
     }
-    let inner: String = serde_json::from_str(raw_json)?;
-    Ok(serde_json::from_str::<ProbeResult>(&inner)?)
+    Ok(probe)
 }
 
 pub fn parse_restore_outcome(raw_json: &str) -> Result<RestoreOutcome, CoreError> {

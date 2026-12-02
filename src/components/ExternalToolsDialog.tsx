@@ -5,10 +5,10 @@ import {
   CHECK_STATUS_META,
   findCheck,
   normalizeStage1Platform,
-  SPREAD_LABELS,
   STAGE1_CAPABILITIES,
 } from "../presets";
 import { AppStoreContext } from "../state/appStore";
+import { findSpreadAcceptance, observationMessage, spreadLabel } from "../stage4-helpers";
 import { ModalDialog } from "./ModalDialog";
 
 const CHECK_STATUSES: CheckStatus[] = ["untested", "pass", "partial", "fail"];
@@ -23,7 +23,7 @@ export function ExternalToolsDialog() {
   createEffect(
     () => ({
       open: isOpen(),
-      loc: state.activeSession?.lastProbe?.position?.kindleLocation ?? "",
+      loc: state.activeSession?.manualLocationTarget ?? state.activeSession?.lastProbe?.position.kindleLocation ?? "",
     }),
     ({ open, loc }) => {
       if (open) setManualLocation(loc);
@@ -50,6 +50,9 @@ export function ExternalToolsDialog() {
       <Show when={isOpen() && state.activeSession}>
         {(session) => {
           const pos = createMemo(() => session().lastProbe?.position);
+          const mode = createMemo(() => pos()?.spreadMode ?? "unknown");
+          const accepted = createMemo(() =>
+            findSpreadAcceptance(state.boot.spreadAcceptances, session().providerId, currentPlatform(), mode())?.accepted ?? false);
           const isKindle = createMemo(() => session().providerId === "kindle-jp");
 
           return (
@@ -74,6 +77,10 @@ export function ExternalToolsDialog() {
               <div class="overlay-body">
                 <section class="overlay-section">
                   <h3>目前定位與版面錨點</h3>
+                  <div class="provider-status" role="status">
+                    <strong>{observationMessage(session().lastProbe)}</strong>
+                    <Show when={session().lastProbe?.diagnosticMessage}>{(message) => <p>{message()}</p>}</Show>
+                  </div>
                   <dl class="kv">
                     <dt>網址</dt>
                     <dd>
@@ -84,8 +91,22 @@ export function ExternalToolsDialog() {
                       <code>{pos()?.precision || "chapter-only"}</code>
                     </dd>
                     <dt>跨頁排版</dt>
-                    <dd>{SPREAD_LABELS[pos()?.spreadMode || "unknown"]}</dd>
+                    <dd>{spreadLabel(mode())}</dd>
                   </dl>
+                  <div class="provider-status">
+                    <strong>目前站點版面：{spreadLabel(mode())}</strong>
+                    <label class="provider-acceptance">
+                      <input type="checkbox" checked={accepted()}
+                        onChange={(event) => void actions.setSpreadAcceptance(mode(), event.currentTarget.checked)} />
+                      接受此平台目前版面或輔助定位
+                    </label>
+                  </div>
+                  <Show when={isKindle() && session().lastProbe?.locationTotal}>
+                    {(total) => <p class="meta">Location 總數 {total()}</p>}
+                  </Show>
+                  <Show when={isKindle() && session().lastProbe?.progressPercent != null}>
+                    <p class="meta">站點閱讀進度 {session().lastProbe?.progressPercent}%</p>
+                  </Show>
                   <div class="anchor">
                     {pos()?.firstLineSnippet
                       ? `首行錨點：「${pos()?.firstLineSnippet}」`
@@ -110,10 +131,7 @@ export function ExternalToolsDialog() {
                         class={[
                           "btn",
                           {
-                            primary:
-                              dir === "vertical-rl"
-                                ? pos()?.direction === "vertical-rl" || !pos()?.direction
-                                : pos()?.direction === dir,
+                            primary: (session().directionPref ?? pos()?.direction ?? "vertical-rl") === dir,
                           },
                         ]}
                         onClick={() => actions.updateActiveSessionDirection(dir as ReadingDirection)}
@@ -132,6 +150,9 @@ export function ExternalToolsDialog() {
                         當 Kindle Cloud Reader DOM 阻擋自動跳轉或偵測時，可手動記錄位置數值。
                       </small>
                     </p>
+                    <Show when={session().manualLocationTarget}>
+                      {(location) => <p role="status">請關閉工具，使用 Kindle 的跳轉選單前往已存 Location {location()}，然後回來確認。</p>}
+                    </Show>
                     <div class="inline">
                       <label>
                         Location 數值

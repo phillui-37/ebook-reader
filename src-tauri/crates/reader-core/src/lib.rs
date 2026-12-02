@@ -11,7 +11,8 @@ pub mod webdav;
 pub use error::CoreError;
 pub use store::{resolve_data_dir, ReaderStore};
 pub use types::{
-    BootstrapState, CandidateMatch, CandidateMatchKind, CheckStatus, EditionSummary,
+    ExportedSiteProfile, ProfileValidationResult, ProviderObservationStatus, ProviderSpreadAcceptance,
+    SiteProfileVersionSummary, BootstrapState, CandidateMatch, CandidateMatchKind, CheckStatus, EditionSummary,
     EpubChapterPayload, EpubManifestPayload, EpubSpineItem, EpubTocItem, IdentifierQuality,
     LocalBookOpenResult, LocalFileInspection, LocalFormat, LocalInspectionResponse,
     PositionPrecision, ProbeResult, ReaderFontFamily, ReaderSettings, ReadingDirection, RestoreMethod, RestoreOutcome,

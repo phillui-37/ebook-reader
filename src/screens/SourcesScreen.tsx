@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, For, Show, useContext } from "solid-js";
-import { ipc, type ProbeResult } from "../ipc";
+import { ipc, type ProbeResult, type ProfileValidationResult, type ExportedSiteProfile } from "../ipc";
 import {
   formatPositionSummary,
   inferProviderFromUrl,
@@ -8,6 +8,8 @@ import {
   SOURCE_PRESETS,
 } from "../presets";
 import { AppStoreContext } from "../state/appStore";
+
+import { importProfileDraft, observationMessage } from "../stage4-helpers";
 
 export function SourcesScreen() {
   const [state, actions] = useContext(AppStoreContext);
@@ -18,6 +20,13 @@ export function SourcesScreen() {
 
   const [selectedProfileId, setSelectedProfileId] = createSignal("");
   const [profileJson, setProfileJson] = createSignal("");
+  const [validation, setValidation] = createSignal<{ draft: string; result: ProfileValidationResult }>();
+  const [exported, setExported] = createSignal<ExportedSiteProfile>();
+  const [validationError, setValidationError] = createSignal("");
+  const [saving, setSaving] = createSignal(false);
+  let validationRequest = 0;
+  let testRequest = 0;
+  const currentValidation = createMemo(() => validation()?.draft === profileJson() ? validation()?.result : undefined);
   const [selectedFixture, setSelectedFixture] = createSignal("");
   const [testUrl, setTestUrl] = createSignal("https://www.bilinovel.net/novel/9.html");
   const [testHtml, setTestHtml] = createSignal("");
@@ -45,15 +54,74 @@ export function SourcesScreen() {
       if (firstId && !selectedProfileId()) {
         setSelectedProfileId(firstId);
         const found = state.boot.profiles.find((p) => p.id === firstId);
-        if (found) setProfileJson(found.rawJson);
+        if (found) updateDraft(found.rawJson);
       }
     },
   );
 
+  createEffect(selectedProfileId, (id) => {
+    setExported(undefined);
+    if (id) void refreshExport(id);
+  });
+
+  async function refreshExport(id: string) {
+    try {
+      const result = await ipc.exportSiteProfile(id);
+      if (selectedProfileId() === id) setExported(result);
+    } catch (error) {
+      if (selectedProfileId() === id) setValidationError(String(error));
+    }
+  }
+
+  function updateDraft(raw: string) {
+    validationRequest++;
+    testRequest++;
+    setProfileJson(importProfileDraft(raw));
+    setValidation(undefined);
+    setValidationError("");
+    setTestStatus({ kind: "idle" });
+  }
+
+  async function importDraft(file?: File) {
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".json")) {
+      setValidationError("請選擇 .json 檔案。");
+      return;
+    }
+    const request = ++validationRequest;
+    try {
+      const raw = await file.text();
+      if (request === validationRequest) updateDraft(raw);
+    } catch (error) {
+      if (request === validationRequest) setValidationError(String(error));
+    }
+  }
+
+  async function validateDraft() {
+    const draft = profileJson();
+    const request = ++validationRequest;
+    setValidationError("");
+    try {
+      const result = await ipc.validateSiteProfile(draft);
+      if (request === validationRequest) setValidation({ draft, result });
+    } catch (error) {
+      if (request === validationRequest) setValidationError(String(error));
+    }
+  }
+
+  function downloadProfile(profile: ExportedSiteProfile) {
+    const url = URL.createObjectURL(new Blob([profile.rawJson], { type: "application/json;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = profile.profileId + ".json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   function selectProfile(id: string) {
     setSelectedProfileId(id);
     const found = state.boot.profiles.find((p) => p.id === id);
-    if (found) setProfileJson(found.rawJson);
+    if (found) updateDraft(found.rawJson);
   }
 
   function applyFixture(rawIdx: string) {
@@ -68,23 +136,29 @@ export function SourcesScreen() {
   }
 
   async function handleSaveProfile() {
+    const result = currentValidation();
+    if (!result?.valid || !result.profileId || saving()) return;
+    setSaving(true);
     try {
       await actions.saveSiteProfile(profileJson());
-    } catch (err) {
-      alert(`儲存規則失敗：${err instanceof Error ? err.message : String(err)}`);
+      if (selectedProfileId() !== result.profileId) setSelectedProfileId(result.profileId);
+      else await refreshExport(result.profileId);
+    } catch (error) {
+      setValidationError(String(error));
+    } finally {
+      setSaving(false);
     }
   }
 
-  async function handleTestProfile() {
+  async function handleTestProfile(live = false) {
+    const request = ++testRequest;
     setTestStatus({ kind: "running" });
     try {
-      const probe = await ipc.testSiteProfile(profileJson(), testUrl(), testHtml());
-      setTestStatus({ kind: "ok", probe });
-    } catch (err) {
-      setTestStatus({
-        kind: "error",
-        message: err instanceof Error ? err.message : String(err),
-      });
+      const draft = profileJson();
+      const probe = live ? await ipc.testLiveSiteProfile(draft) : await ipc.testSiteProfile(draft, testUrl(), testHtml());
+      if (request === testRequest) setTestStatus({ kind: "ok", probe });
+    } catch (error) {
+      if (request === testRequest) setTestStatus({ kind: "error", message: String(error) });
     }
   }
 
@@ -92,6 +166,9 @@ export function SourcesScreen() {
     <>
       <div class="heading">
         <h1 class="serif">開啟／加入書籍與來源</h1>
+        <Show when={state.activeSession}>
+          <button type="button" class="btn" onClick={() => void actions.switchScreen("external-reader")}>返回現開頁面</button>
+        </Show>
       </div>
 
       <section class="stack">
@@ -238,13 +315,20 @@ export function SourcesScreen() {
               </label>
             </div>
 
+            <label>
+              匯入規則 JSON
+              <input type="file" accept=".json,application/json" onChange={(e) => {
+                void importDraft(e.currentTarget.files?.[0]);
+                e.currentTarget.value = "";
+              }} />
+            </label>
             <div class="profile-grid">
               <label>
                 規則 JSON
                 <textarea
                   id="txt-profile-json"
                   value={profileJson()}
-                  onInput={(e) => setProfileJson(e.currentTarget.value)}
+                  onInput={(e) => updateDraft(e.currentTarget.value)}
                 />
               </label>
               <div class="stack">
@@ -254,7 +338,11 @@ export function SourcesScreen() {
                     type="text"
                     id="txt-test-url"
                     value={testUrl()}
-                    onInput={(e) => setTestUrl(e.currentTarget.value)}
+                    onInput={(e) => {
+                      testRequest++;
+                      setTestStatus({ kind: "idle" });
+                      setTestUrl(e.currentTarget.value);
+                    }}
                   />
                 </label>
                 <label>
@@ -264,30 +352,39 @@ export function SourcesScreen() {
                     id="txt-test-html"
                     placeholder="<html>...</html>"
                     value={testHtml()}
-                    onInput={(e) => setTestHtml(e.currentTarget.value)}
+                    onInput={(e) => {
+                      testRequest++;
+                      setTestStatus({ kind: "idle" });
+                      setTestHtml(e.currentTarget.value);
+                    }}
                   />
                 </label>
               </div>
             </div>
 
             <div class="row-actions">
-              <button
-                type="button"
-                class="btn"
-                id="btn-save-profile"
-                onClick={() => void handleSaveProfile()}
-              >
-                儲存規則
-              </button>
-              <button
-                type="button"
-                class="btn primary"
-                id="btn-test-profile"
-                onClick={() => void handleTestProfile()}
-              >
-                用測試 HTML 驗證規則
-              </button>
+              <button type="button" class="btn" onClick={() => void validateDraft()}>驗證規則</button>
+              <button type="button" class="btn" id="btn-test-profile" onClick={() => void handleTestProfile()}>樣本測試</button>
+              <button type="button" class="btn" disabled={!state.activeSession} onClick={() => void handleTestProfile(true)}>現開頁面試跑</button>
+              <button type="button" class="btn primary" id="btn-save-profile"
+                disabled={!currentValidation()?.valid || saving()} onClick={() => void handleSaveProfile()}>套用更新</button>
+              <Show when={exported()}>
+                {(profile) => <>
+                  <button type="button" class="btn" onClick={() => downloadProfile(profile())}>匯出 JSON</button>
+                  <small class="meta">版本 {profile().version} · {profile().history.length} 筆歷史版本</small>
+                </>}
+              </Show>
             </div>
+            <Show when={validationError()}>{(error) => <p class="alert">{error()}</p>}</Show>
+            <Show when={currentValidation()}>
+              {(result) => (
+                <div class="panel" role="status">
+                  <strong>{result().valid ? "規則驗證通過" : "規則驗證失敗"}</strong>
+                  <For each={result().errors}>{(error) => <p class="alert">{error}</p>}</For>
+                  <For each={result().warnings}>{(warning) => <p class="meta">{warning}</p>}</For>
+                </div>
+              )}
+            </Show>
 
             <Show when={testStatus().kind !== "idle"}>
               <div id="test-profile-result" class="panel">
@@ -321,7 +418,7 @@ export function SourcesScreen() {
                           <code>{probe().identityKey || "—"}</code>
                         </dd>
                         <dt>受限狀態</dt>
-                        <dd>{probe().restrictedMessage || "正常無限制"}</dd>
+                        <dd>{observationMessage(probe())}<Show when={probe().diagnosticMessage}>{(message) => <p>{message()}</p>}</Show></dd>
                         <dt>定位資料</dt>
                         <dd>{formatPositionSummary(probe().position)}</dd>
                       </dl>

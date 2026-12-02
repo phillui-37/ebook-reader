@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::CoreError;
-use crate::types::{PositionPrecision, ProbeResult, ReadingDirection, SourcePosition, SpreadMode};
+use crate::types::{ProfileValidationResult, ProviderObservationStatus as Status, PositionPrecision, ProbeResult, ReadingDirection, SourcePosition, SpreadMode};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +19,11 @@ pub struct SiteProfile {
     pub hosts: Vec<String>,
     #[serde(default)]
     pub pages: Vec<PageRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectorStep {
+    pub selector: String,
 }
 
 fn default_true() -> bool {
@@ -41,6 +46,8 @@ pub struct PageRule {
     pub conditions: Vec<ConditionRule>,
     #[serde(default)]
     pub records: Vec<RecordRule>,
+    #[serde(default)]
+    pub steps: Vec<SelectorStep>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,110 +129,210 @@ impl ExtractedValue {
     }
 }
 
+pub fn validate_site_profile(profile_json: &str) -> ProfileValidationResult {
+    let mut result = ProfileValidationResult::default();
+    match serde_json::from_str::<SiteProfile>(profile_json) {
+        Ok(profile) => {
+            result.errors = profile_errors(&profile);
+            result.valid = result.errors.is_empty();
+            result.profile_id = Some(profile.id);
+            result.name = Some(profile.name);
+            result.hosts = profile.hosts;
+            result.page_ids = profile.pages.into_iter().map(|page| page.id).collect();
+            if !profile.enabled {
+                result.warnings.push("Profile is disabled".into());
+            }
+        }
+        Err(error) => result.errors.push(format!("Invalid JSON profile: {error}")),
+    }
+    result
+}
+
 pub fn parse_site_profile(profile_json: &str) -> Result<SiteProfile, CoreError> {
     let profile: SiteProfile = serde_json::from_str(profile_json)?;
+    let errors = profile_errors(&profile);
+    if errors.is_empty() {
+        Ok(profile)
+    } else {
+        Err(CoreError::InvalidProfile(errors.join("\n")))
+    }
+}
+
+fn profile_errors(profile: &SiteProfile) -> Vec<String> {
+    let mut errors = Vec::new();
     if profile.id.trim().is_empty() {
-        return Err(CoreError::InvalidProfile(
-            "site profile 'id' must not be empty".to_string(),
-        ));
+        errors.push("id must not be empty".into());
     }
     if profile.name.trim().is_empty() {
-        return Err(CoreError::InvalidProfile(
-            "site profile 'name' must not be empty".to_string(),
-        ));
+        errors.push("name must not be empty".into());
     }
-    if profile.hosts.is_empty() || profile.hosts.iter().all(|h| h.trim().is_empty()) {
-        return Err(CoreError::InvalidProfile(
-            "site profile 'hosts' must contain at least one host".to_string(),
-        ));
+    if profile.hosts.is_empty() || profile.hosts.iter().any(|host| host.trim().is_empty()) {
+        errors.push("hosts must contain non-empty host names".into());
     }
-
-    for page in &profile.pages {
-        if let Some(pat) = &page.pattern {
-            Regex::new(pat).map_err(|source| CoreError::InvalidRegex {
-                pattern: pat.clone(),
-                source,
-            })?;
-        }
-        for field in page.fields.values() {
-            validate_field_rule(field)?;
-        }
-        for cond in &page.conditions {
-            parse_css_selector(&cond.selector)?;
-            Regex::new(&cond.pattern).map_err(|source| CoreError::InvalidRegex {
-                pattern: cond.pattern.clone(),
-                source,
-            })?;
-        }
-        for rec in &page.records {
-            validate_record_rule(rec)?;
-        }
+    if profile.pages.is_empty() {
+        errors.push("pages must not be empty".into());
     }
 
-    Ok(profile)
+    let mut ids = std::collections::HashSet::new();
+    for (index, page) in profile.pages.iter().enumerate() {
+        let path = format!("pages[{index}] ({})", page.id);
+        if page.id.trim().is_empty() || !ids.insert(&page.id) {
+            errors.push(format!("{path}: empty or duplicate page id"));
+        }
+        if page.pattern.is_some() || page.support.as_deref() != Some("unsupported") {
+            check_pattern(&format!("{path}.pattern"), page.pattern.as_deref(), &mut errors);
+        }
+        for (index, step) in page.steps.iter().enumerate() {
+            check_selector(&format!("{path}.steps[{index}]"), Some(&step.selector), &mut errors);
+        }
+        for (index, condition) in page.conditions.iter().enumerate() {
+            let path = format!("{path}.conditions[{index}]");
+            if !matches!(condition.status.as_str(), "restricted" | "authRequired")
+                || condition.message.trim().is_empty()
+            {
+                errors.push(format!("{path}: invalid condition status or message"));
+            }
+            check_selector(&path, Some(&condition.selector), &mut errors);
+            check_pattern(&path, Some(&condition.pattern), &mut errors);
+        }
+        validate_fields(&path, &page.fields, &mut errors);
+        validate_records(&path, &page.records, &mut errors);
+    }
+    errors
 }
 
-fn validate_field_rule(field: &FieldRule) -> Result<(), CoreError> {
-    match field.method.as_str() {
-        "css" => {
-            let sel = field.selector.as_deref().ok_or_else(|| {
-                CoreError::InvalidProfile("css field rule is missing 'selector'".to_string())
-            })?;
-            let normalized = normalize_scope_selector(sel);
-            if !normalized.is_empty() {
-                parse_css_selector(&normalized)?;
+fn check_pattern(path: &str, pattern: Option<&str>, errors: &mut Vec<String>) {
+    match pattern.filter(|pattern| !pattern.trim().is_empty()) {
+        Some(pattern) => {
+            if let Some(syntax) = unsupported_webview_regex_syntax(pattern) {
+                errors.push(format!("{path}: unsupported JavaScript RegExp syntax '{syntax}' in '{pattern}'"));
+            }
+            if let Err(error) = Regex::new(pattern) {
+                errors.push(format!("{path}: invalid regex '{pattern}': {error}"));
             }
         }
-        "url" => {
-            let pat = field.pattern.as_deref().ok_or_else(|| {
-                CoreError::InvalidProfile("url field rule is missing 'pattern'".to_string())
-            })?;
-            Regex::new(pat).map_err(|source| CoreError::InvalidRegex {
-                pattern: pat.to_string(),
-                source,
-            })?;
-        }
-        "template" => {
-            if field.value.is_none() {
-                return Err(CoreError::InvalidProfile(
-                    "template field rule is missing 'value'".to_string(),
-                ));
-            }
-        }
-        other => {
-            return Err(CoreError::InvalidProfile(format!(
-                "unsupported field extraction method '{other}'"
-            )));
-        }
+        None => errors.push(format!("{path}: a non-empty regex pattern is required")),
     }
-
-    for tr in &field.transforms {
-        if tr.transform == "replace" {
-            let pat = tr.pattern.as_deref().ok_or_else(|| {
-                CoreError::InvalidProfile("replace transform is missing 'pattern'".to_string())
-            })?;
-            Regex::new(pat).map_err(|source| CoreError::InvalidRegex {
-                pattern: pat.to_string(),
-                source,
-            })?;
-        }
-    }
-
-    Ok(())
 }
 
-fn validate_record_rule(record: &RecordRule) -> Result<(), CoreError> {
-    let normalized = normalize_scope_selector(&record.selector);
-    if !normalized.is_empty() {
-        parse_css_selector(&normalized)?;
+// Profile scripts use RegExp without flags. Restrict Rust regexes to syntax
+// understood by the WebView, including WebViews without inline modifiers.
+fn unsupported_webview_regex_syntax(pattern: &str) -> Option<&str> {
+    let mut chars = pattern.char_indices().peekable();
+    let mut in_class = false;
+    let mut assertion = false;
+    let mut repeated = false;
+    let mut lazy = false;
+    while let Some((index, ch)) = chars.next() {
+        let rest = &pattern[index..];
+        match ch {
+            '\\' => {
+                let (offset, escaped) = chars.next()?;
+                if matches!(escaped, 'A' | 'z' | 'p' | 'P' | 'a' | 'U')
+                    || matches!(escaped, 'x' | 'u') && chars.peek().is_some_and(|(_, c)| *c == '{')
+                {
+                    return Some(&pattern[index..offset + escaped.len_utf8()]);
+                }
+                assertion = !in_class && matches!(escaped, 'b' | 'B');
+            }
+            '[' if in_class => return Some("["),
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '&' | '-' | '~' if in_class && rest.as_bytes().get(1) == Some(&(ch as u8)) => {
+                return Some(&rest[..2]);
+            }
+            _ if in_class && ch.len_utf16() > 1 => return Some(&rest[..ch.len_utf8()]),
+            _ if in_class => continue,
+            '(' if rest.starts_with("(?") => {
+                if let Some(name) = rest.strip_prefix("(?<").and_then(|tail| tail.split_once('>')) {
+                    if name.0.as_bytes().first().is_none_or(u8::is_ascii_digit) || !name.0.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        return Some(&rest[..name.0.len() + 4]);
+                    }
+                } else if !rest.starts_with("(?:") {
+                    let end = rest.find([':', ')', '<', '>']).map_or(2, |end| end + 1);
+                    return Some(&rest[..end]);
+                }
+                // Skip the group prefix so its '?' is not read as a quantifier.
+                chars.next();
+                while chars.next().is_some_and(|(_, c)| c != ':' && c != '>') {}
+                assertion = false;
+            }
+            '^' | '$' => assertion = true,
+            '?' if repeated && !lazy => {
+                lazy = true;
+                continue;
+            }
+            '?' | '*' | '+' | '{' => {
+                if assertion || repeated {
+                    return Some(&rest[..1]);
+                }
+                if ch == '{' {
+                    while chars.next().is_some_and(|(_, c)| c != '}') {}
+                }
+                repeated = true;
+                lazy = false;
+                continue;
+            }
+            _ => assertion = false,
+        }
+        repeated = false;
     }
-    for field in record.fields.values() {
-        validate_field_rule(field)?;
+    None
+}
+
+fn check_selector(path: &str, selector: Option<&str>, errors: &mut Vec<String>) {
+    match selector {
+        Some(selector) => {
+            if let Err(error) = parse_css_selector(selector) {
+                errors.push(format!("{path}: {error}"));
+            }
+        }
+        None => errors.push(format!("{path}: CSS selector is required")),
     }
-    for child in &record.records {
-        validate_record_rule(child)?;
+}
+
+fn validate_fields(path: &str, fields: &HashMap<String, FieldRule>, errors: &mut Vec<String>) {
+    let mut fields: Vec<_> = fields.iter().collect();
+    fields.sort_by_key(|(name, _)| *name);
+    for (name, field) in fields {
+        let path = format!("{path}.fields.{name}");
+        if field.method == "css" || field.selector.is_some() {
+            check_selector(&path, field.selector.as_deref(), errors);
+        }
+        if field.method == "url" || field.pattern.is_some() {
+            check_pattern(&path, field.pattern.as_deref(), errors);
+        }
+        match field.method.as_str() {
+            "css" | "url" => {}
+            "template" if field.value.is_some() => {}
+            "template" => errors.push(format!("{path}: template requires a value")),
+            other => errors.push(format!("{path}: unsupported field extraction method '{other}'")),
+        }
+        for (index, transform) in field.transforms.iter().enumerate() {
+            let path = format!("{path}.transforms[{index}]");
+            if matches!(transform.transform.as_str(), "replace" | "regex") || transform.pattern.is_some() {
+                check_pattern(&path, transform.pattern.as_deref(), errors);
+            }
+            match transform.transform.as_str() {
+                "trim" | "split" | "resolveUrl" | "replace" | "regex" => {}
+                "template" if transform.value.is_some() => {}
+                "template" => errors.push(format!("{path}: template requires a value")),
+                other => errors.push(format!("{path}: Unsupported transform '{other}'")),
+            }
+        }
     }
-    Ok(())
+}
+
+fn validate_records(path: &str, records: &[RecordRule], errors: &mut Vec<String>) {
+    for (index, record) in records.iter().enumerate() {
+        let path = format!("{path}.records[{index}] ({})", record.name);
+        if record.name.trim().is_empty() {
+            errors.push(format!("{path}: record name is required"));
+        }
+        check_selector(&path, Some(&record.selector), errors);
+        validate_fields(&path, &record.fields, errors);
+        validate_records(&path, &record.records, errors);
+    }
 }
 
 fn normalize_scope_selector(selector: &str) -> String {
@@ -252,13 +359,7 @@ fn parse_css_selector(selector: &str) -> Result<Selector, CoreError> {
 }
 
 fn host_matches(profile_hosts: &[String], actual_host: &str) -> bool {
-    let actual_lower = actual_host.to_ascii_lowercase();
-    let actual_bare = actual_lower.strip_prefix("www.").unwrap_or(&actual_lower);
-    profile_hosts.iter().any(|expected| {
-        let exp_lower = expected.trim().to_ascii_lowercase();
-        let exp_bare = exp_lower.strip_prefix("www.").unwrap_or(&exp_lower);
-        actual_lower == exp_lower || actual_bare == exp_bare
-    })
+    profile_hosts.iter().any(|expected| expected.trim().eq_ignore_ascii_case(actual_host))
 }
 
 pub fn evaluate_html(
@@ -273,19 +374,25 @@ pub fn evaluate_html(
     })?;
 
     let host = parsed_url.host_str().unwrap_or_default();
-    if !host_matches(&profile.hosts, host) {
-        return Err(CoreError::HostMismatch {
-            profile_id: profile.id,
-            host: host.to_string(),
-            expected: profile.hosts.join(", "),
-        });
-    }
-
     let document = Html::parse_document(html);
     let page_title = extract_document_title(&document);
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let path = parsed_url.path().to_ascii_lowercase();
+    let auth = path.split('/').any(|segment| matches!(segment, "login" | "signin" | "sign-in"))
+        || Selector::parse("form#ap_signin_form, #challenge-form, #captcha-form, #cf-challenge-running, form[action*='/login']")
+            .is_ok_and(|selector| document.select(&selector).next().is_some());
+    let supported_host = profile.enabled && matches!(parsed_url.scheme(), "http" | "https")
+        && host_matches(&profile.hosts, host);
+    if auth || !supported_host {
+        let (status, detail) = if auth {
+            (Status::AuthRequired, "The page requires sign-in or a browser verification.")
+        } else {
+            (Status::UnmatchedUrl, "The URL host is outside the enabled profile.")
+        };
+        return Ok(unavailable(page_url, page_title, now, status, detail));
+    }
 
-    if host.eq_ignore_ascii_case("read.amazon.co.jp") {
+    if profile.id == "kindle-jp" && host.eq_ignore_ascii_case("read.amazon.co.jp") {
         return Ok(evaluate_kindle_cloud_reader(
             &profile.id,
             &parsed_url,
@@ -306,10 +413,12 @@ pub fn evaluate_html(
             source,
         })?;
 
-        if let Some(caps) = re
-            .captures(page_url)
-            .or_else(|| re.captures(parsed_url.path()))
-        {
+        let subject = if pattern.starts_with('/') || pattern.starts_with("^/") {
+            parsed_url.path()
+        } else {
+            page_url
+        };
+        if let Some(caps) = re.captures(subject) {
             let mut vars = HashMap::new();
             vars.insert("scheme".to_string(), parsed_url.scheme().to_string());
             vars.insert("host".to_string(), host.to_string());
@@ -327,35 +436,11 @@ pub fn evaluate_html(
     }
 
     let Some((page, mut template_vars)) = matched else {
-        for page in &profile.pages {
-            if page.pattern.is_none() && page.support.as_deref() == Some("unsupported") {
-                if parsed_url.path().contains(&page.id) {
-                    return Err(CoreError::UnsupportedPage {
-                        profile_id: profile.id,
-                        page_id: page.id.clone(),
-                        reason: page
-                            .reason
-                            .clone()
-                            .unwrap_or_else(|| "Unsupported page".to_string()),
-                    });
-                }
-            }
-        }
-        return Err(CoreError::NoMatchingPage {
-            profile_id: profile.id,
-            url: page_url.to_string(),
-        });
+        return Ok(unavailable(page_url, page_title, now, Status::UnmatchedUrl, "No page rule matched the URL."));
     };
-
     if page.support.as_deref() == Some("unsupported") {
-        return Err(CoreError::UnsupportedPage {
-            profile_id: profile.id,
-            page_id: page.id.clone(),
-            reason: page
-                .reason
-                .clone()
-                .unwrap_or_else(|| "Unsupported page".to_string()),
-        });
+        return Ok(unavailable(page_url, page_title, now, Status::UnmatchedUrl,
+            page.reason.as_deref().unwrap_or("Page is unsupported.")));
     }
 
     let mut restricted_message: Option<String> = None;
@@ -367,7 +452,7 @@ pub fn evaluate_html(
         })?;
         for el in document.select(&sel) {
             let text = el.text().collect::<Vec<_>>().join("");
-            if re.is_match(&text) && cond.status == "restricted" {
+            if re.is_match(&text) && matches!(cond.status.as_str(), "restricted" | "authRequired") {
                 restricted_message = Some(cond.message.clone());
                 break;
             }
@@ -383,6 +468,7 @@ pub fn evaluate_html(
     let mut deferred_templates: Vec<(&String, &FieldRule)> = Vec::new();
     let mut sorted_keys: Vec<&String> = page.fields.keys().collect();
     sorted_keys.sort();
+    let mut missing_fields = Vec::new();
 
     for key in sorted_keys {
         let rule = &page.fields[key];
@@ -394,11 +480,7 @@ pub fn evaluate_html(
         if let Some(joined) = val.as_ref().and_then(ExtractedValue::as_joined_non_empty) {
             template_vars.insert(key.clone(), joined);
         } else if rule.required && restricted_message.is_none() {
-            return Err(CoreError::MissingRequiredField {
-                page_id: page.id.clone(),
-                field: key.clone(),
-                detail: describe_field_rule(rule),
-            });
+            missing_fields.push(key.clone());
         }
         if let Some(v) = val {
             extracted_fields.insert(key.clone(), v);
@@ -410,11 +492,7 @@ pub fn evaluate_html(
         if let Some(joined) = val.as_ref().and_then(ExtractedValue::as_joined_non_empty) {
             template_vars.insert(key.clone(), joined);
         } else if rule.required && restricted_message.is_none() {
-            return Err(CoreError::MissingRequiredField {
-                page_id: page.id.clone(),
-                field: key.clone(),
-                detail: describe_field_rule(rule),
-            });
+            missing_fields.push(key.clone());
         }
         if let Some(v) = val {
             extracted_fields.insert(key.clone(), v);
@@ -437,6 +515,12 @@ pub fn evaluate_html(
         })
         .or_else(|| template_vars.get("productId").cloned())
         .or_else(|| template_vars.get("workId").cloned());
+
+    let work_id_from_site = if profile.id == "kindle-jp" {
+        kindle_asin(&parsed_url)
+    } else {
+        work_id_from_site
+    };
 
     let identity_key = work_id_from_site.as_ref().map(|wid| {
         if profile.id == "kindle-jp" {
@@ -479,10 +563,11 @@ pub fn evaluate_html(
             })
     };
 
-    let (paragraph_index, char_offset, first_line_snippet) = if page.id == "chapter"
+    let reading_page = matches!(page.id.as_str(), "chapter" | "reading" | "reader" | "cloud-reader");
+    let (paragraph_index, char_offset, first_line_snippet) = if reading_page
         && restricted_message.is_none()
     {
-        extract_static_first_paragraph_snippet(&document)
+        extract_static_first_paragraph_snippet(&document, &profile.id)
     } else {
         (None, None, None)
     };
@@ -499,13 +584,32 @@ pub fn evaluate_html(
         page_number: None,
         page_ratio: None,
         content_hash: None,
-        precision: PositionPrecision::ChapterOnly,
+        precision: if paragraph_index.is_some() { PositionPrecision::FirstLine } else { PositionPrecision::ChapterOnly },
         direction: detect_static_direction(&document),
         spread_mode: SpreadMode::Single,
         updated_at: now,
     };
 
+    if matches!(page.id.as_str(), "detail" | "chapter") {
+        if extracted_title.is_none() { missing_fields.push("title".into()); }
+        if identity_key.is_none() { missing_fields.push("identityKey".into()); }
+    }
+    missing_fields.sort();
+    missing_fields.dedup();
+    let (status, diagnostic_message) = if let Some(message) = &restricted_message {
+        missing_fields.clear();
+        (Status::AuthRequired, Some(message.clone()))
+    } else if !missing_fields.is_empty() {
+        (Status::MissingFields, Some(format!("Missing fields: {}", missing_fields.join(", "))))
+    } else if reading_page && identity_key.is_some() && position.chapter_id.is_some() && position.first_line_snippet.is_some() {
+        (Status::Ready, None)
+    } else {
+        (Status::PositionUnavailable, Some("No reading anchor was found on this page.".into()))
+    };
+
     Ok(ProbeResult {
+        status, missing_fields, diagnostic_message, can_persist_position: status == Status::Ready,
+        location_total: None, progress_percent: None,
         url: page_url.to_string(),
         page_title,
         matched_page_id: Some(page.id.clone()),
@@ -518,6 +622,42 @@ pub fn evaluate_html(
     })
 }
 
+fn unavailable(url: &str, page_title: String, now: String, status: Status, detail: &str) -> ProbeResult {
+    ProbeResult {
+        status, missing_fields: Vec::new(), diagnostic_message: Some(detail.into()), can_persist_position: false,
+        location_total: None, progress_percent: None,
+        url: url.into(), page_title, matched_page_id: None,
+        restricted_message: (status == Status::AuthRequired).then(|| detail.into()),
+        identity_key: None, work_id_from_site: None, title: None, author: None,
+        position: SourcePosition {
+            chapter_id: None, chapter_title: None, url: Some(url.into()), paragraph_index: None,
+            char_offset: None, first_line_snippet: None, kindle_location: None, epub_cfi: None,
+            page_number: None, page_ratio: None, content_hash: None, precision: PositionPrecision::ChapterOnly,
+            direction: ReadingDirection::Auto, spread_mode: SpreadMode::Unknown, updated_at: now,
+        },
+    }
+}
+
+fn kindle_asin(url: &Url) -> Option<String> {
+    let valid = |token: &str| token.len() == 10 && token.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    if let Some((_, token)) = url.query_pairs().find(|(key, _)| key.eq_ignore_ascii_case("asin")) {
+        if valid(&token) {
+            return Some(token.to_ascii_uppercase());
+        }
+    }
+    let segments: Vec<_> = url.path_segments()?.collect();
+    segments.iter().enumerate().find_map(|(index, segment)| {
+        let token = if segment.eq_ignore_ascii_case("dp") || segment.eq_ignore_ascii_case("ebook") {
+            segments.get(index + 1)?
+        } else if segment.eq_ignore_ascii_case("gp") && segments.get(index + 1)?.eq_ignore_ascii_case("product") {
+            segments.get(index + 2)?
+        } else {
+            return None;
+        };
+        valid(token).then(|| token.to_ascii_uppercase())
+    })
+}
+
 fn evaluate_kindle_cloud_reader(
     profile_id: &str,
     parsed_url: &Url,
@@ -526,49 +666,7 @@ fn evaluate_kindle_cloud_reader(
     page_title: String,
     now: String,
 ) -> ProbeResult {
-    let asin_re = Regex::new(r"(?i)\b(B0[A-Z0-9]{8}|[A-Z0-9]{10})\b").ok();
-
-    let mut asin: Option<String> = parsed_url
-        .query_pairs()
-        .find(|(k, _)| k.eq_ignore_ascii_case("asin"))
-        .map(|(_, v)| v.trim().to_ascii_uppercase())
-        .filter(|v| v.len() == 10 && v.chars().all(|c| c.is_ascii_alphanumeric()));
-
-    if asin.is_none() {
-        for seg in parsed_url.path_segments().into_iter().flatten() {
-            let trimmed = seg.trim();
-            if trimmed.len() == 10 && trimmed.chars().all(|c| c.is_ascii_alphanumeric()) {
-                asin = Some(trimmed.to_ascii_uppercase());
-                break;
-            }
-        }
-    }
-
-    if asin.is_none() {
-        if let Ok(sel) = Selector::parse("[data-asin]") {
-            for el in document.select(&sel) {
-                if let Some(attr) = el.value().attr("data-asin") {
-                    let candidate = attr.trim().to_ascii_uppercase();
-                    if candidate.len() == 10 && candidate.chars().all(|c| c.is_ascii_alphanumeric())
-                    {
-                        asin = Some(candidate);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if asin.is_none() {
-        if let Some(re) = &asin_re {
-            if let Some(m) = re.find(parsed_url.as_str()) {
-                let candidate = m.as_str().to_ascii_uppercase();
-                if candidate.starts_with("B0") {
-                    asin = Some(candidate);
-                }
-            }
-        }
-    }
+    let asin = kindle_asin(parsed_url);
 
     let title = select_first_text(
         document,
@@ -593,8 +691,55 @@ fn evaluate_kindle_cloud_reader(
         "#kindleReader_bookAuthor, [data-testid='book-author'], .kr-book-author, .book-author",
     );
 
-    let full_text = document.root_element().text().collect::<Vec<_>>().join(" ");
-    let kindle_location = extract_kindle_location_from_text(&full_text);
+    let progress = Selector::parse(crate::scripts::KINDLE_PROGRESS_SELECTORS).expect("valid progress selector");
+    let excluded = Selector::parse(crate::scripts::KINDLE_PROGRESS_EXCLUSIONS).expect("valid exclusions");
+    let hidden = Selector::parse("[hidden], [aria-hidden='true'], [role='dialog'], input, button").expect("valid hidden selector");
+    let percent_regex = Regex::new(r"\b(\d{1,3})\s*%").expect("valid percent regex");
+    let location_regex = Regex::new(&format!("(?i){}", crate::scripts::KINDLE_LOCATION_PATTERN))
+        .expect("valid location regex");
+    let number_regex = Regex::new(crate::scripts::KINDLE_LOCATION_NUMBER_PATTERN)
+        .expect("valid location number regex");
+    let normalize_location = |token: &str| {
+        if !number_regex.is_match(token) {
+            return None;
+        }
+        let digits = token.replace(',', "");
+        let digits = digits.trim_start_matches('0');
+        (!digits.is_empty()).then(|| digits.to_owned())
+    };
+    let is_hidden = |element: &ElementRef<'_>| {
+        hidden.matches(element) || element.value().attr("style").is_some_and(|style| {
+            let style: String = style.chars().filter(|ch| !ch.is_ascii_whitespace()).collect();
+            let style = style.to_ascii_lowercase();
+            style.contains("display:none") || style.contains("visibility:hidden") || style.contains("opacity:0;")
+                || style.ends_with("opacity:0")
+        })
+    };
+    let mut progress_percent = None;
+    let (kindle_location, location_total) = document.select(&progress)
+        .filter(|element| !matches!(element.value().name(), "html" | "body")
+            && element.select(&excluded).next().is_none() && !std::iter::once(*element)
+            .chain(element.ancestors().filter_map(scraper::ElementRef::wrap))
+            .any(|ancestor| excluded.matches(&ancestor) || is_hidden(&ancestor)))
+        .find_map(|element| {
+            let visible_text = element.descendants().filter_map(|node| {
+                let text = node.value().as_text()?;
+                let hidden = node.ancestors().take_while(|ancestor| ancestor.id() != element.id())
+                    .filter_map(ElementRef::wrap).any(|ancestor| is_hidden(&ancestor));
+                (!hidden).then_some(text.as_ref())
+            });
+            let text = element.value().attr("aria-label").into_iter().chain(visible_text).collect::<Vec<_>>().join(" ");
+            let percent = percent_regex.captures(&text)
+                .and_then(|caps| caps[1].parse::<u8>().ok()).filter(|value| *value <= 100);
+            progress_percent = progress_percent.or(percent);
+            let observed = location_regex.captures(&text)?;
+            let location = normalize_location(observed.get(1)?.as_str())?;
+            let total = observed.get(2).and_then(|token| normalize_location(token.as_str()))
+                .and_then(|digits| digits.parse().ok());
+            progress_percent = percent.or(progress_percent);
+            Some((Some(location), total))
+        })
+        .unwrap_or_default();
 
     let spread_mode = detect_kindle_spread_from_html(document);
     let direction = detect_static_direction(document);
@@ -613,7 +758,15 @@ fn evaluate_kindle_cloud_reader(
         PositionPrecision::ChapterOnly
     };
 
+    let status = if identity_key.is_some() && kindle_location.is_some() {
+        Status::Ready
+    } else {
+        Status::PositionUnavailable
+    };
     ProbeResult {
+        status, can_persist_position: status == Status::Ready, missing_fields: Vec::new(),
+        diagnostic_message: (status != Status::Ready).then(|| "The Kindle book or Location could not be observed.".into()),
+        location_total, progress_percent,
         url: page_url.to_string(),
         page_title,
         matched_page_id: Some("reader".to_string()),
@@ -645,32 +798,6 @@ fn evaluate_kindle_cloud_reader(
     }
 }
 
-pub(crate) fn extract_kindle_location_from_text(text: &str) -> Option<String> {
-    let loc_patterns = [
-        r"(?i)\bLocation\s+(\d+)",
-        r"(?i)\bLoc\.?\s+(\d+)",
-        r"位置\s*No\.?\s*(\d+)",
-        r"位置\s*(\d+)",
-    ];
-    for pat in loc_patterns {
-        if let Ok(re) = Regex::new(pat) {
-            if let Some(caps) = re.captures(text) {
-                if let Some(m) = caps.get(1) {
-                    return Some(m.as_str().to_string());
-                }
-            }
-        }
-    }
-
-    if let Ok(pct_re) = Regex::new(r"\b(\d{1,3})%") {
-        if let Some(caps) = pct_re.captures(text) {
-            if let Some(m) = caps.get(1) {
-                return Some(format!("{}%", m.as_str()));
-            }
-        }
-    }
-    None
-}
 
 fn detect_kindle_spread_from_html(document: &Html) -> SpreadMode {
     if let Ok(sel) = Selector::parse("[data-spread]") {
@@ -712,8 +839,13 @@ fn detect_static_direction(document: &Html) -> ReadingDirection {
     ReadingDirection::VerticalRl
 }
 
-fn extract_static_first_paragraph_snippet(document: &Html) -> (Option<u32>, Option<u32>, Option<String>) {
-    if let Ok(sel) = Selector::parse("#acontent p, .chapter-content p, article p") {
+fn extract_static_first_paragraph_snippet(document: &Html, provider_id: &str) -> (Option<u32>, Option<u32>, Option<String>) {
+    let selector = if provider_id == "bilinovel" {
+        "#acontent p, .chapter-content p, #nr1 p"
+    } else {
+        "article p, main p"
+    };
+    if let Ok(sel) = Selector::parse(selector) {
         for (idx, el) in document.select(&sel).enumerate() {
             let raw = el.text().collect::<Vec<_>>().join("");
             let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -740,15 +872,6 @@ fn select_first_text(document: &Html, selector_str: &str) -> Option<String> {
 
 fn extract_document_title(document: &Html) -> String {
     select_first_text(document, "title").unwrap_or_default()
-}
-
-fn describe_field_rule(rule: &FieldRule) -> String {
-    match rule.method.as_str() {
-        "css" => format!("selector={:?}", rule.selector),
-        "url" => format!("pattern={:?}", rule.pattern),
-        "template" => format!("template={:?}", rule.value),
-        other => format!("method={other}"),
-    }
 }
 
 fn evaluate_field(
@@ -888,6 +1011,26 @@ fn apply_transforms(
                     .into_iter()
                     .map(|s| re.replace_all(&s, replacement).into_owned())
                     .collect();
+            }
+            "template" => {
+                let template = tr.value.as_deref().unwrap_or_default();
+                items = items.into_iter().map(|value| template.replace("{value}", &value)).collect();
+            }
+            "regex" => {
+                let pattern = tr.pattern.as_deref().unwrap_or_default();
+                let regex = Regex::new(pattern).map_err(|source| CoreError::InvalidRegex {
+                    pattern: pattern.into(), source,
+                })?;
+                items = items.into_iter().filter_map(|value| {
+                    let caps = regex.captures(&value)?;
+                    if let Some(template) = &tr.value {
+                        let mut output = String::new();
+                        caps.expand(template, &mut output);
+                        Some(output)
+                    } else {
+                        caps.get(1).or_else(|| caps.get(0)).map(|value| value.as_str().to_string())
+                    }
+                }).collect();
             }
             "resolveUrl" => {
                 items = items

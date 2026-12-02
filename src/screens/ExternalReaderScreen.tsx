@@ -30,6 +30,7 @@ export function ExternalReaderScreen() {
               </Show>
             </div>
             <div class="zen-actions">
+              <button type="button" onClick={() => void actions.switchScreen("sources")}>網站規則</button>
               <button
                 type="button"
                 id="btn-zen-probe"

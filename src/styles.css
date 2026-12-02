@@ -586,3 +586,20 @@ th { font-weight: 700; color: var(--dim); font-size: 13px; white-space: nowrap; 
   .sync-summary { gap: 4px; }
   .sync-summary > div { padding-inline: 4px; }
 }
+
+.provider-status {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.6rem 0;
+}
+
+.provider-acceptance {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.provider-acceptance input {
+  width: auto;
+  margin: 0;
+}

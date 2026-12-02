@@ -1,0 +1,1 @@
+{"id":"broken","name":"Broken","hosts":["example.com"],"pages":[{"id":"detail","pattern":"(","fields":{"title":{"method":"css","selector":"[","transforms":[{"transform":"execute"}]}}}]}

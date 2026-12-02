@@ -20,6 +20,10 @@ import type {
   SyncNowResponse,
   SyncStateSummary,
   BootstrapState,
+  ExportedSiteProfile,
+  ProfileValidationResult,
+  ProviderSpreadAcceptance,
+  SpreadMode,
   CandidateMatch,
   CheckStatus,
   EpubChapterPayload,
@@ -50,6 +54,13 @@ export const isTauri: boolean = typeof window !== "undefined" && "__TAURI_INTERN
 interface CommandMap {
   get_bootstrap_state: { args: undefined; result: BootstrapState };
   save_site_profile: { args: { profileJson: string }; result: SiteProfileSummary };
+  validate_site_profile: { args: { profileJson: string }; result: ProfileValidationResult };
+  export_site_profile: { args: { profileId: string }; result: ExportedSiteProfile };
+  test_live_site_profile: { args: { profileJson: string }; result: ProbeResult };
+  set_provider_spread_acceptance: {
+    args: { providerId: string; platform: string; mode: SpreadMode; accepted: boolean };
+    result: ProviderSpreadAcceptance[];
+  };
   test_site_profile: { args: { profileJson: string; url: string; html: string }; result: ProbeResult };
   open_external_reader: {
     args: { providerId: string; url: string; headerHeightLogical: number };
@@ -132,6 +143,11 @@ async function call<K extends CommandName>(cmd: K, args: CommandMap[K]["args"]):
 export const ipc = {
   getBootstrapState: () => call("get_bootstrap_state", undefined),
   saveSiteProfile: (profileJson: string) => call("save_site_profile", { profileJson }),
+  validateSiteProfile: (profileJson: string) => call("validate_site_profile", { profileJson }),
+  exportSiteProfile: (profileId: string) => call("export_site_profile", { profileId }),
+  testLiveSiteProfile: (profileJson: string) => call("test_live_site_profile", { profileJson }),
+  setProviderSpreadAcceptance: (providerId: string, platform: string, mode: SpreadMode, accepted: boolean) =>
+    call("set_provider_spread_acceptance", { providerId, platform, mode, accepted }),
   testSiteProfile: (profileJson: string, url: string, html: string) =>
     call("test_site_profile", { profileJson, url, html }),
   openExternalReader: (providerId: string, url: string, headerHeightLogical = HEADER_HEIGHT_LOGICAL) =>
