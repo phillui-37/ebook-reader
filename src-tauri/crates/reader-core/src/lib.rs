@@ -11,7 +11,7 @@ pub use types::{
     BootstrapState, CandidateMatch, CandidateMatchKind, CheckStatus, EditionSummary,
     EpubChapterPayload, EpubManifestPayload, EpubSpineItem, EpubTocItem, IdentifierQuality,
     LocalBookOpenResult, LocalFileInspection, LocalFormat, LocalInspectionResponse,
-    PositionPrecision, ProbeResult, ReadingDirection, RestoreMethod, RestoreOutcome,
+    PositionPrecision, ProbeResult, ReaderFontFamily, ReaderSettings, ReadingDirection, RestoreMethod, RestoreOutcome,
     SiteProfileSummary, SourcePosition, SourceRecord, SourceRelation, SpreadMode,
     Stage1Capability, Stage1CheckRecord, TxtDocumentPayload, TxtParagraph, TxtSectionPayload,
     UpsertSourceInput, WorkStatus, WorkSummary,

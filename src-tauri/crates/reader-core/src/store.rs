@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use uuid::Uuid;
@@ -13,7 +15,7 @@ use crate::types::{
     BootstrapState, CandidateMatch, CandidateMatchKind, CheckStatus, EditionSummary,
     PositionPrecision, ReadingDirection, SiteProfileSummary, SourcePosition, SourceRecord,
     SourceRelation, SpreadMode, Stage1Capability, Stage1CheckRecord, UpsertSourceInput, WorkStatus,
-    WorkSummary,
+    ReaderSettings, WorkSummary,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -24,6 +26,9 @@ CREATE TABLE IF NOT EXISTS works (
     status TEXT NOT NULL DEFAULT 'unread',
     last_read_source_id TEXT,
     last_read_at TEXT,
+    series_name TEXT,
+    volume_number TEXT,
+    cover_path TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -90,6 +95,12 @@ CREATE TABLE IF NOT EXISTS stage1_checks (
     observed_at TEXT NOT NULL,
     PRIMARY KEY (platform, provider_id, capability)
 );
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 "#;
 
 pub fn resolve_data_dir(exe_path: &Path, fallback_app_data: &Path) -> (PathBuf, bool) {
@@ -107,6 +118,7 @@ fn now_utc_iso() -> String {
 
 pub struct ReaderStore {
     conn: Connection,
+    data_dir: Option<PathBuf>,
 }
 
 impl ReaderStore {
@@ -124,8 +136,14 @@ impl ReaderStore {
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         conn.execute_batch(SCHEMA_SQL)?;
         ensure_stage2_columns(&conn)?;
+        ensure_column(&conn, "works", "series_name", "TEXT")?;
+        ensure_column(&conn, "works", "volume_number", "TEXT")?;
+        ensure_column(&conn, "works", "cover_path", "TEXT")?;
 
-        let store = Self { conn };
+        let data_dir = (db_path != Path::new(":memory:"))
+            .then(|| db_path.parent().map(Path::to_path_buf))
+            .flatten();
+        let store = Self { conn, data_dir };
         if let Some(dir) = seed_profiles_dir {
             store.seed_profiles_from_dir(dir)?;
         }
@@ -175,10 +193,93 @@ impl ReaderStore {
             arch: arch.to_string(),
             portable,
             data_dir: data_dir.to_string_lossy().into_owned(),
+            settings: self.get_reader_settings()?,
             works: self.list_works()?,
             profiles: self.list_profiles()?,
             stage1_checks: self.list_stage1_checks()?,
         })
+    }
+
+    pub fn get_reader_settings(&self) -> Result<ReaderSettings, CoreError> {
+        let value: Option<String> = self.conn.query_row(
+            "SELECT value FROM app_settings WHERE key = 'reader'",
+            [],
+            |row| row.get(0),
+        ).optional()?;
+        let mut settings = value
+            .map(|raw| serde_json::from_str::<ReaderSettings>(&raw))
+            .transpose()?
+            .unwrap_or_default();
+        settings.clamp();
+        Ok(settings)
+    }
+
+    pub fn save_reader_settings(&self, mut settings: ReaderSettings) -> Result<(), CoreError> {
+        settings.clamp();
+        let value = serde_json::to_string(&settings)?;
+        self.conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES ('reader', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![value, now_utc_iso()],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_work_cover(
+        &self,
+        work_id: &str,
+        cover_data_url: &str,
+    ) -> Result<Vec<WorkSummary>, CoreError> {
+        let exists = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM works WHERE work_id = ?1)",
+            [work_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !exists {
+            return Err(CoreError::NotFound(format!("work '{work_id}'")));
+        }
+        let cover_path = self.write_cover(work_id, cover_data_url)?;
+        let changed = self.conn.execute(
+            "UPDATE works SET cover_path = ?1, updated_at = ?2 WHERE work_id = ?3",
+            params![cover_path.to_string_lossy(), now_utc_iso(), work_id],
+        )?;
+        debug_assert_eq!(changed, 1);
+        self.list_works()
+    }
+
+    fn write_cover(&self, work_id: &str, data_url: &str) -> Result<PathBuf, CoreError> {
+        let (mime_type, encoded) = data_url
+            .strip_prefix("data:")
+            .and_then(|value| value.split_once(";base64,"))
+            .ok_or_else(|| CoreError::LocalParse {
+                format: "cover",
+                detail: "Invalid cover data URL".into(),
+            })?;
+        let bytes = BASE64_STANDARD.decode(encoded)
+            .map_err(|error| CoreError::LocalParse {
+                format: "cover",
+                detail: error.to_string(),
+            })?;
+        let extension = match mime_type {
+            "image/jpeg" => "jpg",
+            "image/png" => "png",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => return Err(CoreError::LocalParse {
+                format: "cover",
+                detail: format!("Unsupported cover type '{mime_type}'"),
+            }),
+        };
+        let directory = self.data_dir.as_ref()
+            .ok_or_else(|| CoreError::LocalParse {
+                format: "cover",
+                detail: "Cover storage unavailable for in-memory database".into(),
+            })?
+            .join("covers");
+        fs::create_dir_all(&directory)?;
+        let path = directory.join(format!("{work_id}.{extension}"));
+        fs::write(&path, bytes)?;
+        Ok(path)
     }
 
     pub fn list_profiles(&self) -> Result<Vec<SiteProfileSummary>, CoreError> {
@@ -637,7 +738,8 @@ impl ReaderStore {
         }
 
         let mut work_stmt = self.conn.prepare(
-            "SELECT work_id, title, author, status, last_read_source_id, last_read_at
+            "SELECT work_id, title, author, status, last_read_source_id, last_read_at,
+                    series_name, volume_number, cover_path
              FROM works
              ORDER BY COALESCE(last_read_at, updated_at) DESC, created_at ASC, work_id ASC",
         )?;
@@ -649,13 +751,29 @@ impl ReaderStore {
                 row.get::<_, String>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
             ))
         })?;
 
         let mut works = Vec::new();
         for row in work_rows {
-            let (work_id, title, author, status_str, last_read_source_id, last_read_at) = row?;
+            let (work_id, title, author, status_str, last_read_source_id, last_read_at, series_name, volume_number, cover_path) = row?;
             let editions = editions_by_work.remove(&work_id).unwrap_or_default();
+            let cover_data_url = cover_path
+                .as_deref()
+                .and_then(|path| {
+                    let bytes = fs::read(path).ok()?;
+                    let mime = match Path::new(path).extension()?.to_str()? {
+                        "jpg" | "jpeg" => "image/jpeg",
+                        "png" => "image/png",
+                        "webp" => "image/webp",
+                        "gif" => "image/gif",
+                        _ => return None,
+                    };
+                    Some(format!("data:{mime};base64,{}", BASE64_STANDARD.encode(bytes)))
+                });
             works.push(WorkSummary {
                 work_id,
                 title,
@@ -664,6 +782,9 @@ impl ReaderStore {
                 editions,
                 last_read_source_id,
                 last_read_at,
+                series_name,
+                volume_number,
+                cover_data_url,
             });
         }
         Ok(works)
@@ -934,7 +1055,32 @@ impl ReaderStore {
             recompute_work_last_read_tx(&tx, &final_work_id, Some(&source_id), &now)?;
         }
 
+        tx.execute(
+            "UPDATE works SET
+                series_name = COALESCE(?1, series_name),
+                volume_number = COALESCE(?2, volume_number),
+                updated_at = ?3
+             WHERE work_id = ?4",
+            params![
+                input.series_name.as_deref().filter(|value| !value.trim().is_empty()),
+                input.volume_number.as_deref().filter(|value| !value.trim().is_empty()),
+                now,
+                final_work_id,
+            ],
+        )?;
         tx.commit()?;
+        let cover_data_url = input.cover_data_url.or_else(|| {
+            (input.provider_id == "local-epub")
+                .then(|| crate::local::extract_epub_cover(Path::new(&input.url)))?
+                .map(|(bytes, mime)| format!("data:{mime};base64,{}", BASE64_STANDARD.encode(bytes)))
+        });
+        if let Some(cover_data_url) = cover_data_url {
+            let cover_path = self.write_cover(&final_work_id, &cover_data_url)?;
+            self.conn.execute(
+                "UPDATE works SET cover_path = ?1 WHERE work_id = ?2",
+                params![cover_path.to_string_lossy(), final_work_id],
+            )?;
+        }
         self.list_works()
     }
 

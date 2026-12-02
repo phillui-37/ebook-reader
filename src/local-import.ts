@@ -1,5 +1,12 @@
 import { ipc, isTauri } from "./ipc";
-import { DIRECTION_LABELS, esc, IDENTIFIER_QUALITY_LABELS, PROVIDER_LABELS, RELATION_LABELS } from "./presets";
+import {
+  DIRECTION_LABELS,
+  esc,
+  IDENTIFIER_QUALITY_LABELS,
+  LANGUAGE_LABELS,
+  PROVIDER_LABELS,
+  RELATION_LABELS,
+} from "./presets";
 import type {
   CandidateMatch,
   LocalInspectionResponse,
@@ -105,6 +112,10 @@ export function openLocalImportDialog(
 
   const exactHashMatch = candidates.find((c) => c.kind === "exact-source-hash");
   const initialIdentityKey = inspection.identityKey || "";
+  const detectedLang = inspection.language?.trim() || "";
+  const detectedLangBadge = detectedLang
+    ? `語言：${LANGUAGE_LABELS[detectedLang] ? `${LANGUAGE_LABELS[detectedLang]} (${detectedLang})` : detectedLang}`
+    : "";
 
   dlg.innerHTML = `
     <div class="overlay-head">
@@ -116,21 +127,31 @@ export function openLocalImportDialog(
     </div>
     <form id="form-local-import" class="overlay-body">
       <div class="overlay-section">
-        <div class="row-actions">
-          <span class="badge accent">${esc(inspection.format.toUpperCase())}</span>
-          <span class="badge">${esc(IDENTIFIER_QUALITY_LABELS[inspection.identifierQuality] || inspection.identifierQuality)}</span>
-          <span class="badge">${esc(dirDesc)}</span>
+        <div class="import-summary-row">
+          ${
+            inspection.coverDataUrl
+              ? `<img class="import-cover-preview" src="${esc(inspection.coverDataUrl)}" alt="書籍封面預覽" />`
+              : ""
+          }
+          <div class="import-summary-meta">
+            <div class="row-actions">
+              <span class="badge accent">${esc(inspection.format.toUpperCase())}</span>
+              <span class="badge">${esc(IDENTIFIER_QUALITY_LABELS[inspection.identifierQuality] || inspection.identifierQuality)}</span>
+              <span class="badge">${esc(dirDesc)}</span>
+              ${detectedLangBadge ? `<span class="badge accent">${esc(detectedLangBadge)}</span>` : ""}
+            </div>
+            <small class="meta">${esc(extraFacts.join(" · "))} · SHA-256 <code>${esc(inspection.fileHash.slice(0, 12))}…</code></small>
+            ${
+              inspection.metadataIncomplete
+                ? `<p class="alert">${
+                    isTxt
+                      ? "TXT 免自動抽取書目資料，請手動填寫書名與可選版本／譯本名稱。"
+                      : "此檔案缺少完整書目或有效 ISBN，請核對或補充書名與版本資訊。"
+                  }</p>`
+                : ""
+            }
+          </div>
         </div>
-        <small class="meta">${esc(extraFacts.join(" · "))} · SHA-256 <code>${esc(inspection.fileHash.slice(0, 12))}…</code></small>
-        ${
-          inspection.metadataIncomplete
-            ? `<p class="alert">${
-                isTxt
-                  ? "TXT 免自動抽取書目資料，請手動填寫書名與可選版本／譯本名稱。"
-                  : "此檔案缺少完整書目或有效 ISBN，請核對或補充書名與版本資訊。"
-              }</p>`
-            : ""
-        }
       </div>
 
       <div class="overlay-section">
@@ -141,21 +162,37 @@ export function openLocalImportDialog(
           <input type="text" id="loc-author" value="${esc(isTxt ? "" : (inspection.author || ""))}" placeholder="${isTxt ? "選填" : "佚名"}" />
         </label>
         <div class="inline">
-          <label>版本／譯本標記
-            <input type="text" id="loc-edition" value="${esc(inspection.editionLabel || "")}" placeholder="例如：原版、台版、日譯" />
+          <label style="flex: 2;">系列名稱 <small>選填，同系列將自動分組</small>
+            <input type="text" id="loc-series" value="${esc(isTxt ? "" : (inspection.seriesName || ""))}" placeholder="例如：はにとらっ！" />
           </label>
-          <label>閱讀方向
-            <select id="loc-direction">
-              ${
-                inspection.detectedDirection
-                  ? `<option value="auto" ${initialDir === "auto" ? "selected" : ""}>跟隨檔案 (${esc(inspection.detectedDirection)})</option>`
-                  : ""
-              }
-              <option value="vertical-rl" ${initialDir === "vertical-rl" ? "selected" : ""}>${DIRECTION_LABELS["vertical-rl"]}</option>
-              <option value="horizontal-tb">${DIRECTION_LABELS["horizontal-tb"]}</option>
-            </select>
+          <label style="flex: 1; min-width: 96px;">卷數／集數
+            <input type="text" id="loc-volume" value="${esc(isTxt ? "" : (inspection.volumeNumber || ""))}" placeholder="例如：3" />
           </label>
         </div>
+        <div class="inline">
+          <label>語言 <small>自動偵測，可手動覆寫</small>
+            <input type="text" id="loc-language" list="loc-lang-list" value="${esc(detectedLang)}" placeholder="ja / zh-Hant / zh-Hans / en" />
+            <datalist id="loc-lang-list">
+              ${Object.entries(LANGUAGE_LABELS)
+                .map(([code, label]) => `<option value="${esc(code)}">${esc(label)}</option>`)
+                .join("")}
+            </datalist>
+          </label>
+          <label>版本／譯本標記
+            <input type="text" id="loc-edition" value="${esc(inspection.editionLabel || "")}" placeholder="例如：原版、台版、文庫版" />
+          </label>
+        </div>
+        <label>閱讀方向
+          <select id="loc-direction">
+            ${
+              inspection.detectedDirection
+                ? `<option value="auto" ${initialDir === "auto" ? "selected" : ""}>跟隨檔案 (${esc(inspection.detectedDirection)})</option>`
+                : ""
+            }
+            <option value="vertical-rl" ${initialDir === "vertical-rl" ? "selected" : ""}>${DIRECTION_LABELS["vertical-rl"]}</option>
+            <option value="horizontal-tb">${DIRECTION_LABELS["horizontal-tb"]}</option>
+          </select>
+        </label>
         ${
           !isTxt
             ? `<label>識別鍵 (ISBN / 出版 ID，選填或自動帶入)
@@ -168,7 +205,11 @@ export function openLocalImportDialog(
       <div class="overlay-section" id="loc-candidates-box"></div>
 
       <div class="overlay-section">
-        <label>入庫方式
+        <label>
+          <span class="label-with-tip">
+            <span>入庫方式</span>
+            <button type="button" class="info-tip-btn" id="btn-loc-rel-tip" aria-expanded="false" aria-controls="loc-rel-tip-panel" title="查看入庫方式說明">?</button>
+          </span>
           <select id="loc-relation">
             ${exactHashMatch ? `<option value="reuse-source">沿用既有來源並更新路徑（保留原進度）</option>` : ""}
             <option value="separate">${RELATION_LABELS["separate"]}</option>
@@ -182,6 +223,14 @@ export function openLocalImportDialog(
             }
           </select>
         </label>
+        <div class="info-tip-panel" id="loc-rel-tip-panel" hidden>
+          <ul>
+            <li><strong>沿用既有來源（保留進度）</strong>：檔案內容相同（例如改名或移動位置），僅更新檔案路徑並完整保留原進度。</li>
+            <li><strong>獨立成書 · separate</strong>：在書架建立一部獨立作品；同一系列的不同冊數請選此項，再靠「系列名稱／卷數」自動歸組。</li>
+            <li><strong>同一版本，另加來源 · same-edition</strong>：與書架既有作品為同一版本（例如同時有 Kindle 與本機 EPUB），合併在同一版本下並各自保存進度。</li>
+            <li><strong>同一作品，另一譯本／版本 · translation</strong>：同一部作品的不同語言或譯本（例如日文原版與繁中譯本），在同一作品卡片下分列版本。</li>
+          </ul>
+        </div>
         ${
           ctx.works.length > 0
             ? `<label id="loc-target-wrap" style="display:none;">對應既有作品
@@ -212,6 +261,9 @@ export function openLocalImportDialog(
 
   const inpTitle = dlg.querySelector("#loc-title") as HTMLInputElement;
   const inpAuthor = dlg.querySelector("#loc-author") as HTMLInputElement;
+  const inpSeries = dlg.querySelector("#loc-series") as HTMLInputElement;
+  const inpVolume = dlg.querySelector("#loc-volume") as HTMLInputElement;
+  const inpLanguage = dlg.querySelector("#loc-language") as HTMLInputElement;
   const inpEdition = dlg.querySelector("#loc-edition") as HTMLInputElement;
   const inpIdentity = dlg.querySelector("#loc-identity") as HTMLInputElement | null;
   const selDir = dlg.querySelector("#loc-direction") as HTMLSelectElement;
@@ -219,6 +271,16 @@ export function openLocalImportDialog(
   const targetWrap = dlg.querySelector("#loc-target-wrap") as HTMLElement | null;
   const selTarget = dlg.querySelector("#loc-target-work") as HTMLSelectElement | null;
   const candBox = dlg.querySelector("#loc-candidates-box") as HTMLElement;
+  const btnRelTip = dlg.querySelector("#btn-loc-rel-tip") as HTMLButtonElement | null;
+  const relTipPanel = dlg.querySelector("#loc-rel-tip-panel") as HTMLElement | null;
+
+  btnRelTip?.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (!relTipPanel) return;
+    const nextHidden = !relTipPanel.hidden;
+    relTipPanel.hidden = nextHidden;
+    btnRelTip.setAttribute("aria-expanded", String(!nextHidden));
+  });
 
   let chosenReuseSourceId: string | null = exactHashMatch?.sourceId ?? null;
 
@@ -356,6 +418,9 @@ export function openLocalImportDialog(
     const title = inpTitle.value.trim();
     if (!title) return;
     const author = inpAuthor.value.trim();
+    const seriesName = inpSeries.value.trim() || null;
+    const volumeNumber = inpVolume.value.trim() || null;
+    const language = inpLanguage.value.trim() || null;
     const editionLabel = inpEdition.value.trim() || null;
     const directionPref = selDir.value as ReadingDirection;
     const relVal = selRel.value;
@@ -379,7 +444,10 @@ export function openLocalImportDialog(
         title,
         author,
         url: inspection.filePath,
-        language: inspection.language ?? null,
+        language,
+        seriesName,
+        volumeNumber,
+        coverDataUrl: inspection.coverDataUrl ?? null,
         fileHash: inspection.fileHash,
         fileSize: inspection.fileSize,
         editionLabel,

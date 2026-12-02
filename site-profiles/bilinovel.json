@@ -9,7 +9,10 @@
   ],
   "hosts": [
     "www.bilinovel.net",
-    "m.bilinovel.com"
+    "m.bilinovel.com",
+    "tw.linovelib.com",
+    "www.linovelib.com",
+    "w.linovelib.com"
   ],
   "maxPages": 20,
   "pages": [

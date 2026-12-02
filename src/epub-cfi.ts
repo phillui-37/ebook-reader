@@ -1,4 +1,4 @@
-import type { ReadingDirection, SourcePosition } from "./types";
+import type { ReadingDirection, SourcePosition } from "./types.ts";
 
 export interface AnchorCapture {
   paragraphIndex: number;

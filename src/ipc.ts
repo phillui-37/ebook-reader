@@ -23,6 +23,7 @@ import type {
   UpsertSourceInput,
   WorkStatus,
   WorkSummary,
+  ReaderSettings,
 } from "./types";
 
 export * from "./types";
@@ -76,6 +77,8 @@ interface CommandMap {
     args: { sourceId: string; position: SourcePosition; directionPref?: ReadingDirection | null };
     result: WorkSummary[];
   };
+  save_reader_settings: { args: { settings: ReaderSettings }; result: BootstrapState };
+  save_work_cover: { args: { workId: string; coverDataUrl: string }; result: WorkSummary[] };
 }
 
 export type CommandName = keyof CommandMap;
@@ -147,6 +150,8 @@ export const ipc = {
     position: SourcePosition,
     directionPref?: ReadingDirection | null,
   ) => call("save_local_position", { sourceId, position, directionPref: directionPref ?? null }),
+  saveReaderSettings: (settings: ReaderSettings) => call("save_reader_settings", { settings }),
+  saveWorkCover: (workId: string, coverDataUrl: string) => call("save_work_cover", { workId, coverDataUrl }),
 };
 
 /** Subscribe to host navigation events of the external child WebView. Returns an unlisten function. */

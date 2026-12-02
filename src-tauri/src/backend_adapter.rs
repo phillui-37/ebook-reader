@@ -2,7 +2,7 @@ use crate::external_webview;
 use reader_core::{
     local, rules, scripts, BootstrapState, CandidateMatch, CheckStatus, EpubChapterPayload,
     LocalBookOpenResult, LocalFormat, LocalInspectionResponse, ProbeResult, ReaderStore,
-    ReadingDirection, RestoreMethod, RestoreOutcome, SiteProfileSummary, SourcePosition,
+    ReaderSettings, ReadingDirection, RestoreMethod, RestoreOutcome, SiteProfileSummary, SourcePosition,
     Stage1Capability, Stage1CheckRecord, UpsertSourceInput, WorkStatus, WorkSummary,
 };
 use std::path::{Path, PathBuf};
@@ -37,6 +37,31 @@ pub fn get_bootstrap_state(adapter: State<'_, BackendAdapter>) -> Result<Bootstr
             &adapter.data_dir,
         )
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_reader_settings(
+    settings: ReaderSettings,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<BootstrapState, String> {
+    let store = adapter.store.lock().map_err(|e| e.to_string())?;
+    store.save_reader_settings(settings).map_err(|e| e.to_string())?;
+    store.get_bootstrap_state(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        adapter.portable,
+        &adapter.data_dir,
+    ).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_work_cover(
+    work_id: String,
+    cover_data_url: String,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<Vec<WorkSummary>, String> {
+    let store = adapter.store.lock().map_err(|e| e.to_string())?;
+    store.save_work_cover(&work_id, &cover_data_url).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

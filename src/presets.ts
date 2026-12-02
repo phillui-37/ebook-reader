@@ -12,8 +12,8 @@ import type {
   Stage1CheckRecord,
   WorkStatus,
   WorkSummary,
-} from "./types";
-import { STAGE1_CAPABILITIES, STAGE1_PLATFORMS, STAGE1_PROVIDERS } from "./types";
+} from "./types.ts";
+import { STAGE1_CAPABILITIES, STAGE1_PLATFORMS, STAGE1_PROVIDERS } from "./types.ts";
 export { STAGE1_CAPABILITIES, STAGE1_PLATFORMS, STAGE1_PROVIDERS };
 
 export interface SourcePreset {
@@ -156,6 +156,14 @@ export const PROVIDER_LABELS: Record<string, string> = {
   "custom-web": "自訂網站",
 };
 
+export const LANGUAGE_LABELS: Record<string, string> = {
+  ja: "日本語",
+  "zh-Hant": "繁體中文",
+  "zh-Hans": "简体中文",
+  en: "English",
+  ko: "한국어",
+};
+
 export const IDENTIFIER_QUALITY_LABELS: Record<string, string> = {
   isbn: "ISBN（已驗證）",
   "publisher-id": "出版識別碼",
@@ -174,7 +182,7 @@ export function inferProviderFromUrl(rawUrl: string): string {
   try {
     const host = new URL(rawUrl).hostname.toLowerCase();
     if (host.includes("amazon.co.jp")) return "kindle-jp";
-    if (host.includes("bilinovel")) return "bilinovel";
+    if (host.includes("bilinovel") || host.includes("linovelib")) return "bilinovel";
   } catch {
     // ignore malformed URL until submit
   }

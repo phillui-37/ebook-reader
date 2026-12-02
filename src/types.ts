@@ -1,6 +1,8 @@
 // Shared data types — mirrors docs/stage1-contract.md §2 exactly (JSON camelCase over Tauri IPC).
 
 export type WorkStatus = "unread" | "reading" | "read";
+export type ReaderFontFamily = "serif" | "sans";
+export interface ReaderSettings { fontSize: number; fontFamily: ReaderFontFamily }
 export type ReadingDirection = "auto" | "vertical-rl" | "horizontal-tb";
 export type SpreadMode = "paired" | "single" | "unknown";
 export type CheckStatus = "untested" | "pass" | "partial" | "fail";
@@ -73,6 +75,9 @@ export interface WorkSummary {
   editions: EditionSummary[];
   lastReadSourceId?: string | null;
   lastReadAt?: string | null;
+  seriesName?: string | null;
+  volumeNumber?: string | null;
+  coverDataUrl?: string | null;
 }
 
 export interface SiteProfileSummary {
@@ -99,6 +104,7 @@ export interface BootstrapState {
   works: WorkSummary[];
   profiles: SiteProfileSummary[];
   stage1Checks: Stage1CheckRecord[];
+  settings: ReaderSettings;
 }
 
 export interface ProbeResult {
@@ -125,6 +131,9 @@ export interface UpsertSourceInput {
   author: string;
   url: string;
   language?: string | null;
+  seriesName?: string | null;
+  volumeNumber?: string | null;
+  coverDataUrl?: string | null;
   fileHash?: string | null;
   fileSize?: number | null;
   editionLabel?: string | null;
@@ -147,6 +156,9 @@ export interface LocalFileInspection {
   title?: string | null;
   author?: string | null;
   language?: string | null;
+  seriesName?: string | null;
+  volumeNumber?: string | null;
+  coverDataUrl?: string | null;
   editionLabel?: string | null;
   identityKey?: string | null;
   identifierQuality: IdentifierQuality;
@@ -183,6 +195,9 @@ export interface EpubSpineItem {
   idref: string;
   href: string;
   title: string;
+  charCount: number;
+  isImageOnly: boolean;
+  spreadProperty?: string | null;
 }
 
 export interface EpubTocItem {
@@ -198,6 +213,7 @@ export interface EpubManifestPayload {
   detectedDirection?: ReadingDirection | null;
   spine: EpubSpineItem[];
   toc: EpubTocItem[];
+  totalChars: number;
 }
 
 export interface EpubChapterPayload {
@@ -207,6 +223,9 @@ export interface EpubChapterPayload {
   html: string;
   detectedDirection?: ReadingDirection | null;
   plainTextLen: number;
+  isImageOnly: boolean;
+  spreadProperty?: string | null;
+  charCount: number;
 }
 
 export interface TxtParagraph {

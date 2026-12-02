@@ -5,11 +5,13 @@ use std::path::Path;
 use encoding_rs::{BIG5, SHIFT_JIS};
 use lopdf::{dictionary, Document as PdfDocument, Object, Stream};
 use reader_core::local::{
-    inspect_local_file, load_epub_chapter, load_epub_manifest, load_txt_document, validate_isbn,
+    detect_language_from_text, extract_epub_cover, extract_series_and_volume, inspect_local_file,
+    load_epub_chapter, load_epub_manifest, load_txt_document, normalize_language_tag, validate_isbn,
 };
 use reader_core::{
     CandidateMatchKind, IdentifierQuality, PositionPrecision, ReaderStore, ReadingDirection,
-    SourcePosition, SourceRelation, SpreadMode, UpsertSourceInput, WorkStatus,
+    ReaderFontFamily, ReaderSettings, SourcePosition, SourceRelation, SpreadMode,
+    UpsertSourceInput, WorkStatus,
 };
 use rusqlite::Connection;
 use tempfile::tempdir;
@@ -62,11 +64,11 @@ fn build_test_epub(
   <manifest>
     <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
     <item id="style" href="styles/main.css" media-type="text/css"/>
-    <item id="img1" href="images/dot.png" media-type="image/png"/>
+    <item id="img1" href="images/dot.png" media-type="image/png" properties="cover-image"/>
     <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
   </manifest>
   <spine{ppd_attr}>
-    <itemref idref="ch1"/>
+    <itemref idref="ch1" properties="page-spread-left"/>
   </spine>
 </package>"#
     );
@@ -76,6 +78,7 @@ fn build_test_epub(
     zip.start_file("OEBPS/nav.xhtml", opts).unwrap();
     zip.write_all(
         r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
 <body>
   <nav epub:type="toc"><ol><li><a href="text/ch1.xhtml">第一章　登車</a></li></ol></nav>
@@ -99,15 +102,19 @@ fn build_test_epub(
     zip.start_file("OEBPS/images/dot.png", opts).unwrap();
     zip.write_all(&png_bytes).unwrap();
 
+    let chapter_content = if chapter_body_extra == "__image_only__" {
+        "<img src=\"../images/dot.png\" />".to_string()
+    } else {
+        format!(
+            "<p>fixture text fixture text fixture text</p><img src=\"../images/dot.png\" onload=\"alert(1)\"/><script>window.evil = true;</script>{chapter_body_extra}"
+        )
+    };
     let ch1 = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml">
 <head><title>第一章　登車</title></head>
 <body>
-  <p>海風在十一點過後變得安靜。</p>
-  <img src="../images/dot.png" onload="alert(1)" />
-  <script>window.evil = true;</script>
-  {chapter_body_extra}
+  {chapter_content}
 </body>
 </html>"#
     );
@@ -175,6 +182,105 @@ fn build_test_pdf(
     }
 
     doc.save(path).unwrap();
+}
+
+#[test]
+fn stage2_language_and_series_detection() {
+    assert_eq!(normalize_language_tag(" ja-JP ").as_deref(), Some("ja"));
+    assert_eq!(normalize_language_tag("zh_TW").as_deref(), Some("zh-Hant"));
+    assert_eq!(normalize_language_tag("zh-CN").as_deref(), Some("zh-Hans"));
+    assert_eq!(detect_language_from_text("これは日本語の文章です。ひらがなとカタカナを含みます。").as_deref(), Some("ja"));
+    assert_eq!(detect_language_from_text("繁體中文閱讀學習書籍門戶臺灣").as_deref(), Some("zh-Hant"));
+    assert_eq!(detect_language_from_text("简体中文阅读学习书籍门口台湾").as_deref(), Some("zh-Hans"));
+    assert_eq!(detect_language_from_text("This is a sample English paragraph for language detection.").as_deref(), Some("en"));
+
+    let (series, volume) = extract_series_and_volume(
+        "はにとらっ！～召喚勇者をハメるハニートラップ包囲網～（ブレイブ文庫）３",
+        None,
+        None,
+    );
+    assert_eq!(series.as_deref(), Some("はにとらっ！～召喚勇者をハメるハニートラップ包囲網～"));
+    assert_eq!(volume.as_deref(), Some("3"));
+    assert_eq!(extract_series_and_volume("Novel Vol. 2.5", None, None).1.as_deref(), Some("2.5"));
+    assert_eq!(extract_series_and_volume("Book 第12話", None, None).1.as_deref(), Some("12"));
+    assert_eq!(extract_series_and_volume("Title", Some("OPF Series"), Some("4")).0.as_deref(), Some("OPF Series"));
+}
+
+#[test]
+fn stage2_epub_toc_spine_weights_and_cover() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("cover.epub");
+    build_test_epub(&path, &[], None, "", "<p>豬ｷ鬚ｨ蝨ｨ蜊∽ｸ鮟樣℃蠕瑚ｮ雁ｾ怜ｮ蛾撩縲・/p><img src=\"../images/dot.png\" onload=\"alert(1)\"/><script>window.evil = true;</script>");
+
+    let manifest = load_epub_manifest(&path).unwrap();
+    assert_eq!(manifest.toc.len(), 1);
+    assert!(manifest.spine[0].char_count > 0);
+    assert!(!manifest.spine[0].is_image_only);
+    assert_eq!(manifest.spine[0].spread_property.as_deref(), Some("page-spread-left"));
+    assert_eq!(manifest.total_chars, manifest.spine[0].char_count);
+    let chapter = load_epub_chapter(&path, 0).unwrap();
+    assert_eq!(chapter.title, "第一章　登車");
+    assert_eq!(chapter.spread_property.as_deref(), Some("page-spread-left"));
+    assert_eq!(chapter.char_count, manifest.spine[0].char_count);
+    let (cover, mime) = extract_epub_cover(&path).unwrap();
+    assert_eq!(mime, "image/png");
+    assert!(!cover.is_empty());
+    assert!(inspect_local_file(&path).unwrap().cover_data_url.unwrap().starts_with("data:image/png;base64,"));
+}
+
+#[test]
+fn stage2_image_only_epub_chapter_is_marked() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("image-only.epub");
+    build_test_epub(&path, &[], None, "", "__image_only__");
+    let manifest = load_epub_manifest(&path).unwrap();
+    assert!(manifest.spine[0].is_image_only);
+    assert!(manifest.spine[0].char_count < 20);
+    assert!(load_epub_chapter(&path, 0).unwrap().is_image_only);
+}
+
+#[test]
+fn stage2_settings_and_cover_persist_across_reopen() {
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("settings.db");
+    let cover = "data:image/png;base64,iVBORw0KGgo=";
+    let work_id;
+    {
+        let mut store = ReaderStore::open(&db_path, None).unwrap();
+        let mut settings = ReaderSettings { font_size: 42, font_family: ReaderFontFamily::Sans };
+        settings.clamp();
+        assert_eq!(settings.font_size, 28);
+        store.save_reader_settings(ReaderSettings { font_size: 23, font_family: ReaderFontFamily::Sans }).unwrap();
+        let works = store.upsert_source_and_position(UpsertSourceInput {
+            source_id: None,
+            target_work_id: None,
+            relation: None,
+            provider_id: "local-txt".into(),
+            identity_key: String::new(),
+            title: "Stored work".into(),
+            author: String::new(),
+            url: "sample.txt".into(),
+            language: Some("en".into()),
+            file_hash: None,
+            file_size: None,
+            edition_label: None,
+            detected_direction: None,
+            direction_pref: None,
+            position: None,
+            series_name: Some("Stored series".into()),
+            volume_number: Some("2".into()),
+            cover_data_url: None,
+        }).unwrap();
+        work_id = works[0].work_id.clone();
+        let updated = store.save_work_cover(&work_id, cover).unwrap();
+        assert_eq!(updated[0].cover_data_url.as_deref(), Some(cover));
+        assert_eq!(updated[0].series_name.as_deref(), Some("Stored series"));
+        assert_eq!(updated[0].volume_number.as_deref(), Some("2"));
+    }
+    let store = ReaderStore::open(&db_path, None).unwrap();
+    assert_eq!(store.get_reader_settings().unwrap(), ReaderSettings { font_size: 23, font_family: ReaderFontFamily::Sans });
+    let work = store.get_work(&work_id).unwrap().unwrap();
+    assert_eq!(work.cover_data_url.as_deref(), Some(cover));
 }
 
 #[test]
@@ -343,6 +449,9 @@ fn test_stage1_migration_and_local_identity_workflows() {
             detected_direction: Some(ReadingDirection::VerticalRl),
             direction_pref: Some(ReadingDirection::VerticalRl),
             position: None,
+            series_name: None,
+            volume_number: None,
+            cover_data_url: None,
         })
         .unwrap();
     let epub_work = epub_works.iter().find(|w| w.title == "沿岸夜車").unwrap();
@@ -423,6 +532,9 @@ fn test_stage1_migration_and_local_identity_workflows() {
             detected_direction: Some(ReadingDirection::VerticalRl),
             direction_pref: Some(ReadingDirection::VerticalRl),
             position: None,
+            series_name: None,
+            volume_number: None,
+            cover_data_url: None,
         })
         .unwrap();
     let updated_epub_work = with_trans.iter().find(|w| w.work_id == epub_work.work_id).unwrap();
@@ -437,9 +549,10 @@ fn test_real_nextcloud_samples_if_env_set() {
         let insp = inspect_local_file(p).expect("inspect real epub failed");
         let manifest = load_epub_manifest(p).expect("load real epub manifest failed");
         assert!(!manifest.spine.is_empty(), "real epub spine is empty");
+        assert!(!manifest.toc.is_empty(), "real EPUB TOC is empty");
         let ch0 = load_epub_chapter(p, 0).expect("load real epub chapter 0 failed");
         println!(
-            "[REAL EPUB] file={} | title={:?} | author={:?} | key={:?} ({:?}) | dir={:?} | spine={} | ch0_len={}",
+            "[REAL EPUB] file={} | title={:?} | author={:?} | key={:?} ({:?}) | dir={:?} | spine={} | toc={} | series={:?} | volume={:?} | language={:?} | cover={} | ch0_len={}",
             insp.file_name,
             insp.title,
             insp.author,
@@ -447,6 +560,11 @@ fn test_real_nextcloud_samples_if_env_set() {
             insp.identifier_quality,
             insp.detected_direction,
             manifest.spine.len(),
+            manifest.toc.len(),
+            insp.series_name,
+            insp.volume_number,
+            insp.language,
+            insp.cover_data_url.is_some(),
             ch0.plain_text_len
         );
     }
