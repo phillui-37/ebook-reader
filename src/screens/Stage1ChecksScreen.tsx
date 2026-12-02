@@ -1,3 +1,4 @@
+import { spreadLabel } from "../stage4-helpers";
 import { createEffect, createMemo, createSignal, For, Show, useContext } from "solid-js";
 import type { CheckStatus, Stage1Capability } from "../ipc";
 import {
@@ -221,6 +222,17 @@ export function Stage1ChecksScreen() {
             </tbody>
           </table>
         </div>
+
+        <section class="panel">
+          <h2>站點版面與輔助定位驗收</h2>
+          <Show when={state.boot.spreadAcceptances.length} fallback={<p class="meta">暫無版面驗收記錄。</p>}>
+            <ul>
+              <For each={state.boot.spreadAcceptances}>
+                {(entry) => <li>{entry.providerId} · {entry.platform} · {spreadLabel(entry.mode)} · {entry.accepted ? "已接受" : "未接受"}</li>}
+              </For>
+            </ul>
+          </Show>
+        </section>
 
         <div class="heading">
           <h2>當前平台實測登錄 ({PLATFORM_LABELS[currentPlatform()]})</h2>

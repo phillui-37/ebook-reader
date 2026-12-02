@@ -106,11 +106,46 @@ export interface BootstrapState {
   dataDir: string;
   works: WorkSummary[];
   profiles: SiteProfileSummary[];
+  spreadAcceptances: ProviderSpreadAcceptance[];
   stage1Checks: Stage1CheckRecord[];
   settings: ReaderSettings;
 }
 
+export type ProviderObservationStatus = "ready" | "unmatchedUrl" | "missingFields" | "authRequired" | "positionUnavailable";
+
+export interface ProfileValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  profileId: string | null;
+  name: string | null;
+  hosts: string[];
+  pageIds: string[];
+}
+
+export interface ExportedSiteProfile {
+  profileId: string;
+  name: string;
+  version: number;
+  rawJson: string;
+  history: { version: number; savedAt: string }[];
+}
+
+export interface ProviderSpreadAcceptance {
+  providerId: string;
+  platform: string;
+  mode: SpreadMode;
+  accepted: boolean;
+  updatedAt: string;
+}
+
 export interface ProbeResult {
+  status: ProviderObservationStatus;
+  missingFields: string[];
+  diagnosticMessage?: string | null;
+  canPersistPosition: boolean;
+  locationTotal?: number | null;
+  progressPercent?: number | null;
   url: string;
   pageTitle: string;
   matchedPageId?: string | null; // e.g. "detail" | "catalog" | "chapter"
@@ -282,7 +317,9 @@ export interface LocalBookOpenResult extends RecoveryPreview {
 
 export interface RestoreOutcome {
   restored: boolean;
-  method: "first-line-dom" | "kindle-goto" | "url-only" | "manual-prompt";
+  verifiedSnippet?: boolean;
+  kindleLocation?: string | null;
+  method: "chapter-only" | "first-line-dom" | "kindle-goto" | "url-only" | "manual-prompt";
   targetUrl: string;
   detail: string;
 }
@@ -292,6 +329,7 @@ export interface OpenExternalReaderResult {
 }
 
 export interface ExternalReaderNavigatedPayload {
+  phase?: "started" | "finished" | "title";
   url: string;
   pageTitle?: string | null;
 }

@@ -28,6 +28,19 @@ mod desktop {
         pending: Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>,
     }
 
+    struct PendingRequest<'a> {
+        state: &'a ExternalWebviewState,
+        id: String,
+    }
+
+    impl Drop for PendingRequest<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut pending) = self.state.pending.lock() {
+                pending.remove(&self.id);
+            }
+        }
+    }
+
     impl ExternalWebviewState {
         pub fn new(profile_dir: PathBuf) -> Self {
             Self {
@@ -119,7 +132,8 @@ mod desktop {
                             "external-reader-navigated",
                             serde_json::json!({
                                 "url": payload.url().as_str(),
-                                "pageTitle": None::<String>
+                                "pageTitle": None::<String>,
+                                "phase": if matches!(payload.event(), PageLoadEvent::Started) { "started" } else { "finished" }
                             }),
                         );
                     }
@@ -136,13 +150,15 @@ mod desktop {
                         }
                     }
                 }
+                if title.starts_with("__YEAN_IPC__") { return; }
                 let live_url = webview.url().map(|u| u.to_string()).unwrap_or_default();
                 let _ = app_for_title.emit_to(
                     "main",
                     "external-reader-navigated",
                     serde_json::json!({
                         "url": live_url,
-                        "pageTitle": title
+                        "pageTitle": title,
+                        "phase": "title"
                     }),
                 );
             });
@@ -219,9 +235,10 @@ mod desktop {
             .map_err(|e| e.to_string())?
             .insert(request_id.clone(), sender);
 
+        let _pending_request = PendingRequest { state: &state, id: request_id.clone() };
         let req_id_json = serde_json::to_string(&request_id).map_err(|e| e.to_string())?;
         let wrapped = format!(
-            "(async()=>{{const __id={req_id_json};const __old=document.title;try{{const __v=await (\n{script}\n);document.title='__YEAN_IPC__'+__id+':'+JSON.stringify({{ok:true,data:__v}});}}catch(__e){{document.title='__YEAN_IPC__'+__id+':'+JSON.stringify({{ok:false,error:String(__e&&__e.message?__e.message:__e)}});}}setTimeout(()=>{{if(document.title.startsWith('__YEAN_IPC__'+__id+':'))document.title=__old;}},35);}})()"
+            "(async()=>{{const __id={req_id_json};const __previous=document.title;const __old=__previous.startsWith('__YEAN_IPC__')?window.__yean_original_title||'':__previous;window.__yean_original_title=__old;try{{const __v=await (\n{script}\n);document.title='__YEAN_IPC__'+__id+':'+JSON.stringify({{ok:true,data:__v}});}}catch(__e){{document.title='__YEAN_IPC__'+__id+':'+JSON.stringify({{ok:false,error:String(__e&&__e.message?__e.message:__e)}});}}setTimeout(()=>{{if(document.title.startsWith('__YEAN_IPC__'+__id+':'))document.title=__old;}},35);}})()"
         );
         webview.eval(&wrapped).map_err(|e| e.to_string())?;
 
@@ -229,9 +246,6 @@ mod desktop {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => return Err("External WebView IPC channel closed".into()),
             Err(_) => {
-                if let Ok(mut pending) = state.pending.lock() {
-                    pending.remove(&request_id);
-                }
                 return Err("Timed out waiting for external WebView script result".into());
             }
         };
@@ -367,7 +381,7 @@ mod mobile {
             timeout,
             state.0.run_mobile_plugin_async::<StringValueResponse>(
                 "evalJs",
-                serde_json::json!({"script": script}),
+                serde_json::json!({"script": script, "timeoutMs": timeout.as_millis() as u64 + 250}),
             ),
         )
         .await
@@ -414,4 +428,77 @@ pub async fn eval_js_with_result(
     timeout: Duration,
 ) -> Result<String, String> {
     mobile::eval_js_with_result(app, script, timeout).await
+}
+
+#[derive(serde::Deserialize)]
+struct PageSnapshot {
+    url: String,
+    html: String,
+}
+
+#[cfg(desktop)]
+async fn read_page_snapshot(app: &AppHandle) -> Result<PageSnapshot, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    // Native title-change events carry bounded payloads, so a full page needs multiple frames.
+    let key = format!("__yean_snapshot_{}", uuid::Uuid::new_v4().simple());
+    let begin = format!(
+        r#"(() => {{
+            const bytes = new TextEncoder().encode(document.documentElement.outerHTML);
+            window.{key} = bytes;
+            setTimeout(() => delete window.{key}, 30000);
+            return {{ url: location.href, size: bytes.length }};
+        }})()"#
+    );
+    #[derive(serde::Deserialize)]
+    struct SnapshotStart {
+        url: String,
+        size: usize,
+    }
+    let raw = eval_js_with_result(app, &begin, Duration::from_secs(4)).await?;
+    let start: SnapshotStart = serde_json::from_str(&raw)
+        .map_err(|_| "The WebView did not return the page snapshot header".to_string())?;
+    const CHUNK_BYTES: usize = 2400;
+    let html = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut html = Vec::new();
+        for offset in (0..start.size).step_by(CHUNK_BYTES) {
+            let end = offset.saturating_add(CHUNK_BYTES).min(start.size);
+            let script = format!(
+                r#"(() => {{
+                    const bytes = window.{key};
+                    if (!bytes) throw new Error("The external page changed");
+                    const part = btoa(String.fromCharCode(...bytes.subarray({offset}, {end})));
+                    if ({end} === bytes.length) delete window.{key};
+                    return part;
+                }})()"#
+            );
+            let raw = eval_js_with_result(app, &script, Duration::from_secs(4)).await?;
+            let part: String = serde_json::from_str(&raw)
+                .map_err(|_| "The WebView did not return a complete page snapshot".to_string())?;
+            let bytes = STANDARD.decode(part).map_err(|_| "Invalid page snapshot encoding")?;
+            if bytes.len() != end - offset {
+                return Err("The WebView returned an incomplete page snapshot".into());
+            }
+            html.extend(bytes);
+        }
+        String::from_utf8(html).map_err(|_| "Invalid page snapshot text".to_string())
+    }).await.map_err(|_| "Timed out reading the external page snapshot".to_string())??;
+    if current_url(app).await.as_deref() != Some(start.url.as_str()) {
+        return Err("The external page changed during the snapshot".into());
+    }
+    Ok(PageSnapshot { url: start.url, html })
+}
+
+#[cfg(target_os = "android")]
+async fn read_page_snapshot(app: &AppHandle) -> Result<PageSnapshot, String> {
+    let script = r#"(() => ({ url: location.href, html: document.documentElement.outerHTML }))()"#;
+    let raw = eval_js_with_result(app, script, Duration::from_secs(10)).await?;
+    serde_json::from_str(&raw)
+        .or_else(|_| serde_json::from_str::<String>(&raw).and_then(|inner| serde_json::from_str(&inner)))
+        .map_err(|_| "The external reader did not return a complete page snapshot".to_string())
+}
+
+pub async fn snapshot_html(app: &AppHandle) -> Result<(String, String), String> {
+    let snapshot = read_page_snapshot(app).await?;
+    Ok((snapshot.url, snapshot.html))
 }

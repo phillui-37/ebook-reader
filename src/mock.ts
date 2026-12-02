@@ -5,6 +5,7 @@
 import bilinovelProfile from "../site-profiles/bilinovel.json" with { type: "json" };
 import kindleProfile from "../site-profiles/kindle-jp.json" with { type: "json" };
 import { createMockStage3, mockRecoveryPreview } from "./mock-stage3.ts";
+import { validateProfileDraft } from "./stage4-helpers.ts";
 import type {
   DavBinding,
   BootstrapState,
@@ -58,6 +59,7 @@ const state: BootstrapState = {
     summarize(JSON.stringify(kindleProfile, null, 2)),
   ],
   stage1Checks: [],
+  spreadAcceptances: [],
   settings: { fontSize: 19, fontFamily: "serif" },
   works: [
     {
@@ -178,6 +180,7 @@ const state: BootstrapState = {
   ],
 };
 
+const profileHistory = new Map<string, { version: number; savedAt: string; rawJson: string }[]>();
 let currentUrl = "";
 const listeners = new Set<(p: ExternalReaderNavigatedPayload) => void>();
 
@@ -332,33 +335,69 @@ interface FieldRule {
 }
 interface PageRule {
   id: string;
+  support?: string;
   pattern?: string;
   fields?: Record<string, FieldRule>;
   conditions?: { selector: string; pattern: string; message?: string }[];
 }
 
 function evaluate(profileJson: string, url: string, html: string): ProbeResult {
-  const profile = JSON.parse(profileJson) as { id: string; hosts: string[]; pages?: PageRule[] };
+  const validation = validateProfileDraft(profileJson);
+  if (!validation.valid) throw new Error(validation.errors.join("\n"));
+  const profile = JSON.parse(profileJson) as { id: string; enabled?: boolean; hosts: string[]; pages?: PageRule[] };
   const u = new URL(url);
-  if (!profile.hosts?.includes(u.host)) throw new Error(`網域 ${u.host} 不在 hosts 內`);
+
   const doc = new DOMParser().parseFromString(html, "text/html");
   let captures: Record<string, string> = {};
-  const page = (profile.pages ?? []).find((p) => {
-    if (!p.pattern) return false;
+  const host = u.hostname.replace(/^www\./, "");
+  const supported = profile.enabled !== false && (profile.hosts.some((item) => item.trim().toLowerCase().replace(/^www\./, "") === host)
+    || (profile.id === "bilinovel" && host === "bilinovel.com"));
+  const page = supported ? (profile.pages ?? []).find((p) => {
+    if (!p.pattern || p.support === "unsupported") return false;
     const m = new RegExp(p.pattern).exec(url);
     if (m) captures = { ...(m.groups ?? {}) };
     return !!m;
-  });
+  }) : undefined;
   const base: ProbeResult = {
+    status: "positionUnavailable", missingFields: [], canPersistPosition: false,
     url,
     pageTitle: doc.title || "",
     matchedPageId: page?.id ?? null,
     position: samplePosition({ url, precision: "chapter-only" }),
   };
-  if (!page) return base;
+  if (/\/(login|signin|sign-in)(?:\/|$)/i.test(u.pathname)
+    || doc.querySelector("form#ap_signin_form, #challenge-form, #captcha-form, form[action*='/login']")) {
+    return { ...base, status: "authRequired", diagnosticMessage: "Sign-in or browser verification is required." };
+  }
+  if (supported && profile.id === "kindle-jp" && host === "read.amazon.co.jp") {
+    const asin = (u.searchParams.get("asin") ?? u.searchParams.get("ASIN")
+      ?? doc.querySelector("[data-asin]")?.getAttribute("data-asin") ?? "").toUpperCase();
+    const identity = /^[A-Z0-9]{10}$/.test(asin) ? "kindle-jp:" + asin : null;
+    const text = doc.body.textContent ?? "";
+    const match = /(?:Location|Loc\.?|位置(?:\s*No\.?)?)\s*(\d+)(?:\s*(?:of|\/|／)\s*(\d+))?/i.exec(text);
+    const percent = Number(/\b(\d{1,3})\s*%/.exec(text)?.[1]);
+    const mode = doc.querySelector("[data-spread]")?.getAttribute("data-spread");
+    const columns = doc.querySelectorAll(".kr-column, .kindleReader_page, .page-column").length;
+    const spreadMode = ["paired", "two-page", "2"].includes(mode ?? "") ? "paired"
+      : ["single", "one-page", "1"].includes(mode ?? "") ? "single"
+      : columns > 1 ? "paired" : columns === 1 ? "single" : "unknown";
+    const ready = !!identity && !!match?.[1];
+    return {
+      ...base, matchedPageId: "reader", identityKey: identity, workIdFromSite: identity ? asin : null,
+      title: doc.querySelector("#kindleReader_bookTitle, [data-testid='book-title']")?.textContent?.trim() || doc.title,
+      author: doc.querySelector("#kindleReader_bookAuthor, [data-testid='book-author']")?.textContent?.trim(),
+      status: ready ? "ready" : "positionUnavailable", canPersistPosition: ready,
+      locationTotal: match?.[2] ? Number(match[2]) : null, progressPercent: percent <= 100 ? percent : null,
+      position: samplePosition({ url, kindleLocation: match?.[1], spreadMode, precision: ready ? "kindle-location" : "chapter-only" }),
+    };
+  }
+  if (!page) return { ...base, status: "unmatchedUrl", diagnosticMessage: "No page rule matched the URL." };
   const vars: Record<string, string> = { scheme: u.protocol.replace(":", ""), host: u.host, path: u.pathname, ...captures };
   const out: Record<string, string> = {};
-  for (const [name, rule] of Object.entries(page.fields ?? {})) {
+  const missingFields: string[] = [];
+  const fields = Object.entries(page.fields ?? {}).sort(([, a], [, b]) =>
+    Number(a.method === "template") - Number(b.method === "template"));
+  for (const [name, rule] of fields) {
     let values: string[] = [];
     if (rule.method === "css" && rule.selector) {
       const nodes = rule.many ? Array.from(doc.querySelectorAll(rule.selector)) : [doc.querySelector(rule.selector)].filter(Boolean);
@@ -377,8 +416,8 @@ function evaluate(profileJson: string, url: string, html: string): ProbeResult {
       else if (t.transform === "resolveUrl") values = values.map((v) => new URL(v, url).href);
     }
     values = values.filter((v) => v !== "");
-    if (rule.required && values.length === 0) throw new Error(`找不到必要欄位「${name}」（${rule.selector ?? rule.method}）`);
-    if (values.length) out[name] = values.join("、");
+    if (rule.required && values.length === 0) missingFields.push(name);
+    if (values.length) vars[name] = out[name] = values.join("、");
   }
   let restrictedMessage: string | null = null;
   for (const c of page.conditions ?? []) {
@@ -386,8 +425,19 @@ function evaluate(profileJson: string, url: string, html: string): ProbeResult {
     if (new RegExp(c.pattern).test(text)) restrictedMessage = c.message ?? "受限頁面";
   }
   const workId = out.workId ?? out.productId ?? captures.workId ?? captures.productId ?? null;
+  if (page.id === "detail" || page.id === "chapter") {
+    if (!workId) missingFields.push("identityKey");
+    if (!out.title) missingFields.push("title");
+  }
+  const snippet = page.id === "chapter"
+    ? doc.querySelector("#acontent p, .chapter-content p, #nr1 p, article p")?.textContent?.trim() : null;
+  const chapterId = out.chapterId ?? captures.chapterId ?? null;
+  const status = restrictedMessage ? "authRequired" : missingFields.length ? "missingFields"
+    : snippet && chapterId ? "ready" : "positionUnavailable";
   return {
-    ...base,
+    ...base, status, canPersistPosition: status === "ready",
+    missingFields: status === "missingFields" ? [...new Set(missingFields)].sort() : [],
+    diagnosticMessage: restrictedMessage,
     restrictedMessage,
     workIdFromSite: workId,
     identityKey: workId ? (profile.id === "kindle-jp" ? `kindle-jp:${workId}` : `site:${profile.id}:${workId}`) : null,
@@ -395,55 +445,43 @@ function evaluate(profileJson: string, url: string, html: string): ProbeResult {
     author: out.author ?? null,
     position: samplePosition({
       url,
-      chapterId: out.chapterId ?? captures.chapterId ?? null,
+      chapterId,
+      paragraphIndex: snippet ? 0 : null,
+      charOffset: snippet ? 0 : null,
+      firstLineSnippet: snippet ? [...snippet].slice(0, 24).join("") : null,
+      spreadMode: snippet ? "single" : "unknown",
       chapterTitle: page.id === "chapter" ? out.title ?? null : null,
       precision: "chapter-only",
     }),
   };
 }
 
+function currentHtml() {
+  const url = new URL(currentUrl || "about:blank");
+  if (url.hostname === "read.amazon.co.jp") {
+    const spread = url.searchParams.get("spread") === "single" ? "single" : "paired";
+    return '<title>Kindle Cloud Reader</title><main data-spread="' + spread
+      + '"><h1 id="kindleReader_bookTitle">サンプル · Kindle 作品</h1>'
+      + (url.searchParams.has("noLocation") ? "" : "<footer>Location 1240 of 3800 ? 32%</footer>") + "</main>";
+  }
+  if (url.searchParams.has("missing")) return "<title>樣本</title>";
+  if (/\/novel\/\d+\/\d+\.html/.test(url.pathname)) {
+    return '<h1 id="atitle">第一章</h1><article id="acontent"><p>船靠岸時，來接她的只有一隻灰鳥。</p></article>';
+  }
+  if (/\/novel\/\d+\.html/.test(url.pathname)) {
+    return '<h1 class="book-title">Bilinovel 樣本</h1><span class="authorname">樣本作者</span>';
+  }
+  if (/\/(dp|gp\/product)\//.test(url.pathname)) return '<h1 id="productTitle">Kindle 樣本</h1>';
+  return "<title>外部頁面（模擬）</title>";
+}
+
 function probeCurrent(providerId: string): ProbeResult {
+  const profile = state.profiles.find((item) => item.id === providerId);
   const url = currentUrl || "about:blank";
-  if (providerId === "kindle-jp" && url.includes("read.amazon.co.jp")) {
-    const asin = /asin=([A-Z0-9]{10})/.exec(url)?.[1] ?? "B0SAMPLE01";
-    return {
-      url,
-      pageTitle: "Kindle Cloud Reader（模擬）",
-      matchedPageId: "reader",
-      identityKey: `kindle-jp:${asin}`,
-      workIdFromSite: asin,
-      title: "サンプル · Kindle 作品",
-      author: "サンプル著者",
-      position: samplePosition({ url, kindleLocation: String(1200 + Math.floor(Math.random() * 400)), precision: "kindle-location", spreadMode: "paired" }),
-    };
-  }
-  const chapter = /\/novel\/(\d+)\/(\d+)\.html/.exec(url);
-  const detail = /\/novel\/(\d+)/.exec(url);
-  if (providerId === "bilinovel" && detail) {
-    return {
-      url,
-      pageTitle: "Bilinovel（模擬）",
-      matchedPageId: chapter ? "chapter" : "detail",
-      identityKey: `site:bilinovel:${detail[1]}`,
-      workIdFromSite: detail[1],
-      title: `樣本 · Bilinovel 作品 ${detail[1]}`,
-      author: "樣本作者",
-      position: samplePosition({
-        url,
-        chapterId: chapter?.[2] ?? null,
-        chapterTitle: chapter ? "第一章" : null,
-        paragraphIndex: chapter ? 12 : null,
-        charOffset: chapter ? 0 : null,
-        firstLineSnippet: chapter ? "船靠岸時，來接她的只有一隻灰鳥。" : null,
-        precision: chapter ? "first-line" : "chapter-only",
-      }),
-    };
-  }
+  if (profile) return evaluate(profile.rawJson, url, currentHtml());
   return {
-    url,
-    pageTitle: "外部頁面（模擬）",
-    matchedPageId: null,
-    position: samplePosition({ url, precision: "chapter-only" }),
+    url, pageTitle: "外部頁面（模擬）", status: "unmatchedUrl",
+    missingFields: [], canPersistPosition: false, position: samplePosition({ url }),
   };
 }
 
@@ -452,13 +490,15 @@ function restore(sourceId: string): RestoreOutcome {
   if (!src) throw new Error(`找不到來源 ${sourceId}`);
   const pos = src.position;
   const targetUrl = pos?.url || src.url;
-  currentUrl = targetUrl;
-  emitNavigated(targetUrl, src.title);
+  if (currentUrl !== targetUrl) {
+    currentUrl = targetUrl;
+    emitNavigated(targetUrl, src.title);
+  }
   if (!pos) return { restored: false, method: "url-only", targetUrl, detail: "未有已存位置，只開啟來源網址。" };
   if (pos.kindleLocation) {
-    return { restored: false, method: "manual-prompt", targetUrl, detail: `Kindle 頁面未接受自動跳轉，請在 Kindle 選單手動前往 Location ${pos.kindleLocation}。` };
+    return { restored: false, method: "manual-prompt", targetUrl, kindleLocation: pos.kindleLocation, detail: `Kindle 頁面未接受自動跳轉，請在 Kindle 選單手動前往 Location ${pos.kindleLocation}。` };
   }
-  if (pos.firstLineSnippet) return { restored: true, method: "first-line-dom", targetUrl, detail: `已捲到首行「${pos.firstLineSnippet.slice(0, 16)}」。` };
+  if (pos.firstLineSnippet) return { restored: true, method: "first-line-dom", verifiedSnippet: true, targetUrl, detail: `已捲到首行「${pos.firstLineSnippet.slice(0, 16)}」。` };
   return { restored: true, method: "url-only", targetUrl, detail: "已開啟章節網址。" };
 }
 
@@ -507,8 +547,32 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
       if (work) work.coverDataUrl = args.coverDataUrl;
       return clone(state.works);
     }
+    case "validate_site_profile": return validateProfileDraft(args.profileJson);
+    case "export_site_profile": {
+      const profile = state.profiles.find((item) => item.id === args.profileId);
+      if (!profile) throw new Error("找不到網站規則");
+      const history = (profileHistory.get(profile.id) ?? []).map(({ version, savedAt }) => ({ version, savedAt }));
+      return { profileId: profile.id, name: profile.name, rawJson: profile.rawJson, version: history.length + 1, history };
+    }
+    case "test_live_site_profile":
+      if (!currentUrl) throw new Error("未開啟外部閱讀器");
+      return evaluate(args.profileJson, currentUrl, currentHtml());
+    case "set_provider_spread_acceptance": {
+      const { providerId, platform, mode, accepted } = args;
+      const remaining = state.spreadAcceptances.filter((entry) =>
+        entry.providerId !== providerId || entry.platform !== platform || entry.mode !== mode);
+      state.spreadAcceptances = [...remaining, { providerId, platform, mode, accepted, updatedAt: SAMPLE_TIME }];
+      return clone(state.spreadAcceptances);
+    }
     case "save_site_profile": {
+      const validation = validateProfileDraft(args.profileJson);
+      if (!validation.valid) throw new Error(validation.errors.join("\n"));
       const summary = summarize(args.profileJson);
+      const previous = state.profiles.find((item) => item.id === summary.id);
+      if (previous && previous.rawJson !== summary.rawJson) {
+        const history = profileHistory.get(summary.id) ?? [];
+        profileHistory.set(summary.id, [...history, { version: history.length + 1, savedAt: SAMPLE_TIME, rawJson: previous.rawJson }]);
+      }
       state.profiles = [...state.profiles.filter((p) => p.id !== summary.id), summary];
       return clone(summary);
     }
@@ -516,7 +580,7 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
       return evaluate(args.profileJson, args.url, args.html);
     case "open_external_reader":
       currentUrl = args.url;
-      setTimeout(() => emitNavigated(args.url, null), 200);
+      setTimeout(() => { if (currentUrl === args.url) emitNavigated(args.url, null); }, 200);
       return { activeUrl: args.url };
     case "set_external_reader_visible":
       console.debug("[mock] set_external_reader_visible", args);

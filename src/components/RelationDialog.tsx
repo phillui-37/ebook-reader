@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, For, Show, useContext } from "solid-js";
 import type { ReadingDirection, SourceRelation } from "../ipc";
 import { DIRECTION_LABELS, RELATION_LABELS } from "../presets";
+import { persistablePosition } from "../stage4-helpers";
 import { AppStoreContext } from "../state/appStore";
 import { ModalDialog } from "./ModalDialog";
 
@@ -31,7 +32,7 @@ export function RelationDialog() {
       setIdentityKey(p?.identityKey || (sess ? `${sess.providerId}:${sess.currentUrl}` : ""));
       setRelation("separate");
       setTargetWorkId(state.boot.works[0]?.workId ?? "");
-      setDirectionPref("vertical-rl");
+      setDirectionPref(sess?.directionPref ?? "vertical-rl");
       setTipOpen(false);
     },
   );
@@ -46,7 +47,7 @@ export function RelationDialog() {
         relation: relation(),
         targetWorkId: targetWorkId() || undefined,
         directionPref: directionPref(),
-        position: probe()?.position,
+        position: persistablePosition(probe()?.identityKey === identityKey().trim() ? probe() : null),
       });
     } catch (err) {
       alert(`儲存失敗：${err instanceof Error ? err.message : String(err)}`);

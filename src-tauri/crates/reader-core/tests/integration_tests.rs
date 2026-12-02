@@ -125,10 +125,9 @@ fn test_kindle_jp_rules_and_cloud_reader() {
       <body data-spread="paired">
         <div id="kindleReader_bookTitle">探偵はもう、死んでいる。</div>
         <div id="kindleReader_bookAuthor">二語十</div>
-        <div id="kindleReader_content">
-          <div class="kr-footer">
-            <span>位置No. 1420 / 4500 (31%)</span>
-          </div>
+        <div id="kindleReader_content"></div>
+        <div class="kr-footer">
+          <span>位置No. 1420 / 4500 (31%)</span>
         </div>
       </body>
     </html>

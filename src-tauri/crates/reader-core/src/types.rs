@@ -425,6 +425,8 @@ impl SourceRelation {
 pub enum RestoreMethod {
     #[serde(rename = "first-line-dom")]
     FirstLineDom,
+    #[serde(rename = "chapter-only")]
+    ChapterOnly,
     #[serde(rename = "kindle-goto")]
     KindleGoto,
     #[serde(rename = "url-only")]
@@ -436,6 +438,7 @@ pub enum RestoreMethod {
 impl RestoreMethod {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::ChapterOnly => "chapter-only",
             Self::FirstLineDom => "first-line-dom",
             Self::KindleGoto => "kindle-goto",
             Self::UrlOnly => "url-only",
@@ -568,11 +571,25 @@ pub struct BootstrapState {
     pub profiles: Vec<SiteProfileSummary>,
     #[serde(rename = "stage1Checks")]
     pub stage1_checks: Vec<Stage1CheckRecord>,
+    #[serde(default)]
+    pub spread_acceptances: Vec<ProviderSpreadAcceptance>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeResult {
+    #[serde(default)]
+    pub status: ProviderObservationStatus,
+    #[serde(default)]
+    pub missing_fields: Vec<String>,
+    #[serde(default)]
+    pub diagnostic_message: Option<String>,
+    #[serde(default)]
+    pub can_persist_position: bool,
+    #[serde(default)]
+    pub location_total: Option<u64>,
+    #[serde(default)]
+    pub progress_percent: Option<u8>,
     pub url: String,
     pub page_title: String,
     #[serde(default)]
@@ -633,6 +650,10 @@ pub struct RestoreOutcome {
     pub method: RestoreMethod,
     pub target_url: String,
     pub detail: String,
+    #[serde(default)]
+    pub verified_snippet: bool,
+    #[serde(default)]
+    pub kindle_location: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -853,4 +874,54 @@ pub struct LocalBookOpenResult {
     pub pdf_page_count: Option<u32>,
     #[serde(default)]
     pub detected_direction: Option<ReadingDirection>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderObservationStatus {
+    Ready,
+    UnmatchedUrl,
+    MissingFields,
+    AuthRequired,
+    #[default]
+    PositionUnavailable,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileValidationResult {
+    pub valid: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub profile_id: Option<String>,
+    pub name: Option<String>,
+    pub hosts: Vec<String>,
+    pub page_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteProfileVersionSummary {
+    pub version: i64,
+    pub saved_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedSiteProfile {
+    pub profile_id: String,
+    pub name: String,
+    pub version: i64,
+    pub raw_json: String,
+    pub history: Vec<SiteProfileVersionSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSpreadAcceptance {
+    pub provider_id: String,
+    pub platform: String,
+    pub mode: SpreadMode,
+    pub accepted: bool,
+    pub updated_at: String,
 }

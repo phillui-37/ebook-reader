@@ -123,7 +123,17 @@ pub(crate) fn web_url(raw: &str) -> Option<String> {
     }
     url.set_username("").ok()?;
     url.set_password(None).ok()?;
+    // The Cloud Reader book selector is portable. All other query data is local.
+    let asin = (url.host_str() == Some("read.amazon.co.jp")).then(|| {
+        url.query_pairs()
+            .find(|(key, _)| key.eq_ignore_ascii_case("asin"))
+            .map(|(_, value)| value.to_ascii_uppercase())
+            .filter(|value| value.len() == 10 && value.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    }).flatten();
     url.set_query(None);
+    if let Some(asin) = asin {
+        url.query_pairs_mut().append_pair("asin", &asin);
+    }
     url.set_fragment(None);
     Some(url.into())
 }

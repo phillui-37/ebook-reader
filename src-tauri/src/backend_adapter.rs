@@ -3,6 +3,7 @@ pub(crate) mod stage3;
 use crate::external_webview;
 use reader_core::{
     cache::BookCache, local, rules, scripts, BootstrapState, CandidateMatch, CheckStatus, EpubChapterPayload,
+    ExportedSiteProfile, ProfileValidationResult, ProviderSpreadAcceptance, SpreadMode,
     LocalBookOpenResult, LocalFormat, LocalInspectionResponse, ProbeResult, ReaderStore,
     ReaderSettings, ReadingDirection, RestoreMethod, RestoreOutcome, SiteProfileSummary, SourcePosition,
     Stage1Capability, Stage1CheckRecord, UpsertSourceInput, WorkStatus, WorkSummary,
@@ -84,6 +85,40 @@ pub fn save_site_profile(
 }
 
 #[tauri::command]
+pub fn validate_site_profile(profile_json: String) -> ProfileValidationResult {
+    rules::validate_site_profile(&profile_json)
+}
+
+#[tauri::command]
+pub fn export_site_profile(
+    profile_id: String,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<ExportedSiteProfile, String> {
+    let store = adapter.store.lock().map_err(|e| e.to_string())?;
+    store.export_site_profile(&profile_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn test_live_site_profile(
+    app: AppHandle,
+    profile_json: String,
+) -> Result<ProbeResult, String> {
+    rules::parse_site_profile(&profile_json).map_err(|e| e.to_string())?;
+    let (url, html) = external_webview::snapshot_html(&app).await?;
+    rules::evaluate_html(&profile_json, &url, &html).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_provider_spread_acceptance(
+    provider_id: String, platform: String, mode: SpreadMode, accepted: bool,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<Vec<ProviderSpreadAcceptance>, String> {
+    let store = adapter.store.lock().map_err(|e| e.to_string())?;
+    store.set_provider_spread_acceptance(&provider_id, &platform, mode, accepted)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn test_site_profile(
     profile_json: String,
     url: String,
@@ -138,7 +173,7 @@ pub async fn probe_external_page(
     };
     let script = scripts::build_probe_js(profile_json.as_deref(), &provider_id);
     let raw = external_webview::eval_js_with_result(&app, &script, Duration::from_secs(15)).await?;
-    scripts::parse_probe_result(&raw).map_err(|e| format!("{e} (raw: {raw})"))
+    scripts::parse_probe_result(&raw).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -177,7 +212,9 @@ pub async fn restore_external_position(
 
     let current_url = external_webview::current_url(&app).await;
     let url_changed = current_url.as_deref() != Some(target_url.as_str());
-    external_webview::open(&app, &source.provider_id, &target_url, 48.0).await?;
+    if url_changed {
+        external_webview::open(&app, &source.provider_id, &target_url, 48.0).await?;
+    }
 
     let Some(position) = source.position else {
         return Ok(RestoreOutcome {
@@ -185,16 +222,31 @@ pub async fn restore_external_position(
             method: RestoreMethod::UrlOnly,
             target_url,
             detail: "Opened source URL (no saved position yet).".into(),
+            verified_snippet: false,
+            kindle_location: None,
         });
     };
 
     if url_changed {
-        tokio::time::sleep(Duration::from_millis(900)).await;
+        let target = url::Url::parse(&target_url).map_err(|error| error.to_string())?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if external_webview::current_url(&app).await
+                .and_then(|url| url::Url::parse(&url).ok()).as_ref() == Some(&target)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        // A committed URL can precede the DOM for the new chapter.
+        tokio::time::sleep(Duration::from_millis(350)).await;
     }
 
     let script = scripts::build_restore_js(&source.provider_id, &position);
-    match external_webview::eval_js_with_result(&app, &script, Duration::from_secs(12)).await {
-        Ok(raw) => scripts::parse_restore_outcome(&raw).map_err(|e| format!("{e} (raw: {raw})")),
+    let result = external_webview::eval_js_with_result(&app, &script, Duration::from_secs(12))
+        .await.and_then(|raw| scripts::parse_restore_outcome(&raw).map_err(|e| e.to_string()));
+    match result {
+        Ok(outcome) => Ok(outcome),
         Err(err) => Ok(RestoreOutcome {
             restored: false,
             method: if position.kindle_location.is_some() {
@@ -203,7 +255,9 @@ pub async fn restore_external_position(
                 RestoreMethod::UrlOnly
             },
             target_url,
-            detail: format!("Opened URL; script restore timed out or was blocked: {err}"),
+            detail: format!("Opened URL; restore could not be verified: {err}"),
+            verified_snippet: false,
+            kindle_location: position.kindle_location,
         }),
     }
 }

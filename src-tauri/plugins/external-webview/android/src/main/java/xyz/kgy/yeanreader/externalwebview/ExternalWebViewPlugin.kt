@@ -3,10 +3,13 @@ package xyz.kgy.yeanreader.externalwebview
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -19,7 +22,6 @@ import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import org.json.JSONObject
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 @InvokeArg
 class OpenArgs {
@@ -36,22 +38,41 @@ class SetVisibleArgs {
 @InvokeArg
 class EvalJsArgs {
     var script: String = ""
+    var timeoutMs: Long = 10_250
 }
 
 @TauriPlugin
 class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
     private var webView: WebView? = null
     private var headerHeight = 48.0
-    private val pendingEval = ConcurrentHashMap<String, Invoke>()
+    private data class PendingEval(val invoke: Invoke, val timeout: Runnable)
+
+    // Serialize registration and every completion path on the main looper.
+    private val handler = Handler(Looper.getMainLooper())
+    private val pendingEvals = mutableMapOf<String, PendingEval>()
+
+    private fun takeEval(reqId: String): Invoke? {
+        val pending = pendingEvals.remove(reqId) ?: return null
+        handler.removeCallbacks(pending.timeout)
+        return pending.invoke
+    }
+
+    private fun rejectPendingEvals(reason: String) {
+        for (reqId in pendingEvals.keys.toList()) {
+            takeEval(reqId)?.reject(reason)
+        }
+    }
 
     private inner class YeanJsBridge {
         @JavascriptInterface
         fun postResult(reqId: String, ok: Boolean, payload: String) {
-            val inv = pendingEval.remove(reqId) ?: return
-            if (ok) {
-                inv.resolve(JSObject().apply { put("value", payload) })
-            } else {
-                inv.reject(payload)
+            handler.post {
+                val invoke = takeEval(reqId) ?: return@post
+                if (ok) {
+                    invoke.resolve(JSObject().apply { put("value", payload) })
+                } else {
+                    invoke.reject(payload)
+                }
             }
         }
     }
@@ -71,13 +92,40 @@ class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
         view.addJavascriptInterface(YeanJsBridge(), "__YeanAndroidBridge")
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
+        view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) = Unit
+
+            override fun onViewDetachedFromWindow(view: View) {
+                if (webView === view) rejectPendingEvals("External WebView detached")
+            }
+        })
         view.webChromeClient = WebChromeClient()
         view.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                if (webView !== view) return
+                rejectPendingEvals("External WebView navigated")
+                trigger("external-reader-navigated", JSObject().apply {
+                    put("url", url)
+                    put("phase", "started")
+                })
+            }
+
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                if (webView === view) {
+                    rejectPendingEvals("External WebView renderer exited")
+                    webView = null
+                }
+                (view.parent as? ViewGroup)?.removeView(view)
+                view.destroy()
+                return true
+            }
+
             override fun onPageFinished(view: WebView, url: String) {
                 CookieManager.getInstance().flush()
                 trigger("external-reader-navigated", JSObject().apply {
                     put("url", url)
                     put("pageTitle", view.title ?: JSONObject.NULL)
+                    put("phase", "finished")
                 })
             }
 
@@ -94,14 +142,16 @@ class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
 
     private fun attach(view: WebView) {
         val parent = activity.findViewById<FrameLayout>(android.R.id.content)
-        (view.parent as? ViewGroup)?.removeView(view)
-        parent.addView(
-            view,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            ).apply { topMargin = dpToPx(headerHeight) }
-        )
+        val params = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ).apply { topMargin = dpToPx(headerHeight) }
+        if (view.parent === parent) {
+            view.layoutParams = params
+        } else {
+            (view.parent as? ViewGroup)?.removeView(view)
+            parent.addView(view, params)
+        }
     }
 
     @Command
@@ -141,7 +191,7 @@ class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
                     attach(view)
                     view.visibility = View.VISIBLE
                 } else {
-                    view.visibility = View.GONE
+                    view.visibility = View.INVISIBLE
                 }
             }
             invoke.resolve(JSObject())
@@ -151,6 +201,7 @@ class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun close(invoke: Invoke) {
         activity.runOnUiThread {
+            rejectPendingEvals("External WebView closed")
             CookieManager.getInstance().flush()
             webView?.let { view ->
                 (view.parent as? ViewGroup)?.removeView(view)
@@ -167,11 +218,13 @@ class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(EvalJsArgs::class.java)
         activity.runOnUiThread {
             val view = webView
-            if (view == null) {
-                invoke.reject("External WebView is not open")
+            if (view == null || !view.isAttachedToWindow) {
+                invoke.reject("External WebView is not attached")
             } else {
                 val reqId = UUID.randomUUID().toString()
-                pendingEval[reqId] = invoke
+                val timeout = Runnable { takeEval(reqId)?.reject("Timed out waiting for Android WebView script result") }
+                pendingEvals[reqId] = PendingEval(invoke, timeout)
+                handler.postDelayed(timeout, args.timeoutMs)
                 val escapedId = JSONObject.quote(reqId)
                 val wrapped = """
                     (async () => {
@@ -185,7 +238,11 @@ class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
                       }
                     })();
                 """.trimIndent()
-                view.evaluateJavascript(wrapped, null)
+                try {
+                    view.evaluateJavascript(wrapped, null)
+                } catch (error: RuntimeException) {
+                    takeEval(reqId)?.reject(error.message ?: "Could not evaluate Android WebView script")
+                }
             }
         }
     }
