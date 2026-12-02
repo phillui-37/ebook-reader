@@ -9,6 +9,9 @@ use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use uuid::Uuid;
 
+mod stage3;
+pub use stage3::DavSourceBinding;
+
 use crate::error::CoreError;
 use crate::rules::parse_site_profile;
 use crate::types::{
@@ -112,12 +115,12 @@ pub fn resolve_data_dir(exe_path: &Path, fallback_app_data: &Path) -> (PathBuf, 
     (fallback_app_data.to_path_buf(), false)
 }
 
-fn now_utc_iso() -> String {
+pub(crate) fn now_utc_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 pub struct ReaderStore {
-    conn: Connection,
+    pub(crate) conn: Connection,
     data_dir: Option<PathBuf>,
 }
 
@@ -131,7 +134,7 @@ impl ReaderStore {
             }
         }
 
-        let conn = Connection::open(db_path)?;
+        let mut conn = Connection::open(db_path)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         conn.execute_batch(SCHEMA_SQL)?;
@@ -139,6 +142,7 @@ impl ReaderStore {
         ensure_column(&conn, "works", "series_name", "TEXT")?;
         ensure_column(&conn, "works", "volume_number", "TEXT")?;
         ensure_column(&conn, "works", "cover_path", "TEXT")?;
+        stage3::migrate(&mut conn)?;
 
         let data_dir = (db_path != Path::new(":memory:"))
             .then(|| db_path.parent().map(Path::to_path_buf))
@@ -428,7 +432,8 @@ impl ReaderStore {
             .conn
             .query_row(
                 "SELECT source_id, edition_id, work_id, provider_id, identity_key, title, author, url,
-                        language, file_hash, file_size, edition_label, detected_direction, direction_pref
+                        language, file_hash, file_size, edition_label, detected_direction, direction_pref,
+                        dav_account_id, dav_href, content_missing
                  FROM sources
                  WHERE source_id = ?1",
                 params![source_id],
@@ -448,6 +453,9 @@ impl ReaderStore {
                         row.get::<_, Option<String>>(11)?,
                         row.get::<_, Option<String>>(12)?,
                         row.get::<_, String>(13)?,
+                        row.get::<_, Option<String>>(14)?,
+                        row.get::<_, Option<String>>(15)?,
+                        row.get::<_, bool>(16)?,
                     ))
                 },
             )
@@ -468,6 +476,9 @@ impl ReaderStore {
             edition_label,
             detected_dir_str,
             dir_str,
+            dav_account_id,
+            dav_href,
+            content_missing,
         )) = row
         else {
             return Ok(None);
@@ -493,6 +504,9 @@ impl ReaderStore {
             edition_label,
             detected_direction,
             direction_pref: ReadingDirection::from_str(&dir_str)?,
+            dav_account_id,
+            dav_href,
+            content_missing,
             position,
         }))
     }
@@ -641,7 +655,8 @@ impl ReaderStore {
 
         let mut src_stmt = self.conn.prepare(
             "SELECT source_id, edition_id, work_id, provider_id, identity_key, title, author, url,
-                    language, file_hash, file_size, edition_label, detected_direction, direction_pref
+                    language, file_hash, file_size, edition_label, detected_direction, direction_pref,
+                    dav_account_id, dav_href, content_missing
              FROM sources
              ORDER BY created_at ASC, source_id ASC",
         )?;
@@ -661,6 +676,9 @@ impl ReaderStore {
                 row.get::<_, Option<String>>(11)?,
                 row.get::<_, Option<String>>(12)?,
                 row.get::<_, String>(13)?,
+                row.get::<_, Option<String>>(14)?,
+                row.get::<_, Option<String>>(15)?,
+                row.get::<_, bool>(16)?,
             ))
         })?;
 
@@ -681,6 +699,9 @@ impl ReaderStore {
                 edition_label,
                 detected_dir_str,
                 dir_str,
+                dav_account_id,
+                dav_href,
+                content_missing,
             ) = row?;
             let position = positions_by_source.remove(&source_id);
             let detected_direction = detected_dir_str
@@ -705,6 +726,9 @@ impl ReaderStore {
                     edition_label,
                     detected_direction,
                     direction_pref: ReadingDirection::from_str(&dir_str)?,
+                    dav_account_id,
+                    dav_href,
+                    content_missing,
                     position,
                 });
         }
@@ -881,7 +905,8 @@ impl ReaderStore {
                          SET edition_id = ?1, work_id = ?2, provider_id = ?3, identity_key = ?4,
                              title = ?5, author = ?6, url = ?7, language = ?8,
                              file_hash = ?9, file_size = ?10, edition_label = ?11, detected_direction = ?12,
-                             direction_pref = ?13, updated_at = ?14
+                             direction_pref = ?13, updated_at = ?14,
+                             content_missing = CASE WHEN ?7 <> '' THEN 0 ELSE content_missing END
                          WHERE source_id = ?15",
                         params![
                             dest_edition_id,
@@ -915,7 +940,8 @@ impl ReaderStore {
                          SET provider_id = ?1, identity_key = ?2, title = ?3, author = ?4,
                              url = ?5, language = ?6,
                              file_hash = ?7, file_size = ?8, edition_label = ?9, detected_direction = ?10,
-                             direction_pref = ?11, updated_at = ?12
+                             direction_pref = ?11, updated_at = ?12,
+                             content_missing = CASE WHEN ?5 <> '' THEN 0 ELSE content_missing END
                          WHERE source_id = ?13",
                         params![
                             input.provider_id,
@@ -1208,7 +1234,8 @@ impl ReaderStore {
         let final_detected = detected_direction.or(existing.detected_direction);
         self.conn.execute(
             "UPDATE sources
-             SET url = ?1, file_hash = ?2, file_size = ?3, detected_direction = ?4, updated_at = ?5
+             SET url = ?1, file_hash = ?2, file_size = ?3, detected_direction = ?4, updated_at = ?5,
+                 content_missing = 0
              WHERE source_id = ?6",
             params![
                 new_path,
@@ -1438,7 +1465,7 @@ fn normalize_match_text(raw: &str) -> String {
         .collect()
 }
 
-fn upsert_position_tx(
+pub(crate) fn upsert_position_tx(
     tx: &Transaction<'_>,
     source_id: &str,
     work_id: &str,
@@ -1775,6 +1802,10 @@ fn cleanup_work_and_edition_tx(
             "DELETE FROM editions WHERE edition_id = ?1",
             params![edition_id],
         )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO deleted_entities VALUES ('edition', ?1, ?2)",
+            params![edition_id, now],
+        )?;
     }
 
     let work_sources: i64 = tx.query_row(
@@ -1784,6 +1815,10 @@ fn cleanup_work_and_edition_tx(
     )?;
     if work_sources == 0 {
         tx.execute("DELETE FROM works WHERE work_id = ?1", params![work_id])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO deleted_entities VALUES ('work', ?1, ?2)",
+            params![work_id, now],
+        )?;
     } else {
         recompute_work_last_read_tx(tx, work_id, None, now)?;
     }

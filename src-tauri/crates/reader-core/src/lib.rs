@@ -1,9 +1,12 @@
+pub mod cache;
 pub mod error;
 pub mod local;
 pub mod rules;
 pub mod scripts;
 pub mod store;
+pub mod sync;
 pub mod types;
+pub mod webdav;
 
 pub use error::CoreError;
 pub use store::{resolve_data_dir, ReaderStore};
@@ -16,3 +19,4 @@ pub use types::{
     Stage1Capability, Stage1CheckRecord, TxtDocumentPayload, TxtParagraph, TxtSectionPayload,
     UpsertSourceInput, WorkStatus, WorkSummary,
 };
+pub use types::{DavAccountInput, DavAccountPublic, DavConnectionStatus, DavDownloadMeta, DavEntry, DavPreset};

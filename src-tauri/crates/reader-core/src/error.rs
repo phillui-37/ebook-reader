@@ -66,4 +66,69 @@ pub enum CoreError {
 
     #[error("Local document parse error ({format}): {detail}")]
     LocalParse { format: &'static str, detail: String },
+
+    #[error("WebDAV network request failed")]
+    Network,
+    #[error("WebDAV credentials are required or were rejected")]
+    AuthRequired,
+    #[error("Remote resource changed")]
+    PreconditionFailed,
+    #[error("A strong ETag is required")]
+    WeakValidator,
+    #[error("Book digest does not match")]
+    IntegrityMismatch,
+    #[error("Transfer ended before the complete resource was received")]
+    IncompleteTransfer,
+    #[error("Conflict revision no longer matches")]
+    ConflictRevisionMismatch,
+    #[error("Progress sync is offline")]
+    Offline,
+    #[error("Another progress sync is using this database")]
+    SyncInProgress,
+    #[error("Invalid WebDAV configuration or resource path")]
+    InvalidDavPath,
+    #[error("WebDAV credentials require HTTPS outside loopback")]
+    InsecureTransport,
+    #[error("Invalid DAV multistatus response")]
+    InvalidDavResponse,
+    #[error("Unexpected WebDAV HTTP status {0}")]
+    DavStatus(u16),
+    #[error("Invalid progress snapshot")]
+    InvalidSnapshot,
+}
+
+impl CoreError {
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "io",
+            Self::Sqlite(_) => "sqlite",
+            Self::Json(_) => "json",
+            Self::InvalidUrl { .. } => "invalidUrl",
+            Self::InvalidRegex { .. } => "invalidRegex",
+            Self::InvalidSelector { .. } => "invalidSelector",
+            Self::InvalidProfile(_) => "invalidProfile",
+            Self::HostMismatch { .. } => "hostMismatch",
+            Self::NoMatchingPage { .. } => "noMatchingPage",
+            Self::UnsupportedPage { .. } => "unsupportedPage",
+            Self::MissingRequiredField { .. } => "missingRequiredField",
+            Self::NotFound(_) => "notFound",
+            Self::InvalidEnumValue { .. } => "invalidEnumValue",
+            Self::UnsupportedFormat { .. } => "unsupportedFormat",
+            Self::LocalParse { .. } => "localParse",
+            Self::Network => "network",
+            Self::AuthRequired => "authRequired",
+            Self::PreconditionFailed => "preconditionFailed",
+            Self::WeakValidator => "weakValidator",
+            Self::IntegrityMismatch => "integrityMismatch",
+            Self::IncompleteTransfer => "incompleteTransfer",
+            Self::ConflictRevisionMismatch => "conflictRevisionMismatch",
+            Self::Offline => "offline",
+            Self::SyncInProgress => "syncInProgress",
+            Self::InvalidDavPath => "invalidDavPath",
+            Self::InsecureTransport => "insecureTransport",
+            Self::InvalidDavResponse => "invalidDavResponse",
+            Self::DavStatus(_) => "davStatus",
+            Self::InvalidSnapshot => "invalidSnapshot",
+        }
+    }
 }
