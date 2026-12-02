@@ -1,8 +1,8 @@
 # 頁岸閱讀器 (Yean Reader)
 
-跨平台電子書與網站閱讀器（Tauri 2 + Rust + TypeScript/CSS + SQLite），採用非 Material 侘寂（Wabi-sabi）書刊排印與離線內嵌 Noto Sans / Noto Serif 字型。
+跨平台電子書與網站閱讀器（Tauri 2 + Rust + Solid 2.0 / TypeScript / CSS + SQLite），採用非 Material 侘寂（Wabi-sabi）書刊排印與離線內嵌 Noto Sans / Noto Serif 字型。
 
-目前進度：**Stage 1（外部站點與 Kindle JP WebView 可行性驗證殼）**。完整規格、路線圖與驗收條件見 [reader-plan.md](reader-plan.md)，Stage 1 模組與 IPC 契約見 [docs/stage1-contract.md](docs/stage1-contract.md)。
+目前進度：**Stage 2（本機 EPUB / PDF / TXT 閱讀、直排雙頁、首行續讀與 Solid 2.0 UI 殼）**。完整規格、路線圖與驗收條件見 [reader-plan.md](reader-plan.md)，Stage 1 模組與 IPC 契約見 [docs/stage1-contract.md](docs/stage1-contract.md)。
 
 ## 快速啟動（Stage 1）
 
@@ -17,12 +17,12 @@
 ### 開發與單元測試
 
 ```bash
-# 安裝前端依賴並建置離線字型與介面資源
+# 安裝前端依賴並執行 Solid 2.0 lint、型別檢查、前後端測試與離線建置
 npm install
-npm run build
+npm run ci:check
 
-# 執行核心規則引擎與 SQLite 儲存單元測試
-cargo test --manifest-path src-tauri/crates/reader-core/Cargo.toml
+# 單獨執行 Solid 2.0 嚴格 lint（禁止所有 Solid 1.9 語法／API）
+npm run lint
 
 # 建置桌面執行檔（Release）
 cargo build --release --manifest-path src-tauri/Cargo.toml

@@ -8,9 +8,10 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "lint": "oxlint src vite.config.ts && node scripts/check-solid2-config.mjs",
     "test:frontend": "node --test src/__tests__/*.test.ts",
     "test:rust": "cargo test --manifest-path src-tauri/crates/reader-core/Cargo.toml --offline",
-    "ci:check": "npm run typecheck && npm run test:frontend && npm run build && npm run test:rust",
+    "ci:check": "npm run lint && npm run typecheck && npm run test:frontend && npm run build && npm run test:rust",
     "tauri": "tauri",
     "package:win-portable": "node scripts/package-win-portable.mjs",
     "package:android-apk": "node scripts/build-android-apk.mjs"
@@ -20,11 +21,15 @@
     "@fontsource/noto-sans-tc": "^5.3.1",
     "@fontsource/noto-serif-jp": "^5.3.1",
     "@fontsource/noto-serif-tc": "^5.3.1",
+    "@solidjs/web": "^2.0.4",
     "@tauri-apps/api": "^2.12.5",
-    "pdfjs-dist": "^6.5.438"
+    "pdfjs-dist": "^6.5.438",
+    "solid-js": "^2.0.4"
   },
   "devDependencies": {
+    "@solidjs/vite-plugin": "^3.0.1",
     "@tauri-apps/cli": "^2.12.6",
+    "oxlint": "^1.96.0",
     "typescript": "^7.0.2",
     "vite": "^8.3.8"
   }
