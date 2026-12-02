@@ -1,0 +1,13 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript"],
+  "jsPlugins": ["./scripts/oxlint-solid2-plugin.mjs"],
+  "ignorePatterns": ["dist/**", "src-tauri/**", "artifacts/**", "node_modules/**", ".reader-history/**"],
+  "rules": {
+    "solid2/no-v1-imports": "error",
+    "solid2/no-v1-jsx": "error",
+    "solid2/no-v1-effect": "error",
+    "solid2/no-v1-store-setter": "error",
+    "solid2/no-props-destructure": "error"
+  }
+}

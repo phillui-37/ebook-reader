@@ -5,8 +5,46 @@ declare module "node:test" {
 declare module "node:assert/strict" {
   const assert: {
     equal<T>(actual: T, expected: T, message?: string): void;
+    notEqual<T>(actual: T, expected: T, message?: string): void;
     deepEqual<T>(actual: T, expected: T, message?: string): void;
+    match(value: string, regExp: RegExp, message?: string): void;
     ok(value: unknown, message?: string): void;
   };
   export default assert;
 }
+
+declare module "node:fs" {
+  const fs: {
+    mkdtempSync(prefix: string): string;
+    writeFileSync(file: string, data: string, encoding: string): void;
+    rmSync(target: string, options?: { recursive?: boolean; force?: boolean }): void;
+  };
+  export default fs;
+}
+
+declare module "node:os" {
+  const os: {
+    tmpdir(): string;
+  };
+  export default os;
+}
+
+declare module "node:path" {
+  const path: {
+    join(...paths: string[]): string;
+  };
+  export default path;
+}
+
+declare module "node:child_process" {
+  export function spawnSync(
+    command: string,
+    args: string[],
+    options?: { cwd?: string; encoding?: string },
+  ): { status: number | null; stdout: string | null; stderr: string | null };
+}
+
+declare const process: {
+  platform: string;
+  cwd(): string;
+};

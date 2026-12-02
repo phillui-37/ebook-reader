@@ -172,12 +172,6 @@ export const IDENTIFIER_QUALITY_LABELS: Record<string, string> = {
   none: "缺少可信識別碼",
 };
 
-export function esc(value: unknown): string {
-  return String(value ?? "").replace(/[&<>"']/g, (ch) =>
-    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!,
-  );
-}
-
 export function inferProviderFromUrl(rawUrl: string): string {
   try {
     const host = new URL(rawUrl).hostname.toLowerCase();

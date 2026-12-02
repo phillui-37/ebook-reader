@@ -1,9 +1,11 @@
 import { defineConfig } from "vite";
+import solidPlugin from "@solidjs/vite-plugin";
 
 const host = process.env.TAURI_DEV_HOST;
 
 // Tauri 2 conventions: fixed dev port 1420, relative asset paths, no screen clearing.
 export default defineConfig({
+  plugins: [solidPlugin()],
   clearScreen: false,
   base: "./",
   server: {
