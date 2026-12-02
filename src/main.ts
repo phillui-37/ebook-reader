@@ -30,6 +30,7 @@ import {
   findCheck,
   formatPositionSummary,
   inferProviderFromUrl,
+  LANGUAGE_LABELS,
   normalizeStage1Platform,
   normalizeUrlInput,
   pickHeroEntry,
@@ -46,6 +47,7 @@ import {
 } from "./presets";
 import { startLocalImportFlow } from "./local-import";
 import { LocalReaderController } from "./local-reader";
+import { groupWorksBySeries } from "./pagination";
 
 type Screen = "library" | "sources" | "stage1-checks" | "external-reader" | "local-reader";
 
@@ -69,6 +71,7 @@ let state: BootstrapState = {
   works: [],
   profiles: [],
   stage1Checks: [],
+  settings: { fontSize: 19, fontFamily: "serif" },
 };
 
 let currentScreen: Screen = "library";
@@ -165,6 +168,8 @@ async function openLocalReaderForSource(source: SourceRecord) {
       void switchScreen("library");
     },
     onNotice: (msg) => setNotice(msg),
+    settings: state.settings,
+    onSettingsUpdated: (settings) => { state.settings = settings; },
   });
   await localReader.mount(source);
 }
@@ -343,7 +348,11 @@ function openRelationDialog(probe?: ProbeResult | null) {
         </label>
       </div>
       <div class="overlay-section">
-        <label>與既有作品關係
+        <label>
+          <span class="label-with-tip">
+            <span>與既有作品關係</span>
+            <button type="button" class="info-tip-btn" id="btn-rel-tip" aria-expanded="false" aria-controls="rel-tip-panel" title="查看入庫關係說明">?</button>
+          </span>
           <select id="rel-type">
             <option value="separate">${RELATION_LABELS["separate"]}</option>
             ${state.works.length > 0 ? `
@@ -352,6 +361,13 @@ function openRelationDialog(probe?: ProbeResult | null) {
             ` : ""}
           </select>
         </label>
+        <div class="info-tip-panel" id="rel-tip-panel" hidden>
+          <ul>
+            <li><strong>獨立成書 · separate</strong>：在書架建立一部獨立作品。</li>
+            <li><strong>同一版本，另加來源 · same-edition</strong>：與既有作品是同一版本（例如同時有網頁與本機 EPUB），合併在同一版本下各自保存進度。</li>
+            <li><strong>同一作品，另一譯本／版本 · translation</strong>：同一部作品的不同語言或譯本，在同一作品卡片下分列版本。</li>
+          </ul>
+        </div>
         ${state.works.length > 0 ? `
           <label id="lbl-target-work" style="display:none;">選擇對應作品
             <select id="rel-target-work">${workOptions}</select>
@@ -374,6 +390,15 @@ function openRelationDialog(probe?: ProbeResult | null) {
 
   const selRel = dlgRelation.querySelector("#rel-type") as HTMLSelectElement;
   const lblTarget = dlgRelation.querySelector("#lbl-target-work") as HTMLElement | null;
+  const btnRelTip = dlgRelation.querySelector("#btn-rel-tip") as HTMLButtonElement | null;
+  const relTipPanel = dlgRelation.querySelector("#rel-tip-panel") as HTMLElement | null;
+  btnRelTip?.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (!relTipPanel) return;
+    const nextHidden = !relTipPanel.hidden;
+    relTipPanel.hidden = nextHidden;
+    btnRelTip.setAttribute("aria-expanded", String(!nextHidden));
+  });
   selRel.addEventListener("change", () => {
     if (lblTarget) {
       lblTarget.style.display = selRel.value === "separate" ? "none" : "grid";
@@ -640,51 +665,74 @@ function renderLibrary(): string {
   const hero = pickHeroEntry(state.works);
   const worksHtml = state.works.length === 0
     ? `<div class="empty"><p>書架上尚無任何作品。前往「開啟／加入網站與 Kindle」探索並閱讀。</p></div>`
-    : state.works.map((work) => {
-        const totalSources = work.editions.reduce((acc, e) => acc + e.sources.length, 0);
-        return `
-          <article class="work" data-work-id="${esc(work.workId)}">
-            <div class="work-head">
-              <div>
-                <h3 class="serif">${esc(work.title)} <small class="meta">· ${esc(work.author || "佚名")} (${work.editions.length} 版本 / ${totalSources} 來源)</small></h3>
-              </div>
-              <label class="work-status">狀態
-                <select class="sel-work-status" data-work-id="${esc(work.workId)}">
-                  ${(["unread", "reading", "read"] as WorkStatus[]).map((st) => `
-                    <option value="${st}" ${work.status === st ? "selected" : ""}>${WORK_STATUS_LABELS[st]}</option>
-                  `).join("")}
-                </select>
-              </label>
+    : groupWorksBySeries(state.works).map((group) => group.seriesName
+      ? `<section class="series-group"><header class="series-group-head"><h3 class="serif">${esc(group.seriesName)}</h3><span class="badge accent">系列 · ${group.works.length} 冊</span></header>${group.works.map((work) => renderWorkCard(work, true)).join("")}</section>`
+      : renderWorkCard(group.works[0]!, false)).join("");
+
+  function renderWorkCard(work: WorkSummary, inSeriesGroup: boolean): string {
+    const totalSources = work.editions.reduce((acc, e) => acc + e.sources.length, 0);
+    const thumbHtml = work.coverDataUrl
+      ? `<img class="work-thumb" src="${esc(work.coverDataUrl)}" alt="${esc(work.title)}" />`
+      : `<div class="work-thumb placeholder" aria-hidden="true">${esc(Array.from(work.title).slice(0, 6).join(""))}</div>`;
+    const metaBadges: string[] = [];
+    if (work.seriesName && !inSeriesGroup) {
+      metaBadges.push(`<span class="badge">系列：${esc(work.seriesName)}</span>`);
+    }
+    if (work.volumeNumber) {
+      metaBadges.push(`<span class="badge accent">第 ${esc(work.volumeNumber)} 冊</span>`);
+    }
+
+    return `
+      <article class="work" data-work-id="${esc(work.workId)}">
+        <div class="work-head">
+          <div class="work-title-row">
+            ${thumbHtml}
+            <div>
+              <h3 class="serif">${esc(work.title)} <small class="meta">· ${esc(work.author || "佚名")} (${work.editions.length} 版本 / ${totalSources} 來源)</small></h3>
+              ${metaBadges.length > 0 ? `<div class="row-actions" style="margin-top: 4px;">${metaBadges.join("")}</div>` : ""}
             </div>
-            ${work.editions.map((edition) => `
-              <div class="edition">${esc(edition.label || "原版")}</div>
-              ${edition.sources.map((source) => {
-                const dir = effectiveDirection(source);
-                const posSummary = formatPositionSummary(source.position);
-                return `
-                  <div class="source">
-                    <span class="tag">${esc(PROVIDER_LABELS[source.providerId] || source.providerId)}</span>
-                    <div class="item">
-                      <strong>${esc(source.title)}</strong>
-                      <div class="pos">
-                        <span class="badge accent">${esc(DIRECTION_LABELS[dir].split(" · ")[0])}</span>
-                        <span>${esc(posSummary)}</span>
-                        ${source.position?.updatedAt ? `<span class="meta">${new Date(source.position.updatedAt).toLocaleTimeString()}</span>` : ""}
-                      </div>
-                    </div>
-                    <div class="row-actions">
-                      <button type="button" class="btn primary btn-open-source" data-source-id="${esc(source.sourceId)}">打開</button>
-                      ${totalSources > 1 ? `
-                        <button type="button" class="btn quiet btn-detach-source" data-source-id="${esc(source.sourceId)}" title="將此來源從作品獨立拆分">獨立成書</button>
-                      ` : ""}
-                    </div>
+          </div>
+          <label class="work-status">狀態
+            <select class="sel-work-status" data-work-id="${esc(work.workId)}">
+              ${(["unread", "reading", "read"] as WorkStatus[]).map((st) => `
+                <option value="${st}" ${work.status === st ? "selected" : ""}>${WORK_STATUS_LABELS[st]}</option>
+              `).join("")}
+            </select>
+          </label>
+        </div>
+        ${work.editions.map((edition) => `
+          <div class="edition">${esc(edition.label || "原版")}</div>
+          ${edition.sources.map((source) => {
+            const dir = effectiveDirection(source);
+            const posSummary = formatPositionSummary(source.position);
+            const langLabel = source.language
+              ? (LANGUAGE_LABELS[source.language] || source.language)
+              : "";
+            return `
+              <div class="source">
+                <span class="tag">${esc(PROVIDER_LABELS[source.providerId] || source.providerId)}</span>
+                <div class="item">
+                  <strong>${esc(source.title)}</strong>
+                  <div class="pos">
+                    <span class="badge accent">${esc(DIRECTION_LABELS[dir].split(" · ")[0])}</span>
+                    ${langLabel ? `<span class="badge">${esc(langLabel)}</span>` : ""}
+                    <span>${esc(posSummary)}</span>
+                    ${source.position?.updatedAt ? `<span class="meta">${new Date(source.position.updatedAt).toLocaleTimeString()}</span>` : ""}
                   </div>
-                `;
-              }).join("")}
-            `).join("")}
-          </article>
-        `;
-      }).join("");
+                </div>
+                <div class="row-actions">
+                  <button type="button" class="btn primary btn-open-source" data-source-id="${esc(source.sourceId)}">打開</button>
+                  ${totalSources > 1 ? `
+                    <button type="button" class="btn quiet btn-detach-source" data-source-id="${esc(source.sourceId)}" title="將此來源從作品獨立拆分">獨立成書</button>
+                  ` : ""}
+                </div>
+              </div>
+            `;
+          }).join("")}
+        `).join("")}
+      </article>
+    `;
+  }
 
   return `
     <div class="heading">
@@ -697,9 +745,13 @@ function renderLibrary(): string {
 
     ${hero ? `
       <section class="hero">
-        <div class="cover" aria-hidden="true">${esc(hero.work.title)}</div>
+        ${
+          hero.work.coverDataUrl
+            ? `<div class="cover has-img"><img class="cover-img" src="${esc(hero.work.coverDataUrl)}" alt="${esc(hero.work.title)}" /></div>`
+            : `<div class="cover" aria-hidden="true">${esc(hero.work.title)}</div>`
+        }
         <div>
-          <small class="meta">上次閱讀 · ${esc(hero.source.providerId)}</small>
+          <small class="meta">上次閱讀 · ${esc(PROVIDER_LABELS[hero.source.providerId] || hero.source.providerId)}${hero.work.volumeNumber ? ` · 第 ${esc(hero.work.volumeNumber)} 冊` : ""}</small>
           <h2 class="serif">${esc(hero.work.title)}</h2>
           <p class="meta">${esc(hero.source.author || "佚名")} · ${esc(formatPositionSummary(hero.source.position))}</p>
           <div class="row-actions">

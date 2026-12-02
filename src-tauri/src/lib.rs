@@ -98,6 +98,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             backend_adapter::get_bootstrap_state,
+            backend_adapter::save_reader_settings,
+            backend_adapter::save_work_cover,
             backend_adapter::save_site_profile,
             backend_adapter::test_site_profile,
             backend_adapter::open_external_reader,

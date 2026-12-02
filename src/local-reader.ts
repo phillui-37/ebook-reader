@@ -12,13 +12,16 @@ import { DIRECTION_LABELS, esc, WORK_STATUS_LABELS } from "./presets";
 import type {
   EpubChapterPayload,
   LocalBookOpenResult,
+  ReaderFontFamily,
   ReadingDirection,
   SourcePosition,
   SourceRecord,
   SpreadMode,
   WorkStatus,
   WorkSummary,
+  ReaderSettings,
 } from "./types";
+import { BookPaginationModel, resolvePairedImageSpread } from "./pagination";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -26,6 +29,8 @@ export interface LocalReaderCallbacks {
   onWorksUpdated: (works: WorkSummary[]) => void;
   onExit: () => void;
   onNotice: (msg: string) => void;
+  settings: ReaderSettings;
+  onSettingsUpdated: (settings: ReaderSettings) => void;
 }
 
 type SpreadPref = "auto" | "single" | "paired";
@@ -38,9 +43,12 @@ export class LocalReaderController {
   private openResult: LocalBookOpenResult | null = null;
   private directionPref: ReadingDirection = "vertical-rl";
   private spreadPref: SpreadPref = "auto";
+  private settings: ReaderSettings;
+  private pagination: BookPaginationModel | null = null;
   private fontSize = 19;
 
   private spineIndex = 0;
+  private pairedSpineIndices: number[] = [0];
   private sectionIndex = 0;
   private currentChapter: EpubChapterPayload | null = null;
   private activeAnchor: AnchorCapture | null = null;
@@ -77,6 +85,8 @@ export class LocalReaderController {
     this.root = root;
     this.dlgTools = dlgTools;
     this.callbacks = callbacks;
+    this.settings = { ...callbacks.settings };
+    this.fontSize = this.settings.fontSize;
   }
 
   async mount(source: SourceRecord): Promise<void> {
@@ -136,6 +146,12 @@ export class LocalReaderController {
     return list;
   }
 
+  private async persistSettings(): Promise<void> {
+    const boot = await ipc.saveReaderSettings(this.settings);
+    this.callbacks.onSettingsUpdated(boot.settings);
+    this.settings = { ...boot.settings };
+  }
+
   private effectiveDirection(): "vertical-rl" | "horizontal-tb" {
     if (this.directionPref === "vertical-rl" || this.directionPref === "horizontal-tb") {
       return this.directionPref;
@@ -153,6 +169,9 @@ export class LocalReaderController {
     const pos = source.position;
 
     if (format === "epub") {
+      this.pagination = new BookPaginationModel((this.openResult.epub?.spine ?? []).map((item) => ({
+        index: item.index, charCount: item.charCount, isImageOnly: item.isImageOnly,
+      })));
       const cfiSpine = parseEpubCfiSpineIndex(pos?.epubCfi);
       const posChapterIdx = pos?.chapterId ? Number.parseInt(pos.chapterId, 10) : NaN;
       const totalSpine = this.openResult.epub?.spine.length ?? 1;
@@ -161,6 +180,9 @@ export class LocalReaderController {
       await this.renderShellAndLoadReflowable(pos ?? null, false);
     } else if (format === "txt") {
       const sections = this.openResult.txt?.sections ?? [];
+      this.pagination = new BookPaginationModel(sections.map((item) => ({
+        index: item.index, charCount: item.charEnd - item.charStart, isImageOnly: false,
+      })));
       let targetSec = 0;
       if (pos?.chapterId) {
         const parsedSec = Number.parseInt(pos.chapterId, 10);
@@ -300,6 +322,11 @@ export class LocalReaderController {
     }
   }
 
+  private computePairedState(): boolean {
+    const W = Math.max(300, this.stageEl?.clientWidth ?? window.innerWidth);
+    return this.spreadPref === "paired" || (this.spreadPref === "auto" && W >= 600);
+  }
+
   private async renderShellAndLoadReflowable(
     initialPos: SourcePosition | null,
     jumpToLastPage: boolean,
@@ -310,21 +337,48 @@ export class LocalReaderController {
     }
 
     if (this.openResult.format === "epub") {
-      const chapter = await ipc.loadEpubChapter(this.openResult.source.sourceId, this.spineIndex);
-      if (this.destroyed || !this.contentEl) return;
-      this.currentChapter = chapter;
-      const lbl = this.root.querySelector("#local-chapter-label");
-      if (lbl) lbl.textContent = chapter.title || `第 ${this.spineIndex + 1} 節`;
-      this.contentEl.innerHTML = `
-        <h1 class="chapter-heading serif">${esc(chapter.title)}</h1>
-        <div class="chapter-body">${chapter.html}</div>
-      `;
+      const spine = this.openResult.epub?.spine ?? [];
+      const pairedNow = this.computePairedState();
+      const indices = resolvePairedImageSpread(spine, this.spineIndex, pairedNow);
+      this.pairedSpineIndices = indices;
+      this.spineIndex = indices[0] ?? this.spineIndex;
+
+      if (indices.length === 2) {
+        const [rightCh, leftCh] = await Promise.all([
+          ipc.loadEpubChapter(this.openResult.source.sourceId, indices[0]),
+          ipc.loadEpubChapter(this.openResult.source.sourceId, indices[1]),
+        ]);
+        if (this.destroyed || !this.contentEl) return;
+        this.currentChapter = rightCh;
+        const lbl = this.root.querySelector("#local-chapter-label");
+        if (lbl) lbl.textContent = rightCh.title || `第 ${indices[0] + 1}–${indices[1] + 1} 節`;
+        const dir = this.effectiveDirection();
+        this.contentEl.classList.add("epub-image-stage");
+        this.contentEl.innerHTML = `
+          <div class="epub-image-spread ${dir === "vertical-rl" ? "rtl" : "ltr"}">
+            <div class="epub-image-pane">${rightCh.html}</div>
+            <div class="epub-image-pane">${leftCh.html}</div>
+          </div>
+        `;
+      } else {
+        const chapter = await ipc.loadEpubChapter(this.openResult.source.sourceId, this.spineIndex);
+        if (this.destroyed || !this.contentEl) return;
+        this.currentChapter = chapter;
+        const lbl = this.root.querySelector("#local-chapter-label");
+        if (lbl) lbl.textContent = chapter.title || `第 ${this.spineIndex + 1} 節`;
+        this.contentEl.classList.toggle("epub-image-stage", chapter.isImageOnly);
+        this.contentEl.innerHTML = chapter.isImageOnly
+          ? `<div class="epub-image-single">${chapter.html}</div>`
+          : `<div class="chapter-body">${chapter.html}</div>`;
+      }
     } else if (this.openResult.format === "txt") {
+      this.pairedSpineIndices = [this.sectionIndex];
       const sections = this.openResult.txt?.sections ?? [];
       const sec = sections[this.sectionIndex] ?? sections[0];
       const lbl = this.root.querySelector("#local-chapter-label");
       if (lbl) lbl.textContent = sec?.title || this.openResult.source.title;
       if (this.contentEl && sec) {
+        this.contentEl.classList.remove("epub-image-stage");
         this.contentEl.innerHTML = `
           <h1 class="chapter-heading serif">${esc(sec.title)}</h1>
           <div class="chapter-body">
@@ -379,11 +433,48 @@ export class LocalReaderController {
   private applyReflowLayout(): void {
     if (!this.stageEl || !this.viewportEl || !this.contentEl) return;
     const dir = this.effectiveDirection();
+    this.contentEl.style.fontFamily = this.settings.fontFamily === "sans" ? "var(--sans)" : "var(--serif)";
     const W = Math.max(300, this.stageEl.clientWidth);
     const H = Math.max(260, this.stageEl.clientHeight);
 
-    this.isPairedNow =
-      this.spreadPref === "paired" || (this.spreadPref === "auto" && W >= 600);
+    this.isPairedNow = this.computePairedState();
+
+    const spineLine = this.root.querySelector("#local-spine-line") as HTMLElement | null;
+
+    if (this.openResult?.format === "epub" && this.currentChapter?.isImageOnly) {
+      this.viewportEl.dataset.dir = dir;
+      this.viewportEl.dataset.paired = this.pairedSpineIndices.length === 2 ? "true" : "false";
+      this.contentEl.dataset.dir = dir;
+      if (spineLine) spineLine.style.display = "none";
+
+      this.viewportEl.style.width = `${W}px`;
+      this.viewportEl.style.height = `${H}px`;
+      this.viewportEl.style.writingMode = "horizontal-tb";
+      this.viewportEl.scrollLeft = 0;
+
+      this.contentEl.style.writingMode = "horizontal-tb";
+      this.contentEl.style.width = `${W}px`;
+      this.contentEl.style.height = `${H}px`;
+      this.contentEl.style.columnWidth = "auto";
+      this.contentEl.style.columnGap = "0";
+      this.contentEl.style.padding = "0";
+
+      const spreadEl = this.contentEl.querySelector(".epub-image-spread");
+      if (spreadEl) {
+        spreadEl.classList.toggle("rtl", dir === "vertical-rl");
+        spreadEl.classList.toggle("ltr", dir !== "vertical-rl");
+      }
+
+      this.pageStride = W;
+      this.spreadStride = W;
+      this.totalPages = 1;
+      this.currentPage = 1;
+      for (const idx of this.pairedSpineIndices) {
+        this.pagination?.recordMeasuredPages(idx, 1);
+      }
+      this.updatePageIndicator();
+      return;
+    }
 
     const gutter = this.isPairedNow ? 36 : 0;
     const marginX = Math.max(16, Math.min(44, Math.round(W * 0.04)));
@@ -397,7 +488,6 @@ export class LocalReaderController {
     this.viewportEl.dataset.paired = this.isPairedNow ? "true" : "false";
     this.contentEl.dataset.dir = dir;
 
-    const spineLine = this.root.querySelector("#local-spine-line") as HTMLElement | null;
     if (spineLine) {
       spineLine.style.display = this.isPairedNow ? "block" : "none";
     }
@@ -449,6 +539,10 @@ export class LocalReaderController {
       this.totalPages = Math.max(1, Math.round((sw + this.colGap) / this.pageStride));
     }
 
+    if (this.pagination) this.pagination.recordMeasuredPages(
+      this.openResult?.format === "txt" ? this.sectionIndex : this.spineIndex,
+      this.totalPages,
+    );
     this.updatePageIndicator();
   }
 
@@ -525,7 +619,17 @@ export class LocalReaderController {
       this.isPairedNow && this.currentPage + 1 <= this.totalPages
         ? `${this.currentPage}–${this.currentPage + 1}`
         : `${this.currentPage}`;
-    ind.textContent = `${pageLabel} / ${this.totalPages}`;
+    const itemIndex = this.openResult.format === "txt" ? this.sectionIndex : this.spineIndex;
+    const spanPages =
+      this.openResult.format === "epub" && this.currentChapter?.isImageOnly
+        ? this.pairedSpineIndices.length
+        : this.isPairedNow && this.currentPage < this.totalPages
+          ? 2
+          : 1;
+    const range = this.pagination?.getBookPageRange(itemIndex, this.currentPage, spanPages);
+    ind.textContent = range
+      ? `第 ${range.bookStartPage}${range.bookEndPage !== range.bookStartPage ? `–${range.bookEndPage}` : ""} / ${range.bookTotalPages} 頁 · ${range.percent}%`
+      : `${pageLabel} / ${this.totalPages}`;
   }
 
   private async turnPage(deltaSpreads: 1 | -1): Promise<void> {
@@ -549,8 +653,9 @@ export class LocalReaderController {
     if (nextZero >= this.totalPages) {
       if (this.openResult.format === "epub") {
         const totalSpine = this.openResult.epub?.spine.length ?? 1;
-        if (this.spineIndex + 1 < totalSpine) {
-          this.spineIndex += 1;
+        const lastIdx = this.pairedSpineIndices[this.pairedSpineIndices.length - 1] ?? this.spineIndex;
+        if (lastIdx + 1 < totalSpine) {
+          this.spineIndex = lastIdx + 1;
           await this.renderShellAndLoadReflowable(null, false);
         }
       } else if (this.openResult.format === "txt") {
@@ -564,10 +669,15 @@ export class LocalReaderController {
     }
 
     if (nextZero < 0) {
-      if (this.openResult.format === "epub" && this.spineIndex > 0) {
-        this.spineIndex -= 1;
-        await this.renderShellAndLoadReflowable(null, true);
-      } else if (this.openResult.format === "txt" && this.sectionIndex > 0) {
+      if (this.openResult.format === "epub") {
+        const firstIdx = this.pairedSpineIndices[0] ?? this.spineIndex;
+        if (firstIdx > 0) {
+          this.spineIndex = firstIdx - 1;
+          await this.renderShellAndLoadReflowable(null, true);
+          return;
+        }
+      }
+      if (this.openResult.format === "txt" && this.sectionIndex > 0) {
         this.sectionIndex -= 1;
         await this.renderShellAndLoadReflowable(null, true);
       } else {
@@ -588,6 +698,21 @@ export class LocalReaderController {
       return;
     }
     if (!this.viewportEl || !this.contentEl) return;
+    if (this.openResult.format === "epub" && this.currentChapter?.isImageOnly) {
+      const nextPaired = this.computePairedState();
+      const nextIndices = resolvePairedImageSpread(
+        this.openResult.epub?.spine ?? [],
+        this.spineIndex,
+        nextPaired,
+      );
+      if (nextIndices.join(",") !== this.pairedSpineIndices.join(",")) {
+        await this.renderShellAndLoadReflowable(null, false);
+        return;
+      }
+      this.applyReflowLayout();
+      return;
+    }
+
     const preAnchor =
       captureFirstVisibleAnchor(
         this.viewportEl,
@@ -597,6 +722,7 @@ export class LocalReaderController {
         this.isPairedNow,
       ) ?? this.activeAnchor;
 
+    this.pagination?.resetMeasurements();
     this.applyReflowLayout();
 
     if (preAnchor) {
@@ -756,7 +882,34 @@ export class LocalReaderController {
     this.pdfRatio = savedPos?.pageRatio ?? 0;
 
     await this.renderPdfSpread();
+    void this.ensurePdfCoverThumbnail();
     this.scheduleSave();
+  }
+
+  private async ensurePdfCoverThumbnail(): Promise<void> {
+    if (!this.pdfDoc || !this.openResult || this.openResult.work.coverDataUrl || this.destroyed) {
+      return;
+    }
+    try {
+      const page1 = await this.pdfDoc.getPage(1);
+      if (this.destroyed) return;
+      const baseVp = page1.getViewport({ scale: 1 });
+      const scale = Math.min(1.5, 240 / Math.max(1, baseVp.width));
+      const vp = page1.getViewport({ scale });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.floor(vp.width));
+      canvas.height = Math.max(1, Math.floor(vp.height));
+      const ctx2d = canvas.getContext("2d");
+      if (!ctx2d) return;
+      await page1.render({ canvasContext: ctx2d, canvas, viewport: vp }).promise;
+      if (this.destroyed || !this.openResult) return;
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.78);
+      const works = await ipc.saveWorkCover(this.openResult.work.workId, dataUrl);
+      this.openResult.work.coverDataUrl = dataUrl;
+      this.callbacks.onWorksUpdated(works);
+    } catch {
+      // Best-effort thumbnail generation; never interrupt PDF reading.
+    }
   }
 
   private async renderPdfSpread(): Promise<void> {
@@ -883,14 +1036,44 @@ export class LocalReaderController {
     const effDir = this.effectiveDirection();
     const pos = this.buildCurrentSourcePosition();
 
+    const validEpubToc =
+      format === "epub" && epub
+        ? epub.toc.filter((entry): entry is typeof entry & { spineIndex: number } => typeof entry.spineIndex === "number")
+        : [];
+    const useEpubToc = validEpubToc.length > 0;
+    let activeTocSpine = this.spineIndex;
+    if (useEpubToc) {
+      let best = validEpubToc[0]!.spineIndex;
+      for (const entry of validEpubToc) {
+        if (entry.spineIndex <= this.spineIndex) {
+          best = entry.spineIndex;
+        }
+      }
+      activeTocSpine = best;
+    }
+
+    const tocCountLabel =
+      format === "epub" && epub
+        ? useEpubToc
+          ? `${validEpubToc.length} 章`
+          : `${epub.spine.length} 節`
+        : `${txt?.sections.length ?? 0} 節`;
+
     const tocHtml =
       format === "epub" && epub
-        ? epub.spine
-            .map(
-              (sp) =>
-                `<option value="${sp.index}" ${sp.index === this.spineIndex ? "selected" : ""}>${esc(sp.title)}</option>`,
-            )
-            .join("")
+        ? useEpubToc
+          ? validEpubToc
+              .map(
+                (entry) =>
+                  `<option value="${entry.spineIndex}" ${entry.spineIndex === activeTocSpine ? "selected" : ""}>${esc(entry.title)}</option>`,
+              )
+              .join("")
+          : epub.spine
+              .map(
+                (sp) =>
+                  `<option value="${sp.index}" ${sp.index === this.spineIndex ? "selected" : ""}>${esc(sp.title)}</option>`,
+              )
+              .join("")
         : format === "txt" && txt
           ? txt.sections
               .map(
@@ -899,6 +1082,11 @@ export class LocalReaderController {
               )
               .join("")
           : "";
+
+    const localPageDesc =
+      format !== "pdf"
+        ? `${this.currentPage}${this.isPairedNow && !this.currentChapter?.isImageOnly && this.currentPage < this.totalPages ? `–${this.currentPage + 1}` : ""} / ${this.totalPages}`
+        : "";
 
     this.dlgTools.innerHTML = `
       <div class="overlay-head">
@@ -915,7 +1103,8 @@ export class LocalReaderController {
             <dt>來源格式</dt><dd><code>${esc(format.toUpperCase())}</code></dd>
             <dt>識別鍵</dt><dd><code>${esc(source.identityKey)}</code></dd>
             <dt>檔案路徑</dt><dd><code>${esc(source.url)}</code></dd>
-            <dt>目前頁數</dt><dd>${esc(this.root.querySelector("#local-page-indicator")?.textContent || "")}</dd>
+            <dt>全書頁數</dt><dd>${esc(this.root.querySelector("#local-page-indicator")?.textContent || "")}</dd>
+            ${localPageDesc ? `<dt>本章頁數</dt><dd>${esc(localPageDesc)}</dd>` : ""}
           </dl>
           <div class="anchor">
             ${
@@ -939,7 +1128,7 @@ export class LocalReaderController {
                  </div>
                </section>`
             : `<section class="overlay-section">
-                 <h3>章節目錄 (${format === "epub" ? (epub?.spine.length ?? 0) : (txt?.sections.length ?? 0)} 節)</h3>
+                 <h3>章節目錄 (${esc(tocCountLabel)})</h3>
                  <select id="sel-local-toc">${tocHtml}</select>
                </section>`
         }
@@ -959,7 +1148,7 @@ export class LocalReaderController {
         </section>
 
         <section class="overlay-section">
-          <h3>版面與字級</h3>
+          <h3>版面與全域字體</h3>
           <div class="seg" id="seg-local-spread">
             <button type="button" class="btn ${this.spreadPref === "auto" ? "primary" : ""}" data-spread="auto">自動 (≥600px 對頁)</button>
             <button type="button" class="btn ${this.spreadPref === "single" ? "primary" : ""}" data-spread="single">單頁</button>
@@ -968,10 +1157,15 @@ export class LocalReaderController {
           ${
             format !== "pdf"
               ? `<div class="row-actions">
-                   <span>字級：<strong>${this.fontSize}px</strong></span>
+                   <span>全域字級：<strong>${this.fontSize}px</strong></span>
                    <button type="button" class="btn" id="btn-font-dec">A-</button>
                    <button type="button" class="btn" id="btn-font-inc">A+</button>
-                 </div>`
+                 </div>
+                 <div class="seg" id="seg-local-font-family">
+                   <button type="button" class="btn ${this.settings.fontFamily === "serif" ? "primary" : ""}" data-font="serif">明體 · Noto Serif</button>
+                   <button type="button" class="btn ${this.settings.fontFamily === "sans" ? "primary" : ""}" data-font="sans">黑體 · Noto Sans</button>
+                 </div>
+                 <small class="meta">字級與字型為全域設定，會套用至所有書籍並於重啟後保留。</small>`
               : ""
           }
         </section>
@@ -1042,15 +1236,30 @@ export class LocalReaderController {
     this.dlgTools.querySelector("#btn-font-dec")?.addEventListener("click", async () => {
       await this.recomputeWithReflow(() => {
         this.fontSize = Math.max(14, this.fontSize - 1);
+        this.settings.fontSize = this.fontSize;
       });
+      await this.persistSettings();
       this.openToolsDialog();
     });
 
     this.dlgTools.querySelector("#btn-font-inc")?.addEventListener("click", async () => {
       await this.recomputeWithReflow(() => {
         this.fontSize = Math.min(28, this.fontSize + 1);
+        this.settings.fontSize = this.fontSize;
       });
+      await this.persistSettings();
       this.openToolsDialog();
+    });
+
+    this.dlgTools.querySelectorAll("#seg-local-font-family button").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const nextFont = (btn as HTMLElement).dataset.font as ReaderFontFamily;
+        await this.recomputeWithReflow(() => {
+          this.settings.fontFamily = nextFont;
+        });
+        await this.persistSettings();
+        this.openToolsDialog();
+      });
     });
 
     this.dlgTools.querySelector("#sel-local-work-status")?.addEventListener("change", async (e) => {
@@ -1091,7 +1300,7 @@ export class LocalReaderController {
     }
 
     const preAnchor =
-      this.viewportEl && this.contentEl
+      this.viewportEl && this.contentEl && !this.currentChapter?.isImageOnly
         ? captureFirstVisibleAnchor(
             this.viewportEl,
             this.contentEl,
@@ -1102,6 +1311,24 @@ export class LocalReaderController {
         : this.activeAnchor;
 
     mutate();
+
+    if (this.openResult.format === "epub" && this.currentChapter?.isImageOnly) {
+      const nextPaired = this.computePairedState();
+      const nextIndices = resolvePairedImageSpread(
+        this.openResult.epub?.spine ?? [],
+        this.spineIndex,
+        nextPaired,
+      );
+      if (nextIndices.join(",") !== this.pairedSpineIndices.join(",")) {
+        await this.renderShellAndLoadReflowable(null, false);
+        return;
+      }
+      this.applyReflowLayout();
+      this.captureAndScheduleSave(true);
+      return;
+    }
+
+    this.pagination?.resetMeasurements();
     this.applyReflowLayout();
 
     if (preAnchor && this.contentEl) {

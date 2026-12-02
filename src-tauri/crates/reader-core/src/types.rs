@@ -5,6 +5,46 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ReaderFontFamily {
+    #[serde(rename = "serif")]
+    #[default]
+    Serif,
+    #[serde(rename = "sans")]
+    Sans,
+}
+
+impl ReaderFontFamily {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Serif => "serif",
+            Self::Sans => "sans",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderSettings {
+    pub font_size: u32,
+    pub font_family: ReaderFontFamily,
+}
+
+impl Default for ReaderSettings {
+    fn default() -> Self {
+        Self {
+            font_size: 19,
+            font_family: ReaderFontFamily::Serif,
+        }
+    }
+}
+
+impl ReaderSettings {
+    pub fn clamp(&mut self) {
+        self.font_size = self.font_size.clamp(14, 28);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
 pub enum WorkStatus {
     #[default]
@@ -416,6 +456,12 @@ pub struct WorkSummary {
     pub last_read_source_id: Option<String>,
     #[serde(default)]
     pub last_read_at: Option<String>,
+    #[serde(default)]
+    pub series_name: Option<String>,
+    #[serde(default)]
+    pub volume_number: Option<String>,
+    #[serde(default)]
+    pub cover_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +491,7 @@ pub struct BootstrapState {
     pub arch: String,
     pub portable: bool,
     pub data_dir: String,
+    pub settings: ReaderSettings,
     pub works: Vec<WorkSummary>,
     pub profiles: Vec<SiteProfileSummary>,
     #[serde(rename = "stage1Checks")]
@@ -499,6 +546,12 @@ pub struct UpsertSourceInput {
     pub direction_pref: Option<ReadingDirection>,
     #[serde(default)]
     pub position: Option<SourcePosition>,
+    #[serde(default)]
+    pub series_name: Option<String>,
+    #[serde(default)]
+    pub volume_number: Option<String>,
+    #[serde(default)]
+    pub cover_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -577,6 +630,12 @@ pub struct LocalFileInspection {
     pub chapter_count: Option<u32>,
     #[serde(default)]
     pub total_chars: Option<u64>,
+    #[serde(default)]
+    pub series_name: Option<String>,
+    #[serde(default)]
+    pub volume_number: Option<String>,
+    #[serde(default)]
+    pub cover_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -624,6 +683,10 @@ pub struct EpubSpineItem {
     pub idref: String,
     pub href: String,
     pub title: String,
+    pub char_count: usize,
+    pub is_image_only: bool,
+    #[serde(default)]
+    pub spread_property: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -645,6 +708,7 @@ pub struct EpubManifestPayload {
     pub detected_direction: Option<ReadingDirection>,
     pub spine: Vec<EpubSpineItem>,
     pub toc: Vec<EpubTocItem>,
+    pub total_chars: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -657,6 +721,10 @@ pub struct EpubChapterPayload {
     #[serde(default)]
     pub detected_direction: Option<ReadingDirection>,
     pub plain_text_len: usize,
+    pub is_image_only: bool,
+    #[serde(default)]
+    pub spread_property: Option<String>,
+    pub char_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

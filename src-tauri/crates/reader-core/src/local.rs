@@ -26,6 +26,169 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+pub fn normalize_language_tag(raw: &str) -> Option<String> {
+    let tag = raw.trim().replace('_', "-");
+    if tag.is_empty() {
+        return None;
+    }
+    let lower = tag.to_ascii_lowercase();
+    let normalized = match lower.as_str() {
+        "ja" | "ja-jp" => "ja".to_string(),
+        "zh-tw" | "zh-hk" | "zh-hant" => "zh-Hant".to_string(),
+        "zh-cn" | "zh-sg" | "zh-hans" => "zh-Hans".to_string(),
+        _ if lower.starts_with("en") => "en".to_string(),
+        _ if lower.starts_with("ko") => "ko".to_string(),
+        _ => lower,
+    };
+    Some(normalized)
+}
+
+pub fn detect_language_from_text(text: &str) -> Option<String> {
+    let mut kana = 0usize;
+    let mut hangul = 0usize;
+    let mut cjk = 0usize;
+    let mut latin = 0usize;
+    let mut traditional = 0usize;
+    let mut simplified = 0usize;
+    const TRADITIONAL: &str = "體國學習書門車馬魚鳥龍風雲電話語讀寫見來時會開關東萬與為後發進長點數實對這個們說經過還種產業裡來處無應問聽覺線網臺灣";
+    const SIMPLIFIED: &str = "体国学书门车马鱼鸟龙风云电话语读写见来时会开关东万与为后发进长点数实对这个们说经过还种产业里处无应问听觉线网台湾";
+    for character in text.chars() {
+        let code = character as u32;
+        if (0x3040..=0x30ff).contains(&code) {
+            kana += 1;
+        } else if (0xac00..=0xd7af).contains(&code) {
+            hangul += 1;
+        } else if (0x3400..=0x9fff).contains(&code) {
+            cjk += 1;
+            traditional += usize::from(TRADITIONAL.contains(character));
+            simplified += usize::from(SIMPLIFIED.contains(character));
+        } else if character.is_ascii_alphabetic() || (0x0041..=0x024f).contains(&code) {
+            latin += 1;
+        }
+    }
+    let cjk_kana = cjk + kana;
+    if cjk_kana > 0 && (kana as f64 / cjk_kana as f64) >= 0.08 {
+        Some("ja".to_string())
+    } else if hangul > 0 && (hangul as f64 / (hangul + cjk) as f64) >= 0.15 {
+        Some("ko".to_string())
+    } else if cjk > 0 {
+        Some(if traditional > simplified { "zh-Hant" } else { "zh-Hans" }.to_string())
+    } else if latin > 0 {
+        Some("en".to_string())
+    } else {
+        None
+    }
+}
+
+pub fn extract_series_and_volume(
+    title: &str,
+    opf_series: Option<&str>,
+    opf_vol: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if let Some(series) = opf_series.map(str::trim).filter(|value| !value.is_empty()) {
+        return (
+            Some(series.to_string()),
+            opf_vol.map(str::trim).filter(|value| !value.is_empty()).map(ToOwned::to_owned),
+        );
+    }
+    let normalized: String = title
+        .chars()
+        .map(|character| match character {
+            '０'..='９' => char::from_u32(character as u32 - '０' as u32 + '0' as u32).unwrap(),
+            _ => character,
+        })
+        .collect();
+    let patterns = [
+        r"(?i)\s*第\s*(\d+(?:\.\d+)?)[卷冊集話部]\s*$",
+        r"(?i)\s*vol\.?\s*(\d+(?:\.\d+)?)\s*$",
+        r"\s*[（(](\d+(?:\.\d+)?)[）)]\s*$",
+        r"\s*(\d+(?:\.\d+)?)\s*$",
+    ];
+    for pattern in patterns {
+        if let Ok(regex) = Regex::new(pattern) {
+            if let Some(captures) = regex.captures(&normalized) {
+                let volume = captures.get(1).map(|capture| capture.as_str().to_string());
+                let mut series = normalized[..captures.get(0).unwrap().start()].trim().to_string();
+                if let Ok(imprint) = Regex::new(r"[（(][^）)]*文庫[^）)]*[）)]\s*$") {
+                    series = imprint.replace(&series, "").trim().to_string();
+                }
+                return ((!series.is_empty()).then_some(series), volume);
+            }
+        }
+    }
+    (None, None)
+}
+
+fn parse_xml_with_dtd(text: &str) -> Result<XmlDocument<'_>, roxmltree::Error> {
+    XmlDocument::parse_with_options(
+        text,
+        roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    )
+}
+
+fn count_html_text_chars(html: &str) -> usize {
+    let without_head = Regex::new(r"(?is)<head\b[^>]*>.*?</head>")
+        .map(|regex| regex.replace_all(html, "").into_owned())
+        .unwrap_or_else(|_| html.to_string());
+    strip_html_tags(&without_head)
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .count()
+}
+
+fn contains_image_element(html: &str) -> bool {
+    Regex::new(r"(?is)<(?:img|image)\b")
+        .is_ok_and(|regex| regex.is_match(html))
+}
+
+fn detect_epub_language(archive: &mut ZipArchive<File>, opf: &ParsedOpf) -> Option<String> {
+    for idref in &opf.spine_idrefs {
+        let Some(entry) = opf.manifest.iter().find(|entry| &entry.id == idref) else {
+            continue;
+        };
+        let path = join_zip_path(&opf.opf_dir, &entry.href);
+        let Ok(html) = read_zip_string(archive, &path) else {
+            continue;
+        };
+        let body = extract_html_body(&html);
+        if !body.trim().is_empty() {
+            if let Some(language) = detect_language_from_text(&body) {
+                return Some(language);
+            }
+        }
+    }
+    None
+}
+
+fn extract_epub_cover_from_archive(
+    archive: &mut ZipArchive<File>,
+    opf: &ParsedOpf,
+) -> Option<(Vec<u8>, String)> {
+    let cover = opf
+        .manifest
+        .iter()
+        .find(|entry| entry.properties.split_whitespace().any(|p| p == "cover-image"))
+        .or_else(|| opf.cover_meta_id.as_deref().and_then(|id| opf.manifest.iter().find(|item| item.id == id)))
+        .or_else(|| opf.manifest.iter().find(|item| {
+            item.media_type.starts_with("image/")
+                && (item.id.to_ascii_lowercase().contains("cover")
+                    || item.href.to_ascii_lowercase().contains("cover"))
+        }))?;
+    let path = join_zip_path(&opf.opf_dir, &cover.href);
+    let bytes = read_zip_bytes(archive, &path).ok()?;
+    Some((bytes, cover.media_type.clone()))
+}
+
+pub fn extract_epub_cover(path: &Path) -> Option<(Vec<u8>, String)> {
+    let file = File::open(path).ok()?;
+    let mut archive = ZipArchive::new(file).ok()?;
+    let opf = load_and_parse_opf(&mut archive).ok()?;
+    extract_epub_cover_from_archive(&mut archive, &opf)
+}
+
 pub fn sha256_file(path: &Path) -> Result<(String, u64), CoreError> {
     let file = File::open(path)?;
     let size = file.metadata()?.len();
@@ -137,6 +300,10 @@ struct ParsedOpf {
     title: Option<String>,
     author: Option<String>,
     language: Option<String>,
+    series: Option<String>,
+    volume: Option<String>,
+    spine_spreads: Vec<Option<String>>,
+    cover_meta_id: Option<String>,
     raw_identifiers: Vec<String>,
     identity_key: Option<String>,
     identifier_quality: IdentifierQuality,
@@ -161,6 +328,20 @@ pub fn inspect_epub(path: &Path) -> Result<LocalFileInspection, CoreError> {
         detected_direction = detect_epub_css_direction(&mut archive, &opf);
     }
 
+    let raw_language = opf.language.as_deref().and_then(normalize_language_tag);
+    let language = if raw_language.as_deref().is_none_or(|tag| tag == "zh") {
+        detect_epub_language(&mut archive, &opf)
+    } else {
+        raw_language
+    };
+    let (series_name, volume_number) = extract_series_and_volume(
+        opf.title.as_deref().unwrap_or(""),
+        opf.series.as_deref(),
+        opf.volume.as_deref(),
+    );
+    let cover_data_url = extract_epub_cover_from_archive(&mut archive, &opf)
+        .filter(|(bytes, _)| bytes.len() <= 2 * 1024 * 1024)
+        .map(|(bytes, mime)| format!("data:{mime};base64,{}", BASE64_STANDARD.encode(bytes)));
     let metadata_incomplete = opf.title.is_none() || opf.identity_key.is_none();
     let file_name = path
         .file_name()
@@ -177,8 +358,8 @@ pub fn inspect_epub(path: &Path) -> Result<LocalFileInspection, CoreError> {
         file_size,
         title: opf.title,
         author: opf.author,
-        language: opf.language.clone(),
-        edition_label: opf.language,
+        language,
+        edition_label: None,
         identity_key: opf.identity_key,
         identifier_quality: opf.identifier_quality,
         raw_identifiers: opf.raw_identifiers,
@@ -188,6 +369,9 @@ pub fn inspect_epub(path: &Path) -> Result<LocalFileInspection, CoreError> {
         page_count: None,
         chapter_count: Some(opf.spine_idrefs.len() as u32),
         total_chars: None,
+        series_name,
+        volume_number,
+        cover_data_url,
     })
 }
 
@@ -216,10 +400,20 @@ pub fn load_epub_manifest(path: &Path) -> Result<EpubManifestPayload, CoreError>
         if let Some(entry) = by_id.get(idref.as_str()) {
             let full_href = join_zip_path(&opf.opf_dir, &entry.href);
             href_to_spine.insert(strip_fragment(&full_href).to_string(), idx);
+            let (char_count, is_image_only) = read_zip_string(&mut archive, &full_href)
+                .map(|html| {
+                    let body = extract_html_body(&html);
+                    let count = count_html_text_chars(&body);
+                    (count, count < 20 && contains_image_element(&body))
+                })
+                .unwrap_or((0, false));
             spine.push(EpubSpineItem {
                 index: idx,
                 idref: idref.clone(),
                 href: full_href,
+                char_count,
+                is_image_only,
+                spread_property: opf.spine_spreads.get(idx).cloned().flatten(),
                 title: format!("第 {} 節", idx + 1),
             });
         }
@@ -260,13 +454,14 @@ pub fn load_epub_manifest(path: &Path) -> Result<EpubManifestPayload, CoreError>
     for item in &toc {
         if let Some(s_idx) = item.spine_index {
             if let Some(sp) = spine.get_mut(s_idx) {
-                if sp.title.starts_with("第 ") && !item.title.trim().is_empty() {
+                if !item.title.trim().is_empty() {
                     sp.title = item.title.clone();
                 }
             }
         }
     }
 
+    let total_chars = spine.iter().map(|item| item.char_count).sum();
     Ok(EpubManifestPayload {
         title: opf.title.unwrap_or_else(|| {
             path.file_stem()
@@ -276,6 +471,7 @@ pub fn load_epub_manifest(path: &Path) -> Result<EpubManifestPayload, CoreError>
         }),
         author: opf.author.unwrap_or_default(),
         detected_direction,
+        total_chars,
         spine,
         toc,
     })
@@ -297,9 +493,15 @@ pub fn load_epub_chapter(path: &Path, spine_index: usize) -> Result<EpubChapterP
     let chapter_dir = parent_zip_dir(&spine_item.href);
     let chapter_dir_dir = detect_writing_mode_in_text(&raw_xhtml).or(manifest_payload.detected_direction);
 
-    let title = extract_html_title(&raw_xhtml)
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| spine_item.title.clone());
+    let title = if Regex::new(r"^隨ｬ \d+ 遽$")
+        .is_ok_and(|generic_title| generic_title.is_match(&spine_item.title))
+    {
+        extract_html_title(&raw_xhtml)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| spine_item.title.clone())
+    } else {
+        spine_item.title.clone()
+    };
 
     let body_html = extract_html_body(&raw_xhtml);
     let inlined_images = inline_chapter_images(&mut archive, &chapter_dir, &body_html);
@@ -313,12 +515,15 @@ pub fn load_epub_chapter(path: &Path, spine_index: usize) -> Result<EpubChapterP
         html: sanitized,
         detected_direction: chapter_dir_dir,
         plain_text_len,
+        is_image_only: spine_item.is_image_only,
+        spread_property: spine_item.spread_property.clone(),
+        char_count: spine_item.char_count,
     })
 }
 
 fn load_and_parse_opf(archive: &mut ZipArchive<File>) -> Result<ParsedOpf, CoreError> {
     let container_xml = read_zip_string(archive, "META-INF/container.xml")?;
-    let container_doc = XmlDocument::parse(&container_xml).map_err(|e| CoreError::LocalParse {
+    let container_doc = parse_xml_with_dtd(&container_xml).map_err(|e| CoreError::LocalParse {
         format: "epub",
         detail: format!("container.xml 解析失敗：{e}"),
     })?;
@@ -335,7 +540,7 @@ fn load_and_parse_opf(archive: &mut ZipArchive<File>) -> Result<ParsedOpf, CoreE
         .to_string();
 
     let opf_xml = read_zip_string(archive, &opf_path)?;
-    let opf_doc = XmlDocument::parse(&opf_xml).map_err(|e| CoreError::LocalParse {
+    let opf_doc = parse_xml_with_dtd(&opf_xml).map_err(|e| CoreError::LocalParse {
         format: "epub",
         detail: format!("OPF 解析失敗：{e}"),
     })?;
@@ -347,6 +552,9 @@ fn load_and_parse_opf(archive: &mut ZipArchive<File>) -> Result<ParsedOpf, CoreE
     let mut title: Option<String> = None;
     let mut creators: Vec<String> = Vec::new();
     let mut language: Option<String> = None;
+    let mut series: Option<String> = None;
+    let mut volume: Option<String> = None;
+    let mut cover_meta_id: Option<String> = None;
     let mut raw_identifiers: Vec<String> = Vec::new();
     let mut unique_id_value: Option<String> = None;
     let mut first_isbn: Option<String> = None;
@@ -355,7 +563,7 @@ fn load_and_parse_opf(archive: &mut ZipArchive<File>) -> Result<ParsedOpf, CoreE
         for child in metadata.descendants().filter(|n| n.is_element()) {
             let tag = child.tag_name().name();
             let text = child.text().map(str::trim).unwrap_or("");
-            if text.is_empty() {
+            if text.is_empty() && tag != "meta" {
                 continue;
             }
             match tag {
@@ -377,6 +585,26 @@ fn load_and_parse_opf(archive: &mut ZipArchive<File>) -> Result<ParsedOpf, CoreE
                         unique_id_value = Some(text.to_string());
                     }
                 }
+                "meta" => match child.attribute("property") {
+                    Some("belongs-to-collection") => {
+                        series = child.text().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned);
+                    }
+                    Some("group-position") => {
+                        volume = child.text().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned);
+                    }
+                    _ => match child.attribute("name") {
+                        Some("calibre:series") => {
+                            series = child.attribute("content").map(ToOwned::to_owned);
+                        }
+                        Some("calibre:series_index") => {
+                            volume = child.attribute("content").map(ToOwned::to_owned);
+                        }
+                        Some("cover") => {
+                            cover_meta_id = child.attribute("content").map(ToOwned::to_owned);
+                        }
+                        _ => {}
+                    },
+                },
                 _ => {}
             }
         }
@@ -417,6 +645,7 @@ fn load_and_parse_opf(archive: &mut ZipArchive<File>) -> Result<ParsedOpf, CoreE
 
     let mut spine_direction = None;
     let mut spine_idrefs = Vec::new();
+    let mut spine_spreads = Vec::new();
     let mut ncx_id = None;
     if let Some(spine_node) = opf_doc.descendants().find(|n| n.has_tag_name("spine")) {
         if let Some(ppd) = spine_node.attribute("page-progression-direction") {
@@ -436,6 +665,7 @@ fn load_and_parse_opf(archive: &mut ZipArchive<File>) -> Result<ParsedOpf, CoreE
             }
             if let Some(idref) = itemref.attribute("idref") {
                 spine_idrefs.push(idref.to_string());
+                spine_spreads.push(itemref.attribute("properties").map(ToOwned::to_owned));
             }
         }
     }
@@ -445,6 +675,10 @@ fn load_and_parse_opf(archive: &mut ZipArchive<File>) -> Result<ParsedOpf, CoreE
         title,
         author: (!creators.is_empty()).then(|| creators.join(", ")),
         language,
+        series,
+        volume,
+        spine_spreads,
+        cover_meta_id,
         raw_identifiers,
         identity_key,
         identifier_quality,
@@ -526,7 +760,7 @@ fn parse_epub3_nav(
     nav_dir: &str,
     href_to_spine: &HashMap<String, usize>,
 ) -> Vec<EpubTocItem> {
-    let Ok(doc) = XmlDocument::parse(nav_xml) else {
+    let Ok(doc) = parse_xml_with_dtd(nav_xml) else {
         return Vec::new();
     };
     let toc_nav = doc.descendants().find(|n| {
@@ -579,7 +813,7 @@ fn parse_ncx(
     ncx_dir: &str,
     href_to_spine: &HashMap<String, usize>,
 ) -> Vec<EpubTocItem> {
-    let Ok(doc) = XmlDocument::parse(ncx_xml) else {
+    let Ok(doc) = parse_xml_with_dtd(ncx_xml) else {
         return Vec::new();
     };
     let Some(nav_map) = doc.descendants().find(|n| n.has_tag_name("navMap")) else {
@@ -868,9 +1102,19 @@ pub fn inspect_pdf(path: &Path) -> Result<LocalFileInspection, CoreError> {
     if let Ok(doc) = PdfDocument::load(path) {
         let page_count = Some(doc.get_pages().len() as u32);
         let mut detected_direction = None;
+        let mut catalog_language = None;
         let mut xmp_text = None;
 
         if let Ok(catalog) = doc.catalog() {
+            catalog_language = catalog
+                .get(b"Lang")
+                .ok()
+                .and_then(|value| match value {
+                    PdfObject::String(bytes, _) => Some(decode_pdf_string(bytes)),
+                    PdfObject::Name(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+                    _ => None,
+                })
+                .and_then(|value| normalize_language_tag(&value));
             if let Ok(vp_obj) = catalog.get(b"ViewerPreferences") {
                 let vp_dict = match vp_obj {
                     PdfObject::Reference(id) => doc.get_object(*id).and_then(PdfObject::as_dict).ok(),
@@ -905,6 +1149,7 @@ pub fn inspect_pdf(path: &Path) -> Result<LocalFileInspection, CoreError> {
 
         let mut title: Option<String> = None;
         let mut author: Option<String> = None;
+        let mut subject = None;
         let mut raw_identifiers: Vec<String> = Vec::new();
         let mut first_isbn: Option<String> = None;
 
@@ -917,6 +1162,7 @@ pub fn inspect_pdf(path: &Path) -> Result<LocalFileInspection, CoreError> {
             if let Some(info) = info_dict {
                 title = pdf_dict_string(info, b"Title");
                 author = pdf_dict_string(info, b"Author");
+                subject = pdf_dict_string(info, b"Subject");
                 for key in [b"Subject".as_slice(), b"Keywords".as_slice(), b"Title".as_slice()] {
                     if let Some(val) = pdf_dict_string(info, key) {
                         if let Some(isbn) = find_isbn_in_text(&val) {
@@ -944,6 +1190,11 @@ pub fn inspect_pdf(path: &Path) -> Result<LocalFileInspection, CoreError> {
                 author = extract_xmp_tag(xmp, "dc:creator");
             }
         }
+        let language = catalog_language.or_else(|| {
+            detect_language_from_text(
+                &format!("{} {}", title.as_deref().unwrap_or(""), subject.as_deref().unwrap_or("")),
+            )
+        });
 
         let trailer_id_hex = extract_pdf_trailer_id(&doc);
         if let Some(tid) = &trailer_id_hex {
@@ -973,7 +1224,7 @@ pub fn inspect_pdf(path: &Path) -> Result<LocalFileInspection, CoreError> {
             file_size,
             title,
             author,
-            language: None,
+            language,
             edition_label: None,
             identity_key,
             identifier_quality,
@@ -984,6 +1235,9 @@ pub fn inspect_pdf(path: &Path) -> Result<LocalFileInspection, CoreError> {
             page_count,
             chapter_count: None,
             total_chars: None,
+            series_name: None,
+            volume_number: None,
+            cover_data_url: None,
         });
     }
 
@@ -1032,6 +1286,9 @@ pub fn inspect_pdf(path: &Path) -> Result<LocalFileInspection, CoreError> {
         page_count: None,
         chapter_count: None,
         total_chars: None,
+        series_name: None,
+        volume_number: None,
+        cover_data_url: None,
     })
 }
 
@@ -1156,7 +1413,7 @@ pub fn inspect_txt(path: &Path) -> Result<LocalFileInspection, CoreError> {
         file_size,
         title: None,
         author: None,
-        language: None,
+        language: detect_language_from_text(&text),
         edition_label: None,
         identity_key: None,
         identifier_quality: IdentifierQuality::Manual,
@@ -1167,6 +1424,9 @@ pub fn inspect_txt(path: &Path) -> Result<LocalFileInspection, CoreError> {
         page_count: None,
         chapter_count: None,
         total_chars: Some(total_chars),
+        series_name: None,
+        volume_number: None,
+        cover_data_url: None,
     })
 }
 

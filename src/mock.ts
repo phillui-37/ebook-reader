@@ -52,6 +52,7 @@ const state: BootstrapState = {
   dataDir: "（瀏覽器預覽 · 記憶體模擬，重新整理即重設）",
   profiles: [summarize(bilinovelRaw), summarize(kindleRaw)],
   stage1Checks: [],
+  settings: { fontSize: 19, fontFamily: "serif" },
   works: [
     {
       workId: "w-sample-local-epub",
@@ -439,6 +440,14 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
   switch (cmd) {
     case "get_bootstrap_state":
       return clone(state);
+    case "save_reader_settings":
+      state.settings = args.settings;
+      return clone(state);
+    case "save_work_cover": {
+      const work = state.works.find((item) => item.workId === args.workId);
+      if (work) work.coverDataUrl = args.coverDataUrl;
+      return clone(state.works);
+    }
     case "save_site_profile": {
       const summary = summarize(args.profileJson);
       state.profiles = [...state.profiles.filter((p) => p.id !== summary.id), summary];
@@ -583,10 +592,11 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
                 title: src.title,
                 author: src.author,
                 detectedDirection: "vertical-rl",
-                spine: [
+                totalChars: 1500,
+                spine: ([
                   { index: 0, idref: "ch1", href: "ch1.xhtml", title: "第一章　燈塔後的站牌" },
                   { index: 1, idref: "ch2", href: "ch2.xhtml", title: "第二章　末班車窗外" },
-                ],
+                ]).map((item, index) => ({ ...item, charCount: index === 0 ? 900 : 600, isImageOnly: false })),
                 toc: [
                   { title: "第一章　燈塔後的站牌", href: "ch1.xhtml", spineIndex: 0, level: 0 },
                   { title: "第二章　末班車窗外", href: "ch2.xhtml", spineIndex: 1, level: 0 },
@@ -612,6 +622,8 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
         html: bodies[idx % bodies.length]!,
         detectedDirection: "vertical-rl",
         plainTextLen: 180,
+        charCount: 900,
+        isImageOnly: false,
       };
       return payload;
     }

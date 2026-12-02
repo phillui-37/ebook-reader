@@ -189,6 +189,9 @@ fn test_store_crud_and_invariants() {
         detected_direction: None,
         direction_pref: Some(ReadingDirection::VerticalRl),
         position: Some(pos1),
+        series_name: None,
+        volume_number: None,
+        cover_data_url: None,
     };
 
     let works1 = store.upsert_source_and_position(input1).unwrap();
@@ -235,6 +238,9 @@ fn test_store_crud_and_invariants() {
         detected_direction: None,
         direction_pref: Some(ReadingDirection::VerticalRl),
         position: Some(pos2),
+        series_name: None,
+        volume_number: None,
+        cover_data_url: None,
     };
 
     let works2 = store.upsert_source_and_position(input2).unwrap();
