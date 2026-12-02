@@ -1,0 +1,614 @@
+#[path = "support/dav_server.rs"]
+mod dav_server;
+
+use dav_server::{client, DavServer};
+use reader_core::sync::{
+    get_sync_state, resolve_sync_conflict, sync_with_adapter, ConflictChoice, DirectorySyncAdapter,
+    ExpectedRevision, ProgressSyncAdapter, SyncRevision, SyncSnapshot, VersionedSnapshot,
+    WebDavSyncAdapter,
+};
+use reader_core::types::{DavAccountInput, DavPreset};
+use reader_core::{
+    CoreError, PositionPrecision, ReaderStore, ReadingDirection, SourcePosition, SourceRelation,
+    SpreadMode, UpsertSourceInput, WorkStatus,
+};
+use tempfile::tempdir;
+
+fn position(page: u32) -> SourcePosition {
+    SourcePosition {
+        chapter_id: None, chapter_title: None, url: Some(r"Z:\private\local-book.pdf".into()),
+        paragraph_index: None, char_offset: None, first_line_snippet: None, kindle_location: None,
+        epub_cfi: None, page_number: Some(page), page_ratio: None, content_hash: None,
+        precision: PositionPrecision::PdfPage, direction: ReadingDirection::HorizontalTb,
+        spread_mode: SpreadMode::Single, updated_at: format!("2026-12-02T00:00:{page:02}Z"),
+    }
+}
+
+fn import(store: &mut ReaderStore, id: &str, hash: char, work: Option<String>) {
+    import_edition(store, id, hash, work, "", "en");
+}
+
+fn import_edition(
+    store: &mut ReaderStore, id: &str, hash: char, work: Option<String>, identity: &str, language: &str,
+) {
+    store.upsert_source_and_position(UpsertSourceInput {
+        source_id: Some(id.into()), target_work_id: work.clone(),
+        relation: work.map(|_| SourceRelation::SameEdition), provider_id: "local-pdf".into(),
+        identity_key: identity.into(), title: "Book".into(), author: "Author".into(),
+        url: r"Z:\private\local-book.pdf".into(), language: Some(language.into()),
+        file_hash: Some(hash.to_string().repeat(64)), file_size: Some(123), edition_label: None,
+        detected_direction: None, direction_pref: None, position: None,
+        series_name: None, volume_number: None, cover_data_url: None,
+    }).unwrap();
+}
+
+fn sync(store: &ReaderStore, adapter: &dyn ProgressSyncAdapter) {
+    let result = sync_with_adapter(store, adapter, "device").unwrap();
+    assert_eq!(result.status, "synced", "{:?}", result.conflicts);
+    assert_eq!(get_sync_state(store, adapter.target_id()).unwrap().pending_changes_count, 0);
+}
+
+fn scenario(adapter: &dyn ProgressSyncAdapter) {
+    let tmp = tempdir().unwrap();
+    let mut a = ReaderStore::open(&tmp.path().join("a.db"), None).unwrap();
+    let mut b = ReaderStore::open(&tmp.path().join("b.db"), None).unwrap();
+
+    import(&mut a, "shared", 'a', None);
+    import(&mut b, "independent", 'a', None);
+    let a_work = a.list_works().unwrap()[0].work_id.clone();
+    let b_work = b.list_works().unwrap()[0].work_id.clone();
+    a.set_work_status(&a_work, WorkStatus::Reading).unwrap();
+    b.set_work_status(&b_work, WorkStatus::Read).unwrap();
+    a.bind_dav_source("shared", "dav-private-identifier", "shelf/book.pdf").unwrap();
+    a.save_local_position("shared", position(10), None).unwrap();
+    let public = a.save_dav_account(DavAccountInput {
+        account_id: "dav-private-identifier".into(), name: "Private".into(), preset: DavPreset::Custom,
+        base_url: "https://dav-private-host.example/dav/".into(), book_root_href: "shelf".into(),
+        sync_href: "progress-v1.json".into(), username: "private-user".into(),
+        secret: "private-password".into(), clear_secret: false,
+    }).unwrap();
+    assert!(!serde_json::to_string(&public).unwrap().contains("private-password"));
+    sync(&a, adapter);
+    sync(&b, adapter);
+    sync(&a, adapter);
+    assert!(b.get_source("independent").unwrap().is_none());
+    assert_eq!(b.get_source("shared").unwrap().unwrap().url, r"Z:\private\local-book.pdf");
+    let b_connection = rusqlite::Connection::open(tmp.path().join("b.db")).unwrap();
+    let aliases: u32 = b_connection.query_row("SELECT COUNT(*) FROM sync_aliases", [], |row| row.get(0)).unwrap();
+    assert_eq!(aliases, 3);
+    assert_eq!(a.get_work(&a_work).unwrap().unwrap().status, WorkStatus::Read);
+
+    import(&mut a, "second", 'b', Some(a_work.clone()));
+    a.bind_dav_source("second", "dav-private-identifier", "shelf/second.pdf").unwrap();
+    a.save_local_position("second", position(3), None).unwrap();
+    sync(&a, adapter);
+    sync(&b, adapter);
+    assert!(b.dav_source_binding("second").unwrap().unwrap().content_missing);
+    let second = b.get_source("second").unwrap().unwrap();
+    assert_eq!(second.url, "");
+    assert_eq!(second.position.unwrap().page_number, Some(3));
+
+    a.save_local_position("second", position(7), None).unwrap();
+    b.save_local_position("shared", position(11), None).unwrap();
+    sync(&a, adapter);
+    sync(&b, adapter);
+    sync(&a, adapter);
+    assert_eq!(a.get_source("shared").unwrap().unwrap().position.unwrap().page_number, Some(11));
+    assert_eq!(b.get_source("second").unwrap().unwrap().position.unwrap().page_number, Some(7));
+
+    a.set_work_status(&a_work, WorkStatus::Unread).unwrap();
+    b.save_local_position("shared", position(12), None).unwrap();
+    sync(&a, adapter);
+    sync(&b, adapter);
+    sync(&a, adapter);
+    assert_eq!(a.get_work(&a_work).unwrap().unwrap().status, WorkStatus::Unread);
+    assert_eq!(a.get_source("shared").unwrap().unwrap().position.unwrap().page_number, Some(12));
+
+    a.set_work_status(&a_work, WorkStatus::Read).unwrap();
+    b.set_work_status(&a_work, WorkStatus::Reading).unwrap();
+    a.save_local_position("shared", position(20), None).unwrap();
+    b.save_local_position("shared", position(2), None).unwrap();
+    sync(&b, adapter);
+    let outcome = sync_with_adapter(&a, adapter, "a").unwrap();
+    assert_eq!(outcome.status, "conflict");
+    assert_eq!(outcome.conflicts.len(), 2);
+    for item in outcome.conflicts {
+        assert!(matches!(resolve_sync_conflict(&a, adapter.target_id(), &item.conflict_id, "old", ConflictChoice::Remote),
+            Err(CoreError::ConflictRevisionMismatch)));
+        let choice = if item.field == "position" { ConflictChoice::Remote } else { ConflictChoice::Local };
+        resolve_sync_conflict(&a, adapter.target_id(), &item.conflict_id, &item.revision, choice).unwrap();
+    }
+    assert_eq!(a.get_source("shared").unwrap().unwrap().position.unwrap().page_number, Some(2));
+    sync(&a, adapter);
+    sync(&b, adapter);
+
+    a.detach_source("shared").unwrap();
+    b.save_local_position("shared", position(5), None).unwrap();
+    sync(&b, adapter);
+    let outcome = sync_with_adapter(&a, adapter, "a").unwrap();
+    let binding = outcome.conflicts.iter().find(|conflict| conflict.field == "binding").unwrap();
+    resolve_sync_conflict(&a, adapter.target_id(), &binding.conflict_id, &binding.revision, ConflictChoice::Remote).unwrap();
+    sync(&a, adapter);
+    sync(&b, adapter);
+    let before = adapter.read().unwrap().unwrap();
+    sync(&a, adapter);
+    sync(&b, adapter);
+    let after = adapter.read().unwrap().unwrap();
+    assert_eq!(before, after);
+    assert_eq!(after.snapshot.works.len(), 1);
+    assert_eq!(after.snapshot.editions.len(), 1);
+    assert_eq!(after.snapshot.sources.len(), 2);
+
+    let mut web = after.snapshot.sources["shared"].clone();
+    web.provider_id = "kindle".into();
+    web.url = Some("https://web-user:web-pass-fixture-42@example.com/book?token=query-secret#fragment-secret".into());
+    let mut payload = after.snapshot.clone();
+    payload.sources.insert("web".into(), web);
+    let bytes = payload.canonical_bytes().unwrap();
+    let json = std::str::from_utf8(&bytes).unwrap();
+    for forbidden in ["local-book.pdf", "private-password", "private-user", "dav-private-host",
+        "dav-private-identifier", "web-user", "web-pass-fixture-42", "query-secret", "fragment-secret",
+        "cookies", "coverPath", "coverDataUrl"]
+    {
+        assert!(!json.contains(forbidden), "leaked {forbidden}");
+    }
+    assert!(json.contains("https://example.com/book"));
+    let raw = String::from_utf8(after.snapshot.canonical_bytes().unwrap()).unwrap();
+    assert!(!raw.contains("private"));
+
+    a.set_sync_offline(true).unwrap();
+    assert!(matches!(sync_with_adapter(&a, adapter, "a"), Err(CoreError::Offline)));
+}
+
+#[test]
+fn two_device_directory() {
+    let tmp = tempdir().unwrap();
+    scenario(&DirectorySyncAdapter::new("target", tmp.path()));
+}
+
+#[test]
+fn two_device_webdav() {
+    let server = DavServer::new();
+    scenario(&WebDavSyncAdapter::new("target", client(&server)));
+}
+
+struct Race<'a> {
+    inner: &'a dyn ProgressSyncAdapter,
+    won: std::cell::Cell<bool>,
+}
+
+impl ProgressSyncAdapter for Race<'_> {
+    fn target_id(&self) -> &str { self.inner.target_id() }
+    fn read(&self) -> Result<Option<VersionedSnapshot>, CoreError> { self.inner.read() }
+    fn compare_and_swap(&self, expected: &ExpectedRevision, snapshot: &SyncSnapshot) -> Result<SyncRevision, CoreError> {
+        if !self.won.replace(true) {
+            assert_eq!(*expected, ExpectedRevision::Missing);
+            self.inner.compare_and_swap(expected, &SyncSnapshot::default())?;
+        }
+        self.inner.compare_and_swap(expected, snapshot)
+    }
+}
+
+fn creation_race(inner: &dyn ProgressSyncAdapter) {
+    let mut store = ReaderStore::open(":memory:".as_ref(), None).unwrap();
+    import(&mut store, "race", 'c', None);
+    let racing = Race { inner, won: std::cell::Cell::new(false) };
+    sync(&store, &racing);
+    assert!(inner.read().unwrap().unwrap().snapshot.sources.contains_key("race"));
+    assert!(matches!(inner.compare_and_swap(&ExpectedRevision::Missing, &SyncSnapshot::default()),
+        Err(CoreError::PreconditionFailed)));
+}
+
+#[test]
+fn both_adapters_retry_creation_races() {
+    let tmp = tempdir().unwrap();
+    creation_race(&DirectorySyncAdapter::new("directory", tmp.path()));
+    let server = DavServer::new();
+    creation_race(&WebDavSyncAdapter::new("dav", client(&server)));
+    assert!(server.state.lock().unwrap().conflicts >= 2);
+}
+
+struct LostResponse<'a>(&'a DavServer, WebDavSyncAdapter);
+
+impl ProgressSyncAdapter for LostResponse<'_> {
+    fn target_id(&self) -> &str { self.1.target_id() }
+    fn read(&self) -> Result<Option<VersionedSnapshot>, CoreError> { self.1.read() }
+    fn compare_and_swap(&self, expected: &ExpectedRevision, snapshot: &SyncSnapshot) -> Result<SyncRevision, CoreError> {
+        {
+            let mut state = self.0.state.lock().unwrap();
+            state.lost_put = true;
+            state.hide_reads = 2;
+        }
+        self.1.compare_and_swap(expected, snapshot)
+    }
+}
+
+#[test]
+fn webdav_validators_auth_and_journal_recovery() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("journal.db");
+    let mut store = ReaderStore::open(&path, None).unwrap();
+    let server = DavServer::new();
+    server.state.lock().unwrap().auth = true;
+    let unauthenticated = reader_core::webdav::WebDavClient::new(reader_core::webdav::WebDavConfig {
+        base_url: format!("{}dav/", server.origin), book_root_href: String::new(),
+        sync_href: "progress-v1.json".into(), username: "wrong".into(), secret: String::new(),
+        preset: DavPreset::Custom,
+    }).unwrap();
+    assert!(matches!(WebDavSyncAdapter::new("auth", unauthenticated).read(), Err(CoreError::AuthRequired)));
+    let adapter = WebDavSyncAdapter::new("journal", client(&server));
+    sync(&store, &adapter);
+    assert!(adapter.read().unwrap().unwrap().revision.starts_with('"'));
+
+    server.state.lock().unwrap().weak = true;
+    assert!(matches!(sync_with_adapter(&store, &adapter, "a"), Err(CoreError::WeakValidator)));
+    server.state.lock().unwrap().weak = false;
+
+    import(&mut store, "lost", 'd', None);
+    let failure = LostResponse(&server, adapter);
+    assert!(sync_with_adapter(&store, &failure, "a").is_err());
+    drop(store);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let count = |table| conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("sync_attempts"), 1);
+    let mut store = ReaderStore::open(&path, None).unwrap();
+    let puts = server.state.lock().unwrap().puts;
+    sync(&store, &failure.1);
+    assert_eq!(count("sync_attempts"), 0);
+    assert_eq!(server.state.lock().unwrap().puts, puts);
+
+    import(&mut store, "no-etag", 'e', None);
+    server.state.lock().unwrap().omit_put_etag = true;
+    sync(&store, &failure.1);
+}
+
+struct EditDuringPut<'a> {
+    inner: &'a dyn ProgressSyncAdapter,
+    db_path: &'a std::path::Path,
+}
+
+impl ProgressSyncAdapter for EditDuringPut<'_> {
+    fn target_id(&self) -> &str { self.inner.target_id() }
+
+    fn read(&self) -> Result<Option<VersionedSnapshot>, CoreError> { self.inner.read() }
+
+    fn compare_and_swap(&self, expected: &ExpectedRevision, snapshot: &SyncSnapshot) -> Result<SyncRevision, CoreError> {
+        let mut store = ReaderStore::open(self.db_path, None)?;
+        assert!(matches!(sync_with_adapter(&store, self.inner, "other"), Err(CoreError::SyncInProgress)));
+        store.save_local_position("local", position(2), None)?;
+        self.inner.compare_and_swap(expected, snapshot)
+    }
+}
+
+fn edits_during_put(adapter: &dyn ProgressSyncAdapter) {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("a.db");
+    let mut store = ReaderStore::open(&path, None).unwrap();
+    import(&mut store, "local", 'f', None);
+    store.save_local_position("local", position(12), None).unwrap();
+    let concurrent = EditDuringPut { inner: adapter, db_path: &path };
+    sync_with_adapter(&store, &concurrent, "a").unwrap();
+    let pending = get_sync_state(&store, adapter.target_id()).unwrap();
+    assert!(pending.pending_changes_count > 0);
+    assert_eq!(store.get_source("local").unwrap().unwrap().position.unwrap().page_number, Some(2));
+    assert_eq!(adapter.read().unwrap().unwrap().snapshot.positions["local"].page_number, Some(12));
+    sync(&store, adapter);
+    assert_eq!(adapter.read().unwrap().unwrap().snapshot.positions["local"].page_number, Some(2));
+}
+
+#[test]
+fn both_adapters_preserve_edits_made_after_capture() {
+    let tmp = tempdir().unwrap();
+    edits_during_put(&DirectorySyncAdapter::new("directory", tmp.path()));
+    let server = DavServer::new();
+    edits_during_put(&WebDavSyncAdapter::new("dav", client(&server)));
+}
+
+fn identity_matches_only_same_edition(adapter: &dyn ProgressSyncAdapter) {
+    let mut a = ReaderStore::open(":memory:".as_ref(), None).unwrap();
+    let mut b = ReaderStore::open(":memory:".as_ref(), None).unwrap();
+    let isbn = "isbn:9789864770014";
+    import_edition(&mut a, "first", '1', None, isbn, "en");
+    import_edition(&mut b, "same-isbn", '2', None, isbn, "en");
+    import_edition(&mut b, "translation", '3', None, isbn, "ja");
+    import(&mut b, "title-only", '4', None);
+    sync(&a, adapter);
+    let first = sync_with_adapter(&b, adapter, "b").unwrap();
+    assert_eq!(first.status, "conflict");
+    assert_eq!(first.conflicts.len(), 1);
+    let conflict = &first.conflicts[0];
+    assert_eq!(conflict.field, "fileHash");
+    assert!(conflict.base.is_none());
+    resolve_sync_conflict(&b, adapter.target_id(), &conflict.conflict_id,
+        &conflict.revision, ConflictChoice::Local).unwrap();
+    sync(&b, adapter);
+    sync(&a, adapter);
+    let snapshot = adapter.read().unwrap().unwrap().snapshot;
+    assert_eq!(snapshot.works.len(), 3);
+    assert_eq!(snapshot.editions.len(), 3);
+    assert_eq!(snapshot.sources.len(), 3);
+    assert!(snapshot.sources.contains_key("first"));
+    assert!(snapshot.sources.contains_key("translation"));
+    assert!(snapshot.sources.contains_key("title-only"));
+    assert!(a.get_source("first").unwrap().unwrap().content_missing);
+}
+
+#[test]
+fn both_adapters_match_trusted_identity_and_keep_other_editions() {
+    let tmp = tempdir().unwrap();
+    identity_matches_only_same_edition(&DirectorySyncAdapter::new("directory", tmp.path()));
+    let server = DavServer::new();
+    identity_matches_only_same_edition(&WebDavSyncAdapter::new("dav", client(&server)));
+}
+
+
+#[test]
+fn lost_put_is_recovered_after_a_thousand_subsequent_writes() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("recover.db");
+    let mut a = ReaderStore::open(&path, None).unwrap();
+    let mut b = ReaderStore::open(":memory:".as_ref(), None).unwrap();
+    let server = DavServer::new();
+    let adapter = WebDavSyncAdapter::new("ancestor", client(&server));
+    import(&mut a, "shared", 'a', None);
+    import(&mut a, "other", 'b', None);
+    a.save_local_position("shared", position(1), None).unwrap();
+    assert_eq!(sync_with_adapter(&a, &adapter, "a").unwrap().status, "synced");
+    sync(&b, &adapter);
+
+    a.save_local_position("shared", position(2), None).unwrap();
+    let failure = LostResponse(&server, adapter);
+    assert!(sync_with_adapter(&a, &failure, "a").is_err());
+    let journal = rusqlite::Connection::open(&path).unwrap();
+    let (operation, device, seq): (String, String, u64) = journal.query_row(
+        "SELECT operation_id,device_id,device_seq FROM sync_attempts", [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_eq!(device, "a");
+    assert_eq!(seq, 2);
+    a.save_local_position("other", position(8), None).unwrap();
+
+    let adapter = &failure.1;
+    sync(&b, adapter);
+    for page in 3..1003 {
+        b.save_local_position("shared", position(page), None).unwrap();
+        sync(&b, adapter);
+    }
+    let advanced = adapter.read().unwrap().unwrap().snapshot;
+    assert_ne!(advanced.operation_id.as_deref(), Some(operation.as_str()));
+    assert!(!advanced.ancestor_operation_ids.contains(&operation));
+    assert_eq!(advanced.device_seqs.get(&device), Some(&seq));
+    assert_eq!(advanced.device_seqs["device"], 1000);
+
+    let recovered = sync_with_adapter(&a, adapter, "a").unwrap();
+    assert_eq!(recovered.status, "synced");
+    let final_state = adapter.read().unwrap().unwrap().snapshot;
+    assert_ne!(final_state.operation_id, advanced.operation_id);
+    assert_eq!(final_state.ancestor_operation_ids.last(), advanced.operation_id.as_ref());
+    assert_eq!(final_state.device_seqs["a"], seq + 1);
+    assert_eq!(final_state.positions["shared"].page_number, Some(1002));
+    assert_eq!(final_state.positions["other"].page_number, Some(8));
+    let attempts: u32 = journal.query_row("SELECT COUNT(*) FROM sync_attempts", [], |row| row.get(0)).unwrap();
+    assert_eq!(attempts, 0);
+}
+
+#[test]
+fn resolving_old_conflict_refreshes_newer_local_edit() {
+    let tmp = tempdir().unwrap();
+    let adapter = DirectorySyncAdapter::new("revision", tmp.path());
+    let mut a = ReaderStore::open(":memory:".as_ref(), None).unwrap();
+    let mut b = ReaderStore::open(":memory:".as_ref(), None).unwrap();
+    import(&mut a, "shared", 'a', None);
+    a.save_local_position("shared", position(1), None).unwrap();
+    sync(&a, &adapter);
+    sync(&b, &adapter);
+    a.save_local_position("shared", position(2), None).unwrap();
+    b.save_local_position("shared", position(3), None).unwrap();
+    sync(&b, &adapter);
+
+    let outcome = sync_with_adapter(&a, &adapter, "a").unwrap();
+    let conflict = &outcome.conflicts[0];
+    a.save_local_position("shared", position(4), None).unwrap();
+    assert!(matches!(resolve_sync_conflict(&a, "revision", &conflict.conflict_id,
+        &conflict.revision, ConflictChoice::Remote), Err(CoreError::ConflictRevisionMismatch)));
+    assert_eq!(a.get_source("shared").unwrap().unwrap().position.unwrap().page_number, Some(4));
+    let state = get_sync_state(&a, "revision").unwrap();
+    let refreshed = &state.conflicts[0];
+    assert_eq!(refreshed.conflict_id, conflict.conflict_id);
+    assert_ne!(refreshed.revision, conflict.revision);
+    assert_eq!(refreshed.local["pageNumber"], 4);
+    assert!(resolve_sync_conflict(&a, "revision", &refreshed.conflict_id,
+        &refreshed.revision, ConflictChoice::Local).unwrap().is_empty());
+    assert_eq!(get_sync_state(&a, "revision").unwrap().last_revision.as_deref(),
+        Some(conflict.revision.as_str()));
+    sync(&a, &adapter);
+    assert_eq!(adapter.read().unwrap().unwrap().snapshot.positions["shared"].page_number, Some(4));
+}
+
+#[test]
+fn first_sync_reconciliation_reports_divergent_metadata_and_keeps_highest_status() {
+    let tmp = tempdir().unwrap();
+    let adapter = DirectorySyncAdapter::new("first", tmp.path());
+    let mut remote = ReaderStore::open(":memory:".as_ref(), None).unwrap();
+    let local_path = tmp.path().join("local.db");
+    let mut local = ReaderStore::open(&local_path, None).unwrap();
+    import(&mut remote, "published", 'a', None);
+    import(&mut local, "independent", 'a', None);
+    let work = remote.list_works().unwrap()[0].work_id.clone();
+    remote.set_work_status(&work, WorkStatus::Read).unwrap();
+    remote.save_local_position("published", position(3), None).unwrap();
+    sync(&remote, &adapter);
+    local.save_local_position("independent", position(2), None).unwrap();
+    let conn = rusqlite::Connection::open(&local_path).unwrap();
+    conn.execute("UPDATE works SET title='Local title', author='Local author'", []).unwrap();
+
+    let outcome = sync_with_adapter(&local, &adapter, "local").unwrap();
+    assert_eq!(outcome.status, "conflict");
+    for (kind, field) in [("work", "title"), ("work", "author"), ("position", "position")] {
+        let conflict = outcome.conflicts.iter().find(|c| c.entity_kind == kind && c.field == field).unwrap();
+        assert!(conflict.base.is_none());
+    }
+    assert_eq!(outcome.conflicts.len(), 3);
+    let merged = local.get_work(&work).unwrap().unwrap();
+    assert_eq!(merged.title, "Local title");
+    assert_eq!(merged.status, WorkStatus::Read);
+    assert_eq!(adapter.read().unwrap().unwrap().snapshot.works[&work].title, "Book");
+}
+
+#[test]
+fn first_sync_title_resolution_keeps_local_only_author_pending() {
+    let tmp = tempdir().unwrap();
+    let adapter = DirectorySyncAdapter::new("first-author", tmp.path());
+    let local_path = tmp.path().join("local.db");
+    let remote_path = tmp.path().join("remote.db");
+    let mut local = ReaderStore::open(&local_path, None).unwrap();
+    let mut remote = ReaderStore::open(&remote_path, None).unwrap();
+    import(&mut local, "local", 'a', None);
+    import(&mut remote, "remote", 'a', None);
+    let local_db = rusqlite::Connection::open(&local_path).unwrap();
+    let remote_db = rusqlite::Connection::open(&remote_path).unwrap();
+    local_db.execute("UPDATE works SET title='Local title', author='Local author'", []).unwrap();
+    remote_db.execute("UPDATE works SET title='Remote title', author=''", []).unwrap();
+    sync(&remote, &adapter);
+
+    for _ in 0..2 {
+        let outcome = sync_with_adapter(&local, &adapter, "local").unwrap();
+        assert_eq!(outcome.conflicts.len(), 1);
+        assert_eq!(outcome.conflicts[0].field, "title");
+        assert!(outcome.conflicts[0].base.is_none());
+    }
+    let state = get_sync_state(&local, adapter.target_id()).unwrap();
+    let conflict = &state.conflicts[0];
+    resolve_sync_conflict(&local, adapter.target_id(), &conflict.conflict_id,
+        &conflict.revision, ConflictChoice::Remote).unwrap();
+    assert!(get_sync_state(&local, adapter.target_id()).unwrap().pending_changes_count > 0);
+    sync(&local, &adapter);
+    let published = adapter.read().unwrap().unwrap();
+    assert_eq!(published.snapshot.works.len(), 1);
+    let work = &published.snapshot.works[&conflict.entity_key];
+    assert_eq!(work.title, "Remote title");
+    assert_eq!(work.author, "Local author");
+}
+
+#[test]
+fn remote_author_revert_survives_title_conflict_resolution() {
+    let tmp = tempdir().unwrap();
+    let adapter = DirectorySyncAdapter::new("author-revert", tmp.path());
+    let local_path = tmp.path().join("local.db");
+    let remote_path = tmp.path().join("remote.db");
+    let mut local = ReaderStore::open(&local_path, None).unwrap();
+    let remote = ReaderStore::open(&remote_path, None).unwrap();
+    import(&mut local, "shared", 'a', None);
+    let local_db = rusqlite::Connection::open(&local_path).unwrap();
+    let remote_db = rusqlite::Connection::open(&remote_path).unwrap();
+    local_db.execute("UPDATE works SET author='A'", []).unwrap();
+    sync(&local, &adapter);
+    sync(&remote, &adapter);
+
+    local_db.execute("UPDATE works SET title='Local title'", []).unwrap();
+    let work_id = local.list_works().unwrap()[0].work_id.clone();
+    local.set_work_status(&work_id, WorkStatus::Reading).unwrap();
+    remote_db.execute("UPDATE works SET title='Remote title', author='B'", []).unwrap();
+    sync(&remote, &adapter);
+    let outcome = sync_with_adapter(&local, &adapter, "local").unwrap();
+    assert_eq!(outcome.conflicts.len(), 1);
+    let conflict = &outcome.conflicts[0];
+    assert_eq!(conflict.field, "title");
+    assert_eq!(conflict.base, Some(serde_json::json!("Book")));
+    assert_eq!(get_sync_state(&local, adapter.target_id()).unwrap().last_revision, outcome.revision);
+    assert_eq!(local.get_work(&conflict.entity_key).unwrap().unwrap().author, "B");
+
+    remote_db.execute("UPDATE works SET author='A'", []).unwrap();
+    sync(&remote, &adapter);
+    resolve_sync_conflict(&local, adapter.target_id(), &conflict.conflict_id,
+        &conflict.revision, ConflictChoice::Local).unwrap();
+    sync(&local, &adapter);
+    assert_eq!(local.get_work(&conflict.entity_key).unwrap().unwrap().author, "A");
+    let published = adapter.read().unwrap().unwrap().snapshot;
+    let work = &published.works[&conflict.entity_key];
+    assert_eq!(work.title, "Local title");
+    assert_eq!(work.author, "A");
+    assert_eq!(work.status, WorkStatus::Reading);
+}
+
+#[test]
+fn sync_chapter_ids_remove_signed_url_data_and_local_paths() {
+    let tmp = tempdir().unwrap();
+    let adapter = DirectorySyncAdapter::new("chapters", tmp.path());
+    let mut store = ReaderStore::open(":memory:".as_ref(), None).unwrap();
+    import(&mut store, "source", 'a', None);
+    for (index, (raw, portable)) in [
+        ("HTTPS://web-user:password@example.com/chapter?sig=private#fragment", Some("https://example.com/chapter")),
+        (r"C:\private\chapter.txt", None),
+        (r"\\server\private\chapter.txt", None),
+        ("/home/user/books/chapter.txt", None),
+        ("OEBPS/chapter-1.xhtml", Some("OEBPS/chapter-1.xhtml")),
+        ("chapters/12.xhtml?token=private:value#fragment", Some("chapters/12.xhtml")),
+        ("chapters/13.xhtml#fragment", Some("chapters/13.xhtml")),
+        ("12345", Some("12345")),
+        ("section-3", Some("section-3")),
+    ].into_iter().enumerate() {
+        let mut value = position((index + 1) as u32);
+        value.chapter_id = Some(raw.into());
+        store.save_local_position("source", value, None).unwrap();
+        sync(&store, &adapter);
+        let snapshot = adapter.read().unwrap().unwrap().snapshot;
+        assert_eq!(snapshot.positions["source"].chapter_id.as_deref(), portable);
+    }
+}
+
+#[test]
+fn commit_time_position_conflict_persists_with_a_partial_baseline() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("local.db");
+    let mut local = ReaderStore::open(&path, None).unwrap();
+    let mut remote = ReaderStore::open(":memory:".as_ref(), None).unwrap();
+    let adapter = DirectorySyncAdapter::new("commit-conflict", tmp.path());
+    for (id, hash) in [("local", 'a'), ("upload", 'b'), ("download", 'c')] {
+        import(&mut local, id, hash, None);
+        local.save_local_position(id, position(1), None).unwrap();
+    }
+    sync_with_adapter(&local, &adapter, "local").unwrap();
+    sync_with_adapter(&remote, &adapter, "remote").unwrap();
+    remote.save_local_position("local", position(3), None).unwrap();
+    remote.save_local_position("download", position(4), None).unwrap();
+    sync_with_adapter(&remote, &adapter, "remote").unwrap();
+    local.save_local_position("upload", position(5), None).unwrap();
+
+    let concurrent = EditDuringPut { inner: &adapter, db_path: &path };
+    let outcome = sync_with_adapter(&local, &concurrent, "local").unwrap();
+    assert_eq!(outcome.status, "conflict");
+    assert_eq!(outcome.conflicts.len(), 1);
+    let conflict = &outcome.conflicts[0];
+    assert_eq!(conflict.entity_key, "local");
+    assert_eq!(conflict.base.as_ref().unwrap()["pageNumber"], 1);
+    assert_eq!(conflict.local["pageNumber"], 2);
+    assert_eq!(conflict.remote["pageNumber"], 3);
+    assert_eq!(outcome.revision.as_deref(), Some(conflict.revision.as_str()));
+    let state = get_sync_state(&local, adapter.target_id()).unwrap();
+    assert_eq!(state.conflicts, outcome.conflicts);
+    assert_eq!(local.get_source("download").unwrap().unwrap().position.unwrap().page_number, Some(4));
+    let published = adapter.read().unwrap().unwrap();
+    assert_eq!(published.revision, conflict.revision);
+    assert_eq!(published.snapshot.positions["upload"].page_number, Some(5));
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let baseline: String = conn.query_row(
+        "SELECT snapshot_json FROM sync_baselines WHERE target_id=?1",
+        [adapter.target_id()], |row| row.get(0),
+    ).unwrap();
+    let mut expected_baseline = published.snapshot;
+    expected_baseline.positions.insert("local".into(),
+        serde_json::from_value(conflict.base.clone().unwrap()).unwrap());
+    assert_eq!(SyncSnapshot::from_bytes(baseline.as_bytes()).unwrap(), expected_baseline);
+
+    let retry = sync_with_adapter(&local, &adapter, "local").unwrap();
+    assert_eq!(retry.status, "conflict");
+    assert_eq!(retry.conflicts.len(), 1);
+    let conflict = &retry.conflicts[0];
+    resolve_sync_conflict(&local, adapter.target_id(), &conflict.conflict_id,
+        &conflict.revision, ConflictChoice::Remote).unwrap();
+    let settled = sync_with_adapter(&local, &adapter, "local").unwrap();
+    assert_eq!(settled.status, "synced");
+    assert_eq!(local.get_source("local").unwrap().unwrap().position.unwrap().page_number, Some(3));
+}

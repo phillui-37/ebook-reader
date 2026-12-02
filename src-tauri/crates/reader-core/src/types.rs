@@ -3,6 +3,72 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DavPreset {
+    Nextcloud,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DavAccountPublic {
+    pub account_id: String,
+    pub name: String,
+    pub preset: DavPreset,
+    pub base_url: String,
+    pub book_root_href: String,
+    pub sync_href: String,
+    pub username: String,
+    pub has_credential: bool,
+    pub updated_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DavAccountInput {
+    pub account_id: String,
+    pub name: String,
+    pub preset: DavPreset,
+    pub base_url: String,
+    pub book_root_href: String,
+    pub sync_href: String,
+    pub username: String,
+    #[serde(default, alias = "password")]
+    pub secret: String,
+    #[serde(default)]
+    pub clear_secret: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DavConnectionStatus {
+    pub status: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DavEntry {
+    pub href: String,
+    pub display_name: String,
+    pub is_collection: bool,
+    pub content_length: Option<u64>,
+    pub etag: Option<String>,
+    pub content_type: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DavDownloadMeta {
+    pub framed_complete: bool,
+    pub received_bytes: u64,
+    pub content_length: Option<u64>,
+    pub etag: Option<String>,
+    pub status: u16,
+}
+
+
 use crate::error::CoreError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -431,6 +497,12 @@ pub struct SourceRecord {
     #[serde(default)]
     pub detected_direction: Option<ReadingDirection>,
     pub direction_pref: ReadingDirection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dav_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dav_href: Option<String>,
+    #[serde(default)]
+    pub content_missing: bool,
     #[serde(default)]
     pub position: Option<SourcePosition>,
 }
