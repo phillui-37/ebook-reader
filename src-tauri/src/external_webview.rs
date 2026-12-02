@@ -88,6 +88,55 @@ mod desktop {
         Ok(())
     }
 
+    pub async fn back(app: &AppHandle) -> Result<tauri_plugin_external_webview::BackResult, String> {
+        let state = app.state::<ExternalWebviewState>();
+        let visible = state.layout.lock().map_err(|e| e.to_string())?.visible;
+        let webview = state.webview.lock().map_err(|e| e.to_string())?.clone();
+        let Some(webview) = webview.filter(|_| visible) else {
+            return Ok(tauri_plugin_external_webview::BackResult { handled: false });
+        };
+        let (send, receive) = oneshot::channel();
+        webview.with_webview(move |view| {
+            let _ = send.send(go_back(view));
+        }).map_err(|error| error.to_string())?;
+        let handled = tokio::time::timeout(Duration::from_secs(2), receive)
+            .await.map_err(|_| "Timed out checking external WebView history".to_string())?
+            .map_err(|error| error.to_string())??;
+        Ok(tauri_plugin_external_webview::BackResult { handled })
+    }
+
+    #[cfg(target_os = "windows")]
+    fn go_back(view: tauri::webview::PlatformWebview) -> Result<bool, String> {
+        // with_webview runs on the owning WebView2 UI thread.
+        unsafe {
+            let core = view.controller().CoreWebView2().map_err(|error| error.to_string())?;
+            let mut can_go_back = Default::default();
+            core.CanGoBack(&mut can_go_back).map_err(|error| error.to_string())?;
+            if can_go_back.as_bool() {
+                core.GoBack().map_err(|error| error.to_string())?;
+            }
+            Ok(can_go_back.as_bool())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn go_back(view: tauri::webview::PlatformWebview) -> Result<bool, String> {
+        use webkit2gtk::WebViewExt as _;
+        let view = view.inner();
+        let can_go_back = view.can_go_back();
+        if can_go_back {
+            view.go_back();
+        }
+        Ok(can_go_back)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn go_back(view: tauri::webview::PlatformWebview) -> Result<bool, String> {
+        // Tauri supplies a live WKWebView on its owning main thread.
+        let view = unsafe { &*view.inner().cast::<objc2_web_kit::WKWebView>() };
+        Ok(unsafe { view.canGoBack() && view.goBack().is_some() })
+    }
+
     pub fn current_url(app: &AppHandle) -> Option<String> {
         let state = app.state::<ExternalWebviewState>();
         let guard = state.webview.lock().ok()?;
@@ -266,7 +315,7 @@ mod desktop {
 }
 
 #[cfg(desktop)]
-pub use desktop::{sync_bounds, ExternalWebviewState};
+pub use desktop::{back, sync_bounds, ExternalWebviewState};
 
 #[cfg(desktop)]
 pub async fn current_url(app: &AppHandle) -> Option<String> {
@@ -502,3 +551,6 @@ pub async fn snapshot_html(app: &AppHandle) -> Result<(String, String), String> 
     let snapshot = read_page_snapshot(app).await?;
     Ok((snapshot.url, snapshot.html))
 }
+
+#[cfg(target_os = "android")]
+pub use tauri_plugin_external_webview::go_back as back;

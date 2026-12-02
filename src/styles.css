@@ -603,3 +603,53 @@ th { font-weight: 700; color: var(--dim); font-size: 13px; white-space: nowrap; 
   width: auto;
   margin: 0;
 }
+
+.local-viewport[data-hinge-side="left"] {
+  --hinge-offset: calc((var(--hinge-right) + var(--hinge-gap)) / -2);
+  transform: translateX(var(--hinge-offset));
+}
+.local-viewport[data-hinge-side="right"] {
+  --hinge-offset: calc((var(--hinge-left) + var(--hinge-gap)) / 2);
+  transform: translateX(var(--hinge-offset));
+}
+.local-viewport[data-segmented-text="true"] {
+  overflow: hidden;
+  transform: translateX(var(--segment-offset));
+}
+.local-viewport[data-segmented-text="true"][data-dir="horizontal-tb"][data-paired="true"] > .local-content {
+  column-count: 2;
+}
+.local-viewport[data-segmented-text="true"] > .local-content {
+  position: relative;
+}
+.local-viewport[data-segmented-text="true"] > .local-content::after {
+  /* Give the last spread enough scroll range to align with its segment. */
+  position: absolute;
+  content: "";
+  inline-size: 1px;
+  block-size: 1px;
+  top: 0;
+  left: calc(var(--last-page-end, 1px) - 1px);
+}
+.local-viewport[data-segmented-text="true"][data-dir="vertical-rl"] > .local-content::after {
+  left: auto;
+  right: calc(var(--last-page-end, 1px) - 1px);
+}
+.local-viewport.local-hinge-page {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  pointer-events: none;
+  transform: translate(-50%, -50%) translateX(var(--segment-offset));
+}
+.local-viewport[data-segmented="true"][data-paired="true"] :is(.pdf-spread, .epub-image-spread) {
+  display: grid;
+  grid-template-columns: minmax(0, var(--hinge-left)) minmax(0, var(--hinge-right));
+  column-gap: var(--hinge-gap);
+  justify-items: center;
+  padding-inline: 0;
+}
+.local-viewport[data-segmented="true"][data-paired="true"] :is(.pdf-spread, .epub-image-spread).rtl {
+  grid-template-columns: minmax(0, var(--hinge-right)) minmax(0, var(--hinge-left));
+  direction: rtl;
+}

@@ -22,6 +22,7 @@ import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import org.json.JSONObject
 import java.util.UUID
+import java.lang.ref.WeakReference
 
 @InvokeArg
 class OpenArgs {
@@ -41,8 +42,87 @@ class EvalJsArgs {
     var timeoutMs: Long = 10_250
 }
 
+@InvokeArg
+class BackResultArgs {
+    var requestId: Int = 0
+    var handled: Boolean = false
+    var accepted: Boolean = false
+}
+
 @TauriPlugin
 class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
+    companion object {
+        private var active: WeakReference<ExternalWebViewPlugin>? = null
+
+        fun forActivity(activity: Activity): ExternalWebViewPlugin? =
+            active?.get()?.takeIf { it.activity === activity }
+    }
+
+    override fun load(webView: WebView) {
+        active = WeakReference(this)
+    }
+
+    private var nextBackId = 0
+    private data class PendingBack(val id: Int, val timeout: Runnable)
+    private var pendingBack: PendingBack? = null
+    private var foreground = true
+
+    private fun completeBack(id: Int, handled: Boolean) {
+        val pending = pendingBack ?: return
+        if (pending.id != id) return
+        pendingBack = null
+        handler.removeCallbacks(pending.timeout)
+        if (!handled && foreground) activity.moveTaskToBack(true)
+    }
+
+    fun requestBack(): Boolean {
+        if (pendingBack != null) return true
+        if (!hasListener("app-back-requested")) return false
+        val id = ++nextBackId
+        val timeout = Runnable { completeBack(id, handled = false) }
+        pendingBack = PendingBack(id, timeout)
+        handler.postDelayed(timeout, 1_500L)
+        trigger("app-back-requested", JSObject().apply { put("requestId", id) })
+        return true
+    }
+
+    fun lifecycle(state: String) {
+        when (state) {
+            "paused" -> {
+                foreground = false
+                pendingBack?.let { completeBack(it.id, handled = true) }
+            }
+            "resumed" -> foreground = true
+            "resized" -> webView?.let { attach(it) }
+        }
+        trigger("app-lifecycle-state", JSObject().apply { put("state", state) })
+    }
+
+    @Command
+    fun goBack(invoke: Invoke) {
+        activity.runOnUiThread {
+            val view = webView
+            val handled = view != null && view.visibility == View.VISIBLE && view.canGoBack()
+            if (handled) view?.goBack()
+            invoke.resolve(JSObject().apply { put("handled", handled) })
+        }
+    }
+
+    @Command
+    fun notifyBackUnhandled(invoke: Invoke) {
+        val args = invoke.parseArgs(BackResultArgs::class.java)
+        activity.runOnUiThread {
+            if (args.accepted) {
+                pendingBack?.takeIf { it.id == args.requestId }?.let {
+                    handler.removeCallbacks(it.timeout)
+                }
+            } else {
+                completeBack(args.requestId, args.handled)
+            }
+            invoke.resolve(JSObject())
+        }
+    }
+
     private var webView: WebView? = null
     private var headerHeight = 48.0
     private data class PendingEval(val invoke: Invoke, val timeout: Runnable)

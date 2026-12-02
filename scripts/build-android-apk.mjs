@@ -1,88 +1,59 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, "..");
-const sdkDir = process.env.ANDROID_HOME || "C:\\Users\\user\\AppData\\Local\\Android\\Sdk";
-const javaHome = process.env.JAVA_HOME || "C:\\Program Files\\Android\\Android Studio\\jbr";
-const ndkRoot = path.join(sdkDir, "ndk");
-const ndkVersions = fs.existsSync(ndkRoot) ? fs.readdirSync(ndkRoot).sort() : [];
-const ndkHome = process.env.NDK_HOME || (ndkVersions.length ? path.join(ndkRoot, ndkVersions.at(-1)) : "");
-
-const env = {
-  ...process.env,
-  JAVA_HOME: javaHome,
-  ANDROID_HOME: sdkDir,
-  NDK_HOME: ndkHome,
-};
-
-console.log("[1/3] Building Rust Android library (x86_64) via Tauri CLI...");
-const tauriRes = spawnSync(
-  "cmd.exe",
-  ["/d", "/c", "npm.cmd run tauri -- android build --apk --debug --target x86_64"],
-  { cwd: repoRoot, env, encoding: "utf8" },
-);
-
-const combinedOut = `${tauriRes.stdout || ""}\n${tauriRes.stderr || ""}`;
-const builtSo = path.join(repoRoot, "src-tauri", "target", "x86_64-linux-android", "debug", "libyean_reader_lib.so");
-
-if (tauriRes.status !== 0 && !combinedOut.toLowerCase().includes("symbolic link")) {
-  console.error(combinedOut);
-  process.exit(tauriRes.status || 1);
-}
-if (!fs.existsSync(builtSo)) {
-  console.error("Expected built Android library missing:", builtSo);
-  console.error(combinedOut);
-  process.exit(1);
+const repoRoot = fileURLToPath(new URL("../", import.meta.url));
+const args = process.argv.slice(2);
+const options = new Map();
+for (let i = 0; i < args.length; i += 2) {
+  const [flag, value] = args.slice(i, i + 2);
+  const allowed = flag === "--abi" ? ["x86_64", "arm64"] : flag === "--mode" ? ["debug", "release"] : [];
+  if (!allowed.includes(value) || options.has(flag)) {
+    throw new Error("Usage: build-android-apk.mjs [--abi x86_64|arm64] [--mode debug|release]");
+  }
+  options.set(flag, value);
 }
 
-console.log("[2/3] Staging JNI libraries into jniLibs/x86_64 (Windows non-symlink mode)...");
-const jniDir = path.join(repoRoot, "src-tauri", "gen", "android", "app", "src", "main", "jniLibs", "x86_64");
-fs.mkdirSync(jniDir, { recursive: true });
-fs.copyFileSync(builtSo, path.join(jniDir, "libyean_reader_lib.so"));
+const abi = options.get("--abi") ?? "x86_64";
+const mode = options.get("--mode") ?? "debug";
+const target = abi === "arm64" ? "aarch64" : abi;
+const env = { ...process.env };
+env.ANDROID_HOME ||= env.ANDROID_SDK_ROOT;
+if (!env.ANDROID_HOME) throw new Error("Set ANDROID_HOME to the Android SDK directory");
+const ndkRoot = path.join(env.ANDROID_HOME, "ndk");
+if (!env.NDK_HOME && fs.existsSync(ndkRoot)) {
+  const versions = fs.readdirSync(ndkRoot).filter((entry) => /^\d+\.\d+\.\d+$/.test(entry))
+    .sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+  if (versions.length) env.NDK_HOME = path.join(ndkRoot, versions.at(-1));
+}
+if (!env.NDK_HOME) throw new Error("Install the Android NDK or set NDK_HOME");
 
-const cxxShared = path.join(
-  ndkHome,
-  "toolchains",
-  "llvm",
-  "prebuilt",
-  "windows-x86_64",
-  "sysroot",
-  "usr",
-  "lib",
-  "x86_64-linux-android",
-  "libc++_shared.so",
-);
-if (fs.existsSync(cxxShared)) {
-  fs.copyFileSync(cxxShared, path.join(jniDir, "libc++_shared.so"));
+const signingVars = ["ANDROID_KEYSTORE_PATH", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD"];
+if (mode === "debug") {
+  for (const key of signingVars) delete env[key];
+}
+const signing = signingVars.some((key) => env[key]);
+if (signing) {
+  if (!signingVars.every((key) => env[key]?.trim())) throw new Error("Set all four ANDROID_* signing variables");
+  env.ANDROID_KEYSTORE_PATH = path.resolve(env.ANDROID_KEYSTORE_PATH);
+  if (!fs.statSync(env.ANDROID_KEYSTORE_PATH).isFile()) throw new Error("Android keystore must be a file");
 }
 
-console.log("[3/3] Assembling debug-signed APK via Gradle...");
-const gradlew = path.join(repoRoot, "src-tauri", "gen", "android", "gradlew.bat");
-const gradleDir = path.join(repoRoot, "src-tauri", "gen", "android");
-const gradleRes = spawnSync(
-  "cmd.exe",
-  ["/d", "/c", "gradlew.bat assembleX86_64Debug -x rustBuildX86_64Debug --no-daemon"],
-  { cwd: gradleDir, env, stdio: "inherit" },
-);
-if (gradleRes.status !== 0) {
-  process.exit(gradleRes.status || 1);
-}
+const output = path.join(repoRoot, "src-tauri/gen/android/app/build/outputs/apk", abi, mode);
+const cli = path.join(repoRoot, "node_modules/@tauri-apps/cli/tauri.js");
+execFileSync(process.execPath, [cli, "android", "build", "--apk", "--split-per-abi", "--target", target,
+  ...(mode === "debug" ? ["--debug"] : []),
+], { cwd: repoRoot, env, stdio: "inherit" });
 
-const apkSrc = path.join(
-  gradleDir,
-  "app",
-  "build",
-  "outputs",
-  "apk",
-  "x86_64",
-  "debug",
-  "app-x86_64-debug.apk",
-);
+const metadata = JSON.parse(fs.readFileSync(path.join(output, "output-metadata.json"), "utf8"));
+const apkName = metadata.elements?.length === 1 ? metadata.elements[0].outputFile : undefined;
+if (!apkName || path.basename(apkName) !== apkName || !apkName.endsWith(".apk")) {
+  throw new Error("Gradle did not report a valid APK");
+}
+const apkSource = path.join(output, apkName);
 const artifactDir = path.join(repoRoot, "artifacts");
 fs.mkdirSync(artifactDir, { recursive: true });
-const apkDest = path.join(artifactDir, "yean-reader-android-x86_64-debug.apk");
-fs.copyFileSync(apkSrc, apkDest);
-console.log(`Created Android emulator APK: ${apkDest}`);
+const dest = path.join(artifactDir, "yean-reader-android-" + abi + "-" + mode + ".apk");
+fs.copyFileSync(apkSource, dest);
+console.log("Created APK: " + dest + (mode === "release" && !signing ? " (unsigned)" : ""));

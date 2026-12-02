@@ -19,8 +19,11 @@ declare module "node:assert/strict" {
 
 declare module "node:fs" {
   const fs: {
+    mkdirSync(path: string): void;
+    realpathSync(path: string): string;
+    readdirSync(path: string): string[];
     mkdtempSync(prefix: string): string;
-    writeFileSync(file: string, data: string, encoding: string): void;
+    writeFileSync(file: string, data: string, encoding?: string): void;
     rmSync(target: string, options?: { recursive?: boolean; force?: boolean }): void;
   };
   export default fs;
@@ -35,6 +38,8 @@ declare module "node:os" {
 
 declare module "node:path" {
   const path: {
+    dirname(path: string): string;
+    resolve(...paths: string[]): string;
     join(...paths: string[]): string;
   };
   export default path;

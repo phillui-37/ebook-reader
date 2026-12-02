@@ -1,0 +1,42 @@
+# Stage 3 WebDAV cache and progress sync
+
+WebDAV provides two independent services. The book cache downloads EPUB, PDF and TXT for local reading. Progress sync exchanges a versioned JSON snapshot. Each device configures its own account, credentials and local book bindings.
+
+## WebDAV book cache
+
+- Nextcloud resolves the user's DAV collection from the server URL, including an installation subpath. Custom WebDAV accepts a collection URL. Paths are collection-relative and validated before use. Authentication uses HTTPS except for loopback test servers. Requests refuse redirects and public account responses redact credentials.
+- Listings report format, remote metadata and cache status. A cached book is opened through the local reader. Before use, the cache verifies local size and SHA-256 and can refresh stale content when online. Offline mode uses a verified local copy, with a stale indicator when applicable.
+- Downloads stream into unique `.part` files. The cache verifies completeness and any expected length, strong validator or SHA-256 before publishing a verified blob and recording its metadata. An interrupted or invalid download leaves the previous verified copy available. Publication checks the account and competing cache writes.
+- Binding or relinking a synced source compares the expected content identity. A mismatch requires a separate confirmation tied to the candidate hash and source revision. If either changed, the client must present the new inspection and request confirmation again.
+
+## Adapter contract
+
+`ProgressSyncAdapter` in `reader-core/src/sync.rs` exposes `target_id()`, `read() -> Option<VersionedSnapshot>`, and `compare_and_swap(expected, snapshot) -> SyncRevision`. Operations return a `Result`. A revision is opaque, and the expected value is either `Missing` or `Exact(revision)`.
+
+- `WebDavSyncAdapter` reads the configured remote resource (default `.yean-reader/progress-v1.json` relative to the collection root). Create the parent collection before first use. A present resource needs a strong ETag. Writes use `If-None-Match: *` for creation and `If-Match` for replacement. When the write outcome is uncertain, a read-back can confirm an identical canonical snapshot.
+- `DirectorySyncAdapter` uses `progress-v1.json` in the configured shared directory, defaulting to `sync-test-dir` under app data. It uses a content digest for the revision and serializes comparison and atomic replacement under a writer lock.
+
+## Snapshot privacy allowlist
+
+Schema v1 includes `schemaVersion`, optional `operationId`, `ancestorOperationIds` and `deviceSeqs`, and maps of `works`, `editions`, `sources`, `positions` and `tombstones`. The types reject unknown snapshot fields. The projection and sanitizer define the canonical export.
+
+- Works carry bibliographic title, author, series and volume, status, and record timestamps and deletion state. Editions carry work IDs, labels, timestamps and deletion state.
+- Sources carry their work/edition IDs, provider, portable identity, optional file hash and size, source bibliographic metadata and direction. A source may carry a validated DAV-relative href or a sanitized HTTP(S) URL. URL credentials, fragments and query strings are removed, with the validated Kindle JP Cloud Reader ASIN as the query exception.
+- Positions carry source-relative chapter or page identity, EPUB CFI or character/paragraph offsets, PDF page and ratio, short first-line anchor, Kindle Location, optional content hash, precision, direction, spread mode and update time. Chapter URL identifiers are sanitized as well.
+- Account credentials, account configuration, device-local paths and cache bindings, book bytes, covers, WebView cookies and session state stay local to each device.
+
+## Merge and conflict protocol
+
+The coordinator merges the last accepted baseline for the target, a captured local snapshot and the current remote revision. It reconciles trusted identities and aliases before comparing changes. Identical or one-sided changes merge automatically. Divergent edits to the same field produce a conflict with the base, local and remote values. A reading position is compared as a unit, including a deliberate backward jump. A source move that overlaps a position edit can become a single binding conflict.
+
+The app retains unresolved alternatives for review. The user supplies a conflict ID, the revision displayed with it and a choice. If the conflict is stale, the command returns refreshed state and the UI presents the current alternatives. Sync retries conditional-write races against the new remote revision. The local baseline and pending-write journal preserve uncertain attempts and edits made after the local capture. Pending changes can be sent on the next successful sync.
+
+## IPC
+
+Commands use camelCase arguments over Tauri IPC. The frontend types live in [src/types.ts](../src/types.ts) and the typed calls in [src/ipc.ts](../src/ipc.ts).
+
+- Accounts and browsing use `list_webdav_configs`, `get_webdav_config`, `save_webdav_config`, `test_webdav_connection` and `list_webdav_directory`.
+- `cache_webdav_book` accepts the account, relative href, request ID, optional source and integrity/confirmation guards. The `book-cache-progress` event includes `requestId`, `accountId`, `href`, `receivedBytes`, nullable `totalBytes` and `state`. Consumers match the active request ID.
+- `get_sync_state({ targetId })` returns offline state, pending count, baseline and conflicts for the target. `set_sync_offline({ offline, targetId? })` changes the persisted offline setting.
+- `sync_now({ targetId, backend, accountId?, directoryPath? })` accepts `webdav` or `directory` and returns `outcome`, updated `state` and `works`.
+- `resolve_sync_conflict({ targetId, conflictId, revision, choice })` returns `state`, `works` and whether a stale choice caused a refresh. Sync state updates arrive in command responses.

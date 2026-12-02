@@ -67,6 +67,8 @@ interface CommandMap {
     result: OpenExternalReaderResult;
   };
   set_external_reader_visible: { args: { visible: boolean; headerHeightLogical?: number }; result: void };
+  external_reader_back: { args: undefined; result: { handled: boolean } };
+  finish_system_back: { args: { requestId: number; handled: boolean; accepted?: boolean }; result: void };
   close_external_reader: { args: undefined; result: void };
   probe_external_page: { args: { providerId: string }; result: ProbeResult };
   upsert_source_and_position: { args: { input: UpsertSourceInput; davBinding?: DavBinding }; result: WorkSummary[] };
@@ -157,6 +159,9 @@ export const ipc = {
       "set_external_reader_visible",
       headerHeightLogical === undefined ? { visible } : { visible, headerHeightLogical },
     ),
+  externalReaderBack: () => call("external_reader_back", undefined),
+  ackBackRequest: (requestId: number) => call("finish_system_back", { requestId, handled: false, accepted: true }),
+  allowSystemBack: (requestId: number, handled: boolean) => call("finish_system_back", { requestId, handled }),
   closeExternalReader: () => call("close_external_reader", undefined),
   probeExternalPage: (providerId: string) => call("probe_external_page", { providerId }),
   upsertSourceAndPosition: (input: UpsertSourceInput, davBinding?: DavBinding) =>
@@ -241,4 +246,29 @@ export async function onExternalReaderNavigated(
   }
   await loadMock();
   return mockListen!(cb);
+}
+
+export interface AppEvents {
+  "app-back-requested": { requestId: number };
+  "app-lifecycle-state": { state: "paused" | "resumed" | "resized" };
+}
+
+export async function onAppEvent<K extends keyof AppEvents>(
+  name: K,
+  callback: (payload: AppEvents[K]) => void,
+): Promise<() => void> {
+  if (!isTauri) {
+    const { mockListenAppEvent } = await import("./mock.ts");
+    return mockListenAppEvent(name, callback);
+  }
+  const unlisten = await listen<AppEvents[K]>(name, ({ payload }) => callback(payload));
+  try {
+    const plugin = await addPluginListener<AppEvents[K]>("external-webview", name, callback);
+    return () => {
+      unlisten();
+      void plugin.unregister();
+    };
+  } catch {
+    return unlisten;
+  }
 }

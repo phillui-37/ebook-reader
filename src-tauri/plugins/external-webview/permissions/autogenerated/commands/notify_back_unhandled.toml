@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-notify-back-unhandled"
+description = "Enables the notify_back_unhandled command without any pre-configured scope."
+commands.allow = ["notify_back_unhandled"]
+
+[[permission]]
+identifier = "deny-notify-back-unhandled"
+description = "Denies the notify_back_unhandled command without any pre-configured scope."
+commands.deny = ["notify_back_unhandled"]

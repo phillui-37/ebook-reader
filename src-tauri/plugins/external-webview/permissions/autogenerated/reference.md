@@ -8,6 +8,10 @@ Default permissions for the external-webview plugin
 - `allow-set-visible`
 - `allow-close`
 - `allow-eval-js`
+- `allow-go-back`
+- `allow-notify-back-unhandled`
+- `allow-register-listener`
+- `allow-remove-listener`
 
 ## Permission Table
 
@@ -73,6 +77,58 @@ Denies the eval_js command without any pre-configured scope.
 <tr>
 <td>
 
+`external-webview:allow-go-back`
+
+</td>
+<td>
+
+Enables the go_back command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`external-webview:deny-go-back`
+
+</td>
+<td>
+
+Denies the go_back command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`external-webview:allow-notify-back-unhandled`
+
+</td>
+<td>
+
+Enables the notify_back_unhandled command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`external-webview:deny-notify-back-unhandled`
+
+</td>
+<td>
+
+Denies the notify_back_unhandled command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `external-webview:allow-open`
 
 </td>
@@ -92,6 +148,58 @@ Enables the open command without any pre-configured scope.
 <td>
 
 Denies the open command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`external-webview:allow-register-listener`
+
+</td>
+<td>
+
+Enables the register_listener command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`external-webview:deny-register-listener`
+
+</td>
+<td>
+
+Denies the register_listener command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`external-webview:allow-remove-listener`
+
+</td>
+<td>
+
+Enables the remove_listener command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`external-webview:deny-remove-listener`
+
+</td>
+<td>
+
+Denies the remove_listener command without any pre-configured scope.
 
 </td>
 </tr>

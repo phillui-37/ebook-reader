@@ -78,6 +78,15 @@ export function LocalReaderScreen() {
       isToolsDialogOpen: () => toolsOpen(),
     });
     engine = instance;
+    const unregister = actions.registerLocalReader({
+      dismissTools: () => {
+        if (!toolsOpen()) return false;
+        setToolsOpen(false);
+        return true;
+      },
+      flush: () => instance.persistNow(),
+      resize: () => instance.resize(),
+    });
 
     if (stageEl && viewportEl && contentEl && spineLineEl) {
       instance.attachDom({ stageEl, viewportEl, contentEl, spineLineEl });
@@ -85,6 +94,7 @@ export function LocalReaderScreen() {
     void instance.open(source, state.localOpenResult, state.localContentChanged);
 
     return () => {
+      unregister();
       instance.destroy();
       if (engine === instance) engine = null;
     };
@@ -221,7 +231,7 @@ export function LocalReaderScreen() {
                 type="button"
                 class="btn primary"
                 id="btn-local-err-back"
-                onClick={() => void actions.switchScreen("library")}
+                onClick={() => void actions.requestBack()}
               >
                 ← 返回書架
               </button>
@@ -268,7 +278,7 @@ export function LocalReaderScreen() {
                   type="button"
                   class="btn quiet"
                   id="btn-missing-back"
-                  onClick={() => void actions.switchScreen("library")}
+                  onClick={() => void actions.requestBack()}
                 >
                   ← 返回書架
                 </button>
@@ -546,13 +556,7 @@ export function LocalReaderScreen() {
                       type="button"
                       class="btn primary"
                       id="btn-local-back-shelf"
-                      onClick={() => {
-                        void (async () => {
-                          await engine?.persistNow();
-                          setToolsOpen(false);
-                          await actions.switchScreen("library");
-                        })();
-                      }}
+                      onClick={() => void actions.switchScreen("library")}
                     >
                       ← 返回書架
                     </button>

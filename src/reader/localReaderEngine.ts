@@ -1,14 +1,21 @@
-import type { PDFDocumentProxy } from "pdfjs-dist";
+import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
 import {
   captureFirstVisibleAnchor,
   findAnchorNode,
   parseEpubCfiSpineIndex,
   type AnchorCapture,
   type ResolvedAnchor,
-} from "../epub-cfi";
-import { confirmRecovery } from "../stage3-helpers";
-import { ipc } from "../ipc";
-import { BookPaginationModel, resolvePairedImageSpread } from "../pagination";
+} from "../epub-cfi.ts";
+import { confirmRecovery } from "../stage3-helpers.ts";
+import {
+  computeSegmentedTextLayout,
+  computeSpreadLayout,
+  createLifecycleSaveCoordinator,
+  createReflowCoordinator,
+  type ViewportSegment,
+} from "../stage5-lifecycle.ts";
+import { ipc } from "../ipc.ts";
+import { BookPaginationModel, resolvePairedImageSpread } from "../pagination.ts";
 import type {
   EpubChapterPayload,
   LocalBookOpenResult,
@@ -22,6 +29,10 @@ import type {
   WorkSummary,
 } from "../types";
 
+
+function settleReaderLayout(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+}
 
 export type SpreadPref = "auto" | "single" | "paired";
 
@@ -90,6 +101,7 @@ export class LocalReaderEngine {
   private activeAnchor: AnchorCapture | null = null;
 
   private pdfDoc: PDFDocumentProxy | null = null;
+  private pdfLoadingTask: PDFDocumentLoadingTask | null = null;
   private pdfPage = 1;
   private pdfNumPages = 1;
   private pdfRatio = 0;
@@ -104,6 +116,24 @@ export class LocalReaderEngine {
 
   private resizeObserver: ResizeObserver | null = null;
   private lastStageSize = { w: 0, h: 0 };
+  private readonly reflow = createReflowCoordinator<AnchorCapture>((delta) => this.applyPageTurn(delta));
+  private hingeViewport: HTMLElement | null = null;
+  private chapterLoadGeneration = 0;
+  private pendingChapterLoad: Promise<void> | undefined;
+  private pendingResizeAfterLoad = false;
+  private readonly saves = createLifecycleSaveCoordinator(
+    async (payload: { sourceId: string; position: SourcePosition; direction: ReadingDirection }) => {
+      const works = await ipc.saveLocalPosition(payload.sourceId, payload.position, payload.direction);
+      if (this.destroyed || this.openResult?.source.sourceId !== payload.sourceId) return;
+      this.callbacks.onWorksUpdated(works);
+      const source = works.flatMap((work) => work.editions.flatMap((edition) => edition.sources))
+        .find((entry) => entry.sourceId === payload.sourceId);
+      if (source) this.openResult = { ...this.openResult, source };
+    },
+    ({ sourceId, position, direction }) => JSON.stringify({
+      sourceId, position: { ...position, updatedAt: undefined }, direction,
+    }),
+  );
   private saveTimer: number | undefined;
   private destroyed = false;
 
@@ -119,6 +149,11 @@ export class LocalReaderEngine {
   }
 
   async open(source: SourceRecord, result?: LocalBookOpenResult | null, contentChanged = false): Promise<void> {
+    this.reflow.cancel();
+    this.reflow.clearTurns();
+    this.chapterLoadGeneration++;
+    this.pendingChapterLoad = undefined;
+    this.pendingResizeAfterLoad = false;
     this.destroyed = false;
     this.phase = "loading";
     this.errorMessage = null;
@@ -158,11 +193,19 @@ export class LocalReaderEngine {
 
   destroy(): void {
     this.destroyed = true;
+    this.reflow.cancel();
+    this.reflow.clearTurns();
+    this.chapterLoadGeneration++;
+    this.pendingChapterLoad = undefined;
+    this.pendingResizeAfterLoad = false;
+    this.hingeViewport?.remove();
     window.clearTimeout(this.saveTimer);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     window.removeEventListener("keydown", this.onKeyDown);
-    void this.pdfDoc?.loadingTask?.destroy();
+    void this.pdfLoadingTask?.destroy().catch(console.error);
+    this.pdfLoadingTask = null;
+    void this.pdfDoc?.loadingTask?.destroy().catch(console.error);
     this.pdfDoc = null;
     this.dom = null;
   }
@@ -211,18 +254,23 @@ export class LocalReaderEngine {
 
   async jumpToTocIndex(idx: number): Promise<void> {
     if (!this.openResult) return;
-    if (this.openResult.format === "epub") this.spineIndex = idx;
-    else this.sectionIndex = idx;
-    await this.loadReflowableChapter(null, false);
+    this.reflow.cancel();
+    if (this.openResult.format === "txt") this.sectionIndex = idx;
+    await this.loadReflowableChapter(null, false, undefined, idx);
+    await this.reflow.drainTurns();
   }
 
   async jumpToPdfPage(rawPage: number): Promise<void> {
     if (!this.openResult || this.openResult.format !== "pdf") return;
+    this.reflow.cancel();
     const target = Math.max(1, Math.min(this.pdfNumPages, rawPage || 1));
-    this.pdfPage = this.isPairedNow ? target - ((target - 1) % 2) : target;
+    this.pdfPage = this.alignPdfPage(target);
     this.pdfRatio = 0;
+    this.pdfSnippet = "";
+    this.updateSave();
     await this.renderPdfSpread();
     this.scheduleSave();
+    await this.reflow.drainTurns();
   }
 
   async setDirectionPref(nextDir: ReadingDirection): Promise<void> {
@@ -266,7 +314,12 @@ export class LocalReaderEngine {
   }
 
   async persistNow(): Promise<void> {
-    await this.persistCurrentPosition();
+    while (this.pendingChapterLoad) await this.pendingChapterLoad;
+    await this.saves.flush();
+  }
+
+  resize(): void {
+    if (this.phase === "ready") void this.handleReflowResize().catch(console.error);
   }
 
   private attachResizeObserver(): void {
@@ -282,7 +335,7 @@ export class LocalReaderEngine {
         return;
       }
       this.lastStageSize = { w, h };
-      void this.handleReflowResize();
+      this.resize();
     });
     this.resizeObserver.observe(stageEl);
   }
@@ -310,17 +363,32 @@ export class LocalReaderEngine {
     return "vertical-rl";
   }
 
+  private spreadLayout() {
+    const segments = (window as Window & { viewport?: { segments?: readonly ViewportSegment[] } }).viewport?.segments;
+    return computeSpreadLayout(this.dom?.stageEl.clientWidth ?? window.innerWidth, this.spreadPref, segments);
+  }
+
   private computePairedState(): boolean {
-    const W = Math.max(300, this.dom?.stageEl.clientWidth ?? window.innerWidth);
-    return this.spreadPref === "paired" || (this.spreadPref === "auto" && W >= 600);
+    return this.spreadLayout().paired;
+  }
+
+  private applyHingeGeometry(viewportEl: HTMLElement) {
+    const layout = this.spreadLayout();
+    viewportEl.style.setProperty("--hinge-gap", layout.hingeGap + "px");
+    viewportEl.style.setProperty("--hinge-left", layout.leftWidth + "px");
+    viewportEl.style.setProperty("--hinge-right", layout.rightWidth + "px");
+    viewportEl.dataset.segmented = String(layout.segmented);
+    delete viewportEl.dataset.hingeSide;
+    delete viewportEl.dataset.segmentedText;
+    viewportEl.style.removeProperty("--segment-offset");
+    viewportEl.style.removeProperty("--last-page-end");
+    return layout;
   }
 
   private async initializeFormatState(): Promise<void> {
-    if (!this.openResult) return;
+    if (!this.openResult || this.destroyed) return;
     const { format, source } = this.openResult;
     const pos = source.position;
-
-    this.attachResizeObserver();
 
     if (format === "epub") {
       this.pagination = new BookPaginationModel(
@@ -364,13 +432,37 @@ export class LocalReaderEngine {
       await this.initPdfReader(pos ?? null);
     }
 
+    if (this.destroyed) return;
+    this.attachResizeObserver();
     window.removeEventListener("keydown", this.onKeyDown);
     window.addEventListener("keydown", this.onKeyDown);
   }
 
-  private async loadReflowableChapter(
+  private loadReflowableChapter(
     initialPos: SourcePosition | null,
     jumpToLastPage: boolean,
+    current: () => boolean = () => true,
+    targetSpineIndex = this.spineIndex,
+  ): Promise<void> {
+    const generation = ++this.chapterLoadGeneration;
+    const load = this.applyReflowableChapter(initialPos, jumpToLastPage, targetSpineIndex,
+      () => generation === this.chapterLoadGeneration && current()).finally(() => {
+      if (this.pendingChapterLoad !== load) return;
+      this.pendingChapterLoad = undefined;
+      if (this.pendingResizeAfterLoad && !this.destroyed) {
+        this.pendingResizeAfterLoad = false;
+        void this.handleReflowResize().catch(console.error);
+      }
+    });
+    this.pendingChapterLoad = load;
+    return load;
+  }
+
+  private async applyReflowableChapter(
+    initialPos: SourcePosition | null,
+    jumpToLastPage: boolean,
+    targetSpineIndex: number,
+    current: () => boolean,
   ): Promise<void> {
     if (!this.openResult || !this.dom) return;
     const { contentEl } = this.dom;
@@ -378,16 +470,17 @@ export class LocalReaderEngine {
     if (this.openResult.format === "epub") {
       const spine = this.openResult.epub?.spine ?? [];
       const pairedNow = this.computePairedState();
-      const indices = resolvePairedImageSpread(spine, this.spineIndex, pairedNow);
-      this.pairedSpineIndices = indices;
-      this.spineIndex = indices[0] ?? this.spineIndex;
+      const indices = resolvePairedImageSpread(spine, targetSpineIndex, pairedNow);
+      const spineIndex = indices[0] ?? targetSpineIndex;
 
       if (indices.length === 2) {
         const [rightCh, leftCh] = await Promise.all([
           ipc.loadEpubChapter(this.openResult.source.sourceId, indices[0]),
           ipc.loadEpubChapter(this.openResult.source.sourceId, indices[1]),
         ]);
-        if (this.destroyed || !this.dom) return;
+        if (!current() || this.destroyed || !this.dom) return;
+        this.pairedSpineIndices = indices;
+        this.spineIndex = spineIndex;
         this.currentChapter = rightCh;
         this.chapterLabel = rightCh.title || `第 ${indices[0] + 1}–${indices[1] + 1} 節`;
         const dir = this.effectiveDirection();
@@ -404,8 +497,10 @@ export class LocalReaderEngine {
         spread.append(rightPane, leftPane);
         contentEl.appendChild(spread);
       } else {
-        const chapter = await ipc.loadEpubChapter(this.openResult.source.sourceId, this.spineIndex);
-        if (this.destroyed || !this.dom) return;
+        const chapter = await ipc.loadEpubChapter(this.openResult.source.sourceId, spineIndex);
+        if (!current() || this.destroyed || !this.dom) return;
+        this.pairedSpineIndices = indices;
+        this.spineIndex = spineIndex;
         this.currentChapter = chapter;
         this.chapterLabel = chapter.title || `第 ${this.spineIndex + 1} 節`;
         contentEl.classList.toggle("epub-image-stage", chapter.isImageOnly);
@@ -439,6 +534,7 @@ export class LocalReaderEngine {
       }
     }
 
+    if (!this.reflow.settling) this.activeAnchor = null;
     this.applyReflowLayout();
 
     if (jumpToLastPage) {
@@ -481,7 +577,10 @@ export class LocalReaderEngine {
     const W = Math.max(300, stageEl.clientWidth);
     const H = Math.max(260, stageEl.clientHeight);
 
-    this.isPairedNow = this.computePairedState();
+    const layout = this.applyHingeGeometry(viewportEl);
+    this.isPairedNow = layout.paired;
+    this.hingeViewport?.remove();
+    this.hingeViewport = null;
 
     if (this.openResult?.format === "epub" && this.currentChapter?.isImageOnly) {
       viewportEl.dataset.dir = dir;
@@ -500,6 +599,12 @@ export class LocalReaderEngine {
       contentEl.style.columnWidth = "auto";
       contentEl.style.columnGap = "0";
       contentEl.style.padding = "0";
+      if (layout.segmented && this.pairedSpineIndices.length !== 2) {
+        const rtl = dir === "vertical-rl";
+        viewportEl.style.width = (rtl ? layout.rightWidth : layout.leftWidth) + "px";
+        viewportEl.dataset.hingeSide = rtl ? "right" : "left";
+        contentEl.style.width = "100%";
+      }
 
       const spreadEl = contentEl.querySelector(".epub-image-spread");
       if (spreadEl) {
@@ -521,6 +626,11 @@ export class LocalReaderEngine {
     const gutter = this.isPairedNow ? 36 : 0;
     const marginX = Math.max(16, Math.min(44, Math.round(W * 0.04)));
     const marginY = Math.max(14, Math.min(34, Math.round(H * 0.04)));
+    const linePitch = Math.round(this.fontSize * 1.85);
+    const rtl = dir === "vertical-rl";
+    const segmentedText = layout.segmented
+      ? computeSegmentedTextLayout(layout, marginX, rtl, rtl ? linePitch : 1)
+      : undefined;
     const rawPageW = this.isPairedNow
       ? Math.floor((W - marginX * 2 - gutter) / 2)
       : Math.floor(W - marginX * 2);
@@ -529,13 +639,23 @@ export class LocalReaderEngine {
     viewportEl.dataset.dir = dir;
     viewportEl.dataset.paired = this.isPairedNow ? "true" : "false";
     contentEl.dataset.dir = dir;
-    spineLineEl.style.display = this.isPairedNow ? "block" : "none";
+    spineLineEl.style.display = this.isPairedNow && !layout.segmented ? "block" : "none";
+
+    const stageRect = stageEl.getBoundingClientRect();
+    const stageCenter = (stageRect.left + stageRect.right) / 2;
+    if (segmentedText) {
+      const { primary, secondary, columnGap, pagesPerSpread } = segmentedText;
+      this.isPairedNow = pagesPerSpread === 2;
+      const right = !rtl && secondary ? secondary.right : primary.right;
+      viewportEl.dataset.segmentedText = "true";
+      viewportEl.style.setProperty("--segment-offset", `${(primary.left + right) / 2 - stageCenter}px`);
+      viewportEl.style.setProperty("--hinge-gap", `${columnGap}px`);
+    }
 
     if (dir === "vertical-rl") {
-      const linePitch = Math.round(this.fontSize * 1.85);
       const linesPerPage = Math.max(4, Math.floor(rawPageW / linePitch));
-      this.pageStride = linesPerPage * linePitch;
-      const spreadStride = this.isPairedNow ? this.pageStride * 2 : this.pageStride;
+      this.pageStride = segmentedText?.pageWidth ?? linesPerPage * linePitch;
+      const spreadStride = this.isPairedNow && !layout.segmented ? this.pageStride * 2 : this.pageStride;
 
       viewportEl.style.width = `${spreadStride}px`;
       viewportEl.style.height = `${pageH}px`;
@@ -553,9 +673,26 @@ export class LocalReaderEngine {
 
       const sw = Math.max(this.pageStride, contentEl.scrollWidth);
       this.totalPages = Math.max(1, Math.ceil(sw / this.pageStride));
+      if (segmentedText) {
+        viewportEl.style.setProperty("--last-page-end", `${this.totalPages * this.pageStride}px`);
+        if (segmentedText.secondary) {
+          // Keep one scroll window per segment with identical vertical line breaks.
+          const pane = viewportEl.cloneNode(false) as HTMLElement;
+          const { left, right } = segmentedText.secondary;
+          pane.classList.add("local-hinge-page");
+          pane.style.setProperty("--segment-offset", `${(left + right) / 2 - stageCenter}px`);
+          pane.inert = true;
+          pane.setAttribute("aria-hidden", "true");
+          pane.append(contentEl.cloneNode(true));
+          stageEl.append(pane);
+          pane.scrollLeft = -this.pageStride;
+          pane.style.visibility = this.totalPages > 1 ? "visible" : "hidden";
+          this.hingeViewport = pane;
+        }
+      }
     } else {
-      const pageW = Math.max(220, rawPageW);
-      this.colGap = this.isPairedNow ? gutter : 36;
+      const pageW = segmentedText?.pageWidth ?? Math.max(220, rawPageW);
+      this.colGap = this.isPairedNow ? segmentedText?.columnGap ?? gutter : 36;
       this.pageStride = pageW + this.colGap;
 
       const vpWidth = this.isPairedNow ? pageW * 2 + this.colGap : pageW;
@@ -569,12 +706,16 @@ export class LocalReaderEngine {
       contentEl.style.height = `${pageH}px`;
       contentEl.style.width = `${vpWidth}px`;
       contentEl.style.columnWidth = `${pageW}px`;
-      contentEl.style.columnGap = `${this.colGap}px`;
+      contentEl.style.columnGap = segmentedText && this.isPairedNow ? "var(--hinge-gap)" : `${this.colGap}px`;
       contentEl.style.columnFill = "auto";
       contentEl.style.padding = "0";
 
       const sw = Math.max(vpWidth, contentEl.scrollWidth);
       this.totalPages = Math.max(1, Math.round((sw + this.colGap) / this.pageStride));
+      if (segmentedText && this.isPairedNow && this.totalPages % 2 !== 0) {
+        // Preserve alignment with the hinge when the final spread has an empty right page.
+        viewportEl.style.setProperty("--last-page-end", `${this.totalPages * this.pageStride + pageW}px`);
+      }
     }
 
     if (this.pagination) {
@@ -630,6 +771,10 @@ export class LocalReaderEngine {
       viewportEl.scrollLeft -= delta;
     }
 
+    if (this.hingeViewport) {
+      this.hingeViewport.style.visibility = alignedPage + 1 < this.totalPages ? "visible" : "hidden";
+      this.hingeViewport.scrollLeft = (dir === "vertical-rl" ? -1 : 1) * (alignedPage + 1) * this.pageStride;
+    }
     this.currentPage = alignedPage + 1;
     this.computePageIndicator();
     this.emitSnapshot();
@@ -676,13 +821,20 @@ export class LocalReaderEngine {
   }
 
   private async turnPage(deltaSpreads: 1 | -1): Promise<void> {
-    if (!this.openResult) return;
+    if (!this.openResult || this.destroyed) return;
+    await this.reflow.turn(deltaSpreads);
+  }
+
+  private async applyPageTurn(deltaSpreads: 1 | -1): Promise<void> {
+    if (!this.openResult || this.destroyed) return;
     if (this.openResult.format === "pdf") {
       const step = this.isPairedNow ? 2 : 1;
       const next = Math.max(1, Math.min(this.pdfNumPages, this.pdfPage + deltaSpreads * step));
       if (next !== this.pdfPage) {
-        this.pdfPage = this.isPairedNow ? next - ((next - 1) % 2) : next;
+        this.pdfPage = this.alignPdfPage(next);
         this.pdfRatio = 0;
+        this.pdfSnippet = "";
+        this.updateSave();
         await this.renderPdfSpread();
         this.scheduleSave();
       }
@@ -699,8 +851,7 @@ export class LocalReaderEngine {
         const lastIdx =
           this.pairedSpineIndices[this.pairedSpineIndices.length - 1] ?? this.spineIndex;
         if (lastIdx + 1 < totalSpine) {
-          this.spineIndex = lastIdx + 1;
-          await this.loadReflowableChapter(null, false);
+          await this.loadReflowableChapter(null, false, undefined, lastIdx + 1);
         }
       } else if (this.openResult.format === "txt") {
         const totalSecs = this.openResult.txt?.sections.length ?? 1;
@@ -716,8 +867,7 @@ export class LocalReaderEngine {
       if (this.openResult.format === "epub") {
         const firstIdx = this.pairedSpineIndices[0] ?? this.spineIndex;
         if (firstIdx > 0) {
-          this.spineIndex = firstIdx - 1;
-          await this.loadReflowableChapter(null, true);
+          await this.loadReflowableChapter(null, true, undefined, firstIdx - 1);
           return;
         }
       }
@@ -736,47 +886,31 @@ export class LocalReaderEngine {
   }
 
   private async handleReflowResize(): Promise<void> {
-    if (!this.openResult) return;
-    if (this.openResult.format === "pdf") {
-      await this.renderPdfSpread();
+    if (!this.openResult || !this.dom || this.destroyed) return;
+    if (this.pendingChapterLoad) {
+      this.pendingResizeAfterLoad = true;
       return;
     }
-    if (!this.dom) return;
-    if (this.openResult.format === "epub" && this.currentChapter?.isImageOnly) {
-      const nextPaired = this.computePairedState();
-      const nextIndices = resolvePairedImageSpread(
-        this.openResult.epub?.spine ?? [],
-        this.spineIndex,
-        nextPaired,
-      );
-      if (nextIndices.join(",") !== this.pairedSpineIndices.join(",")) {
-        await this.loadReflowableChapter(null, false);
-        return;
+    await this.reflow.reflow(async (current) => {
+      await settleReaderLayout();
+      await document.fonts.ready;
+      if (!current() || !this.dom || this.destroyed) return;
+      if (this.openResult?.format === "pdf") {
+        await this.renderPdfSpread(current);
+      } else if (this.currentChapter?.isImageOnly) {
+        const next = resolvePairedImageSpread(this.openResult?.epub?.spine ?? [], this.spineIndex, this.computePairedState());
+        if (next.join(",") !== this.pairedSpineIndices.join(",")) await this.loadReflowableChapter(null, false, current);
+        else this.applyReflowLayout();
+      } else {
+        this.pagination?.resetMeasurements();
+        this.applyReflowLayout();
+        await settleReaderLayout();
       }
-      this.applyReflowLayout();
-      return;
-    }
-
-    const preAnchor =
-      captureFirstVisibleAnchor(
-        this.dom.viewportEl,
-        this.dom.contentEl,
-        this.effectiveDirection(),
-        this.spineIndex,
-        this.isPairedNow,
-      ) ?? this.activeAnchor;
-
-    this.pagination?.resetMeasurements();
-    this.applyReflowLayout();
-
-    if (preAnchor) {
-      const pos = this.anchorToTempPosition(preAnchor);
-      const resolved = findAnchorNode(this.dom.contentEl, pos, false);
-      if (resolved) {
-        this.scrollToResolvedAnchor(resolved);
-      }
-    }
-    this.captureAndScheduleSave(false);
+    }, (anchor) => {
+      if (!this.dom || this.openResult?.format === "pdf" || this.currentChapter?.isImageOnly) return;
+      const resolved = findAnchorNode(this.dom.contentEl, this.anchorToTempPosition(anchor), false);
+      if (resolved) this.scrollToResolvedAnchor(resolved);
+    });
   }
 
   private anchorToTempPosition(anchor: AnchorCapture): SourcePosition {
@@ -797,9 +931,12 @@ export class LocalReaderEngine {
   }
 
   private captureAndScheduleSave(immediate: boolean): void {
-    if (!this.dom || !this.openResult) return;
+    if (!this.dom || !this.openResult || this.reflow.settling) return;
     if (this.openResult.format === "pdf") {
-      if (immediate) void this.persistCurrentPosition();
+      if (immediate) {
+        this.updateSave();
+        void this.persistCurrentPosition();
+      }
       else this.scheduleSave();
       return;
     }
@@ -808,13 +945,15 @@ export class LocalReaderEngine {
       this.dom.contentEl,
       this.effectiveDirection(),
       this.spineIndex,
-      this.isPairedNow,
+      this.isPairedNow && !this.hingeViewport,
     );
     if (captured) {
       this.activeAnchor = captured;
+      this.reflow.capture(captured);
       this.emitSnapshot();
     }
     if (immediate) {
+      this.updateSave();
       void this.persistCurrentPosition();
     } else {
       this.scheduleSave();
@@ -822,6 +961,7 @@ export class LocalReaderEngine {
   }
 
   private scheduleSave(): void {
+    this.updateSave();
     window.clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => {
       void this.persistCurrentPosition();
@@ -871,26 +1011,14 @@ export class LocalReaderEngine {
     };
   }
 
+  private updateSave(): void {
+    if (!this.openResult || this.destroyed || this.reflow.settling) return;
+    const position = this.buildCurrentSourcePosition();
+    if (position) this.saves.update({ sourceId: this.openResult.source.sourceId, position, direction: this.directionPref });
+  }
+
   private async persistCurrentPosition(): Promise<void> {
-    if (!this.openResult || this.destroyed) return;
-    const pos = this.buildCurrentSourcePosition();
-    if (!pos) return;
-    try {
-      const works = await ipc.saveLocalPosition(
-        this.openResult.source.sourceId,
-        pos,
-        this.directionPref,
-      );
-      this.callbacks.onWorksUpdated(works);
-      const updatedSrc = works
-        .flatMap((w) => w.editions.flatMap((e) => e.sources))
-        .find((s) => s.sourceId === this.openResult?.source.sourceId);
-      if (updatedSrc && this.openResult) {
-        this.openResult = { ...this.openResult, source: updatedSrc };
-      }
-    } catch (err) {
-      console.warn("saveLocalPosition failed:", err);
-    }
+    await this.saves.flush().catch(console.error);
   }
 
   // -----------------------------------------------------------------------------------------------
@@ -918,10 +1046,10 @@ export class LocalReaderEngine {
     if (this.destroyed) return;
     pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
     const loadingTask = pdfjs.getDocument({ data: new Uint8Array(bytes) });
-    this.pdfDoc = await loadingTask.promise;
-    if (this.destroyed) return;
+    const doc = await this.loadPdfDocument(loadingTask);
+    if (!doc || this.destroyed) return;
 
-    this.pdfNumPages = Math.max(1, this.pdfDoc.numPages);
+    this.pdfNumPages = Math.max(1, doc.numPages);
     const requestedPage = savedPos?.pageNumber ?? 1;
     if (this.openResult.contentChanged && requestedPage > this.pdfNumPages) {
       this.recoveryBanner = `檔案頁數變更（原第 ${requestedPage} 頁，現共 ${this.pdfNumPages} 頁），已移至最後一頁。`;
@@ -930,8 +1058,21 @@ export class LocalReaderEngine {
     this.pdfRatio = savedPos?.pageRatio ?? 0;
 
     await this.renderPdfSpread();
+    if (this.destroyed) return;
     void this.ensurePdfCoverThumbnail();
     this.scheduleSave();
+  }
+
+  private async loadPdfDocument(loadingTask: PDFDocumentLoadingTask): Promise<PDFDocumentProxy | null> {
+    this.pdfLoadingTask = loadingTask;
+    const doc = await loadingTask.promise;
+    if (this.destroyed) {
+      void doc.loadingTask.destroy().catch(console.error);
+      return null;
+    }
+    this.pdfLoadingTask = null;
+    this.pdfDoc = doc;
+    return doc;
   }
 
   private async ensurePdfCoverThumbnail(): Promise<void> {
@@ -963,14 +1104,19 @@ export class LocalReaderEngine {
     }
   }
 
-  private async renderPdfSpread(): Promise<void> {
+  private alignPdfPage(page: number): number {
+    return this.isPairedNow ? page - ((page - 1) % 2) : page;
+  }
+
+  private async renderPdfSpread(current: () => boolean = () => true): Promise<void> {
     if (!this.dom) return;
     const { stageEl, viewportEl, contentEl, spineLineEl } = this.dom;
     const token = ++this.pdfRenderToken;
     const W = Math.max(300, stageEl.clientWidth);
     const H = Math.max(260, stageEl.clientHeight);
-    this.isPairedNow =
-      this.spreadPref === "paired" || (this.spreadPref === "auto" && W >= 600);
+    const layout = this.applyHingeGeometry(viewportEl);
+    this.isPairedNow = layout.paired;
+    this.pdfPage = this.alignPdfPage(this.pdfPage);
 
     const dir = this.effectiveDirection();
     const pagesToShow =
@@ -978,11 +1124,17 @@ export class LocalReaderEngine {
         ? [this.pdfPage, this.pdfPage + 1]
         : [this.pdfPage];
 
-    viewportEl.style.width = `${W}px`;
-    viewportEl.style.height = `${H}px`;
+    const rtl = dir === "vertical-rl";
+    const segmentWidth = rtl ? layout.rightWidth : layout.leftWidth;
+    viewportEl.style.width = W + "px";
+    if (layout.segmented && pagesToShow.length === 1) {
+      viewportEl.style.width = segmentWidth + "px";
+      viewportEl.dataset.hingeSide = rtl ? "right" : "left";
+    }
+    viewportEl.style.height = H + "px";
     viewportEl.style.writingMode = "horizontal-tb";
     viewportEl.dataset.dir = dir;
-    viewportEl.dataset.paired = this.isPairedNow ? "true" : "false";
+    viewportEl.dataset.paired = pagesToShow.length > 1 ? "true" : "false";
 
     contentEl.style.writingMode = "horizontal-tb";
     contentEl.style.width = "100%";
@@ -1014,13 +1166,17 @@ export class LocalReaderEngine {
     }
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const slotW = Math.max(180, (W - 48 - (pagesToShow.length > 1 ? 20 : 0)) / pagesToShow.length);
+    const paired = pagesToShow.length === 2;
+    const slotW = layout.segmented
+      ? Math.max(1, (paired ? Math.min(layout.leftWidth, layout.rightWidth) : segmentWidth) - 24)
+      : Math.max(180, (W - 48 - (paired ? 20 : 0)) / pagesToShow.length);
     const slotH = Math.max(200, H - 24);
 
+    const isCurrent = () => current() && token === this.pdfRenderToken && !this.destroyed;
     for (let i = 0; i < pagesToShow.length; i++) {
       const pNum = pagesToShow[i];
       const page = await this.pdfDoc.getPage(pNum);
-      if (token !== this.pdfRenderToken || this.destroyed) return;
+      if (!isCurrent()) return;
 
       const baseVp = page.getViewport({ scale: 1 });
       const scale = Math.min(slotW / baseVp.width, slotH / baseVp.height);
@@ -1046,6 +1202,7 @@ export class LocalReaderEngine {
       if (i === 0) {
         try {
           const textContent = await page.getTextContent();
+          if (!isCurrent()) return;
           const joined = textContent.items
             .map((it) => ("str" in it ? it.str : ""))
             .join("")
@@ -1053,9 +1210,11 @@ export class LocalReaderEngine {
             .trim();
           this.pdfSnippet = Array.from(joined).slice(0, 24).join("");
         } catch {
+          if (!isCurrent()) return;
           this.pdfSnippet = "";
         }
       }
+      if (!isCurrent()) return;
       spreadRow.appendChild(canvas);
     }
 
@@ -1090,21 +1249,25 @@ export class LocalReaderEngine {
 
   private async recomputeWithReflow(mutate: () => void): Promise<void> {
     if (!this.openResult) return;
+    const resizePending = this.reflow.settling;
+    this.reflow.cancel();
     if (this.openResult.format === "pdf") {
       mutate();
       await this.renderPdfSpread();
+      this.updateSave();
       await this.persistCurrentPosition();
+      await this.reflow.drainTurns();
       return;
     }
 
     const preAnchor =
-      this.dom && !this.currentChapter?.isImageOnly
+      this.dom && !this.currentChapter?.isImageOnly && !resizePending
         ? captureFirstVisibleAnchor(
             this.dom.viewportEl,
             this.dom.contentEl,
             this.effectiveDirection(),
             this.spineIndex,
-            this.isPairedNow,
+            this.isPairedNow && !this.hingeViewport,
           ) ?? this.activeAnchor
         : this.activeAnchor;
 
@@ -1119,10 +1282,12 @@ export class LocalReaderEngine {
       );
       if (nextIndices.join(",") !== this.pairedSpineIndices.join(",")) {
         await this.loadReflowableChapter(null, false);
+        await this.reflow.drainTurns();
         return;
       }
       this.applyReflowLayout();
       this.captureAndScheduleSave(true);
+      await this.reflow.drainTurns();
       return;
     }
 
@@ -1140,6 +1305,7 @@ export class LocalReaderEngine {
       }
     }
     this.captureAndScheduleSave(true);
+    await this.reflow.drainTurns();
   }
 
   private buildTocMeta(): { items: LocalTocItem[]; countLabel: string; activeIndex: number } {

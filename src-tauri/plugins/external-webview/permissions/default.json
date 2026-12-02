@@ -6,7 +6,11 @@
       "allow-open",
       "allow-set-visible",
       "allow-close",
-      "allow-eval-js"
+      "allow-eval-js",
+      "allow-go-back",
+      "allow-notify-back-unhandled",
+      "allow-register-listener",
+      "allow-remove-listener"
     ]
   }
 }

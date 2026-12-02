@@ -1,3 +1,4 @@
+import type { AppEvents } from "./ipc";
 // In-memory mock of the Stage 1 host. Loaded ONLY outside the Tauri runtime
 // (`!("__TAURI_INTERNALS__" in window)`), so `vite dev` / `vite preview` can be inspected.
 // Never used inside Tauri: src/ipc.ts always invokes the real commands there.
@@ -585,6 +586,10 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
     case "set_external_reader_visible":
       console.debug("[mock] set_external_reader_visible", args);
       return undefined;
+    case "external_reader_back":
+      return { handled: mockBackHistory.shift() ?? false };
+    case "finish_system_back":
+      return;
     case "close_external_reader":
       currentUrl = "";
       return undefined;
@@ -816,4 +821,21 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
     default:
       throw new Error(`[mock] 未知指令 ${cmd}`);
   }
+}
+
+const mockBackHistory: boolean[] = [];
+const appEvents = new EventTarget();
+
+export function mockQueueExternalBack(...results: boolean[]) {
+  mockBackHistory.push(...results);
+}
+
+export function mockEmitAppEvent<K extends keyof AppEvents>(name: K, payload: AppEvents[K]) {
+  appEvents.dispatchEvent(new CustomEvent(name, { detail: payload }));
+}
+
+export function mockListenAppEvent<K extends keyof AppEvents>(name: K, callback: (payload: AppEvents[K]) => void) {
+  const listener = (event: Event) => callback((event as CustomEvent<AppEvents[K]>).detail);
+  appEvents.addEventListener(name, listener);
+  return () => appEvents.removeEventListener(name, listener);
 }

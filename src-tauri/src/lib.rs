@@ -51,14 +51,19 @@ pub fn run() {
                     tauri::LogicalSize::new(win_cfg.width, win_cfg.height),
                 )?;
 
+                use tauri::Emitter as _;
                 let handle = app.handle().clone();
                 window.on_window_event(move |event| {
-                    if matches!(
-                        event,
-                        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
-                    ) {
-                        let _ = external_webview::sync_bounds(&handle);
-                    }
+                    let state = match event {
+                        tauri::WindowEvent::Focused(true) => "resumed",
+                        tauri::WindowEvent::Focused(false) => "paused",
+                        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                            let _ = external_webview::sync_bounds(&handle);
+                            "resized"
+                        }
+                        _ => return,
+                    };
+                    let _ = handle.emit_to("main", "app-lifecycle-state", serde_json::json!({ "state": state }));
                 });
             }
 
@@ -110,6 +115,8 @@ pub fn run() {
             backend_adapter::open_external_reader,
             backend_adapter::set_external_reader_visible,
             backend_adapter::close_external_reader,
+            backend_adapter::external_reader_back,
+            backend_adapter::finish_system_back,
             backend_adapter::probe_external_page,
             backend_adapter::upsert_source_and_position,
             backend_adapter::restore_external_position,
