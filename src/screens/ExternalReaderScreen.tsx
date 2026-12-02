@@ -15,10 +15,10 @@ export function ExternalReaderScreen() {
             <button
               type="button"
               id="btn-zen-back"
-              title="返回書架"
-              onClick={() => void actions.switchScreen("library")}
+              title="返回"
+              onClick={() => void actions.requestBack()}
             >
-              ← 書架
+              ← 返回
             </button>
             <div class="zen-title">
               <strong>{session().title || "外部閱讀器"}</strong>

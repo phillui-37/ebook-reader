@@ -179,3 +179,8 @@ export interface RestoreOutcome {
 - `rules::evaluate_html(profile_json: &str, page_url: &str, html: &str) -> Result<ProbeResult, CoreError>` implementing `bilinovel.json` and `kindle-jp.json` schema (`url` regex named captures, `css` selectors via `scraper`, transforms `trim`, `split`, `replace`, `resolveUrl`, `template`, and `conditions` status check).
 - `scripts::build_probe_js(profile_json: Option<&str>, provider_id: &str) -> String` (in-page JS returning JSON for current URL, HTML/selectors, Kindle Cloud Reader ASIN/Location/spread detection, and first visible body-text line anchor supporting both `horizontal-tb` topmost line and `vertical-rl` rightmost column).
 - `scripts::build_restore_js(provider_id: &str, position: &SourcePosition) -> String` (in-page JS restoring paragraph/charOffset scroll or attempting Kindle Location navigation).
+
+## Related contracts
+
+- [Stage 3 WebDAV cache and progress sync](sync-contract.md)
+- [Target MVP platform acceptance and lifecycle checklist](platform-acceptance.md)

@@ -1,0 +1,606 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  computeSegmentedTextLayout,
+  computeSpreadLayout,
+  createExternalCheckpoint,
+  createLifecycleSaveCoordinator,
+  createReflowCoordinator,
+  dispatchBackNavigation,
+  dispatchSystemBackRequest,
+} from "../stage5-lifecycle.ts";
+import { ipc } from "../ipc.ts";
+import { LocalReaderEngine } from "../reader/localReaderEngine.ts";
+import type { LocalBookOpenResult, SourcePosition } from "../types.ts";
+import { parsePortableArgs, stagePortable } from "../../scripts/package-win-portable.mjs";
+
+const cases = [
+  ["external-reader", true, true, true, "dismiss-overlay", ["overlay"]],
+  ["local-reader", true, false, false, "dismiss-overlay", ["overlay"]],
+  ["external-reader", false, true, true, "external-history", ["overlay", "history"]],
+  ["external-reader", false, true, false, "close-reader", ["overlay", "history", "flush", "close"]],
+  ["external-reader", false, false, true, "close-reader", ["overlay", "flush", "close"]],
+  ["local-reader", false, false, false, "close-reader", ["overlay", "flush", "close"]],
+  ...["sources", "webdav", "sync", "stage1-checks"].map((screen) =>
+    [screen, false, false, false, "return-library", ["overlay", "library"]] as const),
+  ["library", false, false, false, "system-exit", ["overlay"]],
+] as const;
+
+for (const [screen, overlay, externalVisible, history, action, expected] of cases) {
+  test(`Back on ${screen} uses only ${action} (visible=${externalVisible}, history=${history})`, async () => {
+    const calls: string[] = [];
+    const actual = await dispatchBackNavigation({
+      screen,
+      dismissOverlay: () => { calls.push("overlay"); return overlay; },
+      externalVisible,
+      externalReaderBack: async () => { calls.push("history"); return { handled: history }; },
+      closeReader: async () => {
+        await Promise.resolve().then(() => calls.push("flush"));
+        calls.push("close");
+      },
+      returnLibrary: async () => { calls.push("library"); },
+    });
+    assert.deepEqual(actual, { handled: action !== "system-exit", action });
+    assert.deepEqual(calls, [...expected]);
+  });
+}
+
+test("lifecycle bursts persist the exact pre-resize anchor once", async () => {
+  for (const order of [
+    ["resize", "blur", "visibilitychange", "pagehide", "paused"],
+    ["paused", "pagehide", "resize", "visibilitychange", "blur"],
+  ]) {
+    const writes: string[] = [];
+    const saves = createLifecycleSaveCoordinator(async (anchor: string) => { writes.push(anchor); });
+    const reflow = createReflowCoordinator<string>();
+    const anchor = "epubcfi(/6/8!/4/22:12)";
+    reflow.capture(anchor);
+    saves.update(anchor);
+    let finish!: () => void;
+    const settling = new Promise<void>((resolve) => { finish = resolve; });
+    const events = order.map((event) => {
+      if (event !== "resize") return saves.flush();
+      const result = reflow.reflow(() => settling, (restored) => saves.update(restored));
+      reflow.capture("wrong post-layout anchor");
+      return result;
+    });
+    finish();
+    await Promise.all(events);
+    await saves.flush();
+    assert.deepEqual(writes, [anchor]);
+  }
+});
+
+test("in-flight save queues only the latest payload and shares its flush", async () => {
+  const writes: string[] = [];
+  let finish!: () => void;
+  const gate = new Promise<void>((resolve) => { finish = resolve; });
+  const saves = createLifecycleSaveCoordinator(async (value: string) => {
+    writes.push(value);
+    if (value === "first") await gate;
+  });
+  saves.update("first");
+  const flush = saves.flush();
+  await Promise.resolve();
+  saves.update("intermediate");
+  saves.update("latest");
+  assert.equal(saves.flush(), flush);
+  assert.deepEqual(writes, ["first"]);
+  finish();
+  await flush;
+  saves.update("latest");
+  await saves.flush();
+  assert.deepEqual(writes, ["first", "latest"]);
+});
+
+test("a failed write is retried on the next flush", async () => {
+  let calls = 0;
+  const saves = createLifecycleSaveCoordinator(async () => {
+    if (++calls === 1) throw new Error("disk unavailable");
+  });
+  saves.update("anchor");
+  await assert.rejects(saves.flush(), /disk unavailable/);
+  await saves.flush();
+  await saves.flush();
+  assert.equal(calls, 2);
+});
+
+test("only the current resize generation restores, then capture resumes", async () => {
+  const reflow = createReflowCoordinator<string>();
+  const restored: string[] = [];
+  reflow.capture("stable");
+  let finishOld!: () => void;
+  let finishLatest!: () => void;
+  const old = reflow.reflow((current) => new Promise<void>((resolve) => {
+    finishOld = () => { assert.equal(current(), false); resolve(); };
+  }), (anchor) => restored.push(anchor));
+  const latest = reflow.reflow(() => new Promise<void>((resolve) => {
+    finishLatest = resolve;
+  }), (anchor) => restored.push(anchor));
+  reflow.capture("transient");
+  finishOld();
+  await old;
+  assert.equal(reflow.settling, true);
+  assert.deepEqual(restored, []);
+  finishLatest();
+  await latest;
+  assert.deepEqual(restored, ["stable"]);
+  assert.equal(reflow.settling, false);
+  reflow.capture("new stable");
+  await reflow.reflow(async () => {}, (anchor) => restored.push(anchor));
+  assert.deepEqual(restored, ["stable", "new stable"]);
+});
+
+test("foldable segments give exact unequal panes and hinge width", () => {
+  const left = { left: 0, right: 243, top: 0, bottom: 700 };
+  const right = { left: 267, right: 580, top: 0, bottom: 700 };
+  assert.deepEqual(computeSpreadLayout(580, "auto", [right, left]), {
+    paired: true, leftWidth: 243, hingeGap: 24, rightWidth: 313, leftEdge: 0, rightEdge: 580, segmented: true,
+  });
+  assert.equal(computeSpreadLayout(580, "single", [left, right]).paired, false);
+  assert.equal(computeSpreadLayout(599, "auto", [left]).paired, false);
+  assert.equal(computeSpreadLayout(600, "auto", [left]).paired, true);
+  assert.equal(computeSpreadLayout(600, "auto", [left, { ...left, top: 700, bottom: 1400 }]).segmented, false);
+  assert.equal(computeSpreadLayout(800, "single").paired, false);
+  assert.equal(computeSpreadLayout(400, "paired").paired, true);
+});
+
+test("segmented text places each paired column outside the hinge and confines single pages", () => {
+  const left = { left: 10, right: 253, top: 0, bottom: 700 };
+  const right = { left: 277, right: 590, top: 0, bottom: 700 };
+  const paired = computeSpreadLayout(600, "paired", [right, left]);
+  const single = computeSpreadLayout(600, "single", [right, left]);
+  assert.ok(paired.segmented && single.segmented);
+  const horizontal = computeSegmentedTextLayout(paired, 20, false);
+  assert.equal(horizontal.pagesPerSpread, 2);
+  assert.deepEqual(horizontal.primary, { left: 30, right: 233 });
+  assert.deepEqual(horizontal.secondary, { left: 297, right: 500 });
+  assert.equal(horizontal.columnGap, 24 + 2 * 20);
+  const vertical = computeSegmentedTextLayout(paired, 20, true, 35);
+  assert.equal(vertical.pagesPerSpread, 2);
+  assert.deepEqual(vertical.primary, { left: 297, right: 472 });
+  assert.deepEqual(vertical.secondary, { left: 58, right: 233 });
+  for (const rtl of [false, true]) {
+    const pane = computeSegmentedTextLayout(single, 20, rtl);
+    const segment = rtl ? right : left;
+    assert.equal(pane.pagesPerSpread, 1);
+    assert.equal(pane.secondary, undefined);
+    assert.ok(pane.primary.left >= segment.left && pane.primary.right <= segment.right);
+  }
+});
+
+test("pause and pagehide wait for a navigation probe and its superseding observation", async () => {
+  const writes: string[] = [];
+  const saves = createLifecycleSaveCoordinator(async (anchor: string) => { writes.push(anchor); });
+  saves.update("old");
+  let active: Promise<void> | undefined;
+  let finishProbe!: () => void;
+  let finishLatest!: () => void;
+  let probes = 0;
+  const observe = (value: string, gate: Promise<void>) => {
+    probes++;
+    const probe: Promise<void> = gate.then(() => {
+      if (active === probe) {
+        saves.update(value);
+        active = undefined;
+      }
+    });
+    active = probe;
+    return probe;
+  };
+  const checkpoint = createExternalCheckpoint(
+    () => observe("unexpected periodic probe", Promise.resolve()), () => active, saves.flush,
+  );
+
+  observe("superseded", new Promise((resolve) => { finishProbe = resolve; }));
+  const periodic = checkpoint(true);
+  const paused = checkpoint(false);
+  const pagehide = checkpoint(false);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(writes, []);
+  assert.equal(probes, 1);
+  observe("latest observation", new Promise((resolve) => { finishLatest = resolve; }));
+  finishProbe();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(writes, []);
+  finishLatest();
+  await paused;
+  assert.deepEqual(writes, ["latest observation"]);
+  await Promise.all([periodic, pagehide]);
+  assert.equal(probes, 2);
+});
+
+test("native Back acknowledges receipt before a slow checkpoint and reports the outcome afterward", async () => {
+  for (const handled of [true, false]) {
+    const messages: Array<[number, string | boolean]> = [];
+    let finishSave!: () => void;
+    let finishAck!: () => void;
+    const save = new Promise<void>((resolve) => { finishSave = resolve; });
+    const ack = new Promise<void>((resolve) => { finishAck = resolve; });
+    const back = dispatchSystemBackRequest(7, (id) => {
+      messages.push([id, "accepted"]);
+      return ack;
+    }, async (id) => {
+      await save;
+      messages.push([id, handled]);
+    }, (error) => { throw error; });
+    assert.deepEqual(messages, [[7, "accepted"]]);
+    finishSave();
+    await back;
+    assert.deepEqual(messages, [[7, "accepted"], [7, handled]]);
+    finishAck();
+  }
+});
+test("turns queued during resize replay sequentially after the latest anchor restoration", async () => {
+  const calls: string[] = [];
+  const reflow = createReflowCoordinator<string>(async (delta) => {
+    calls.push(`start ${delta}`);
+    await Promise.resolve();
+    calls.push(`end ${delta}`);
+  });
+  reflow.capture("pre-resize anchor");
+  let finishOld!: () => void;
+  let finishLatest!: () => void;
+  const old = reflow.reflow(() => new Promise<void>((resolve) => { finishOld = resolve; }),
+    () => calls.push("stale restore"));
+  await reflow.turn(1);
+  const latest = reflow.reflow(() => new Promise<void>((resolve) => { finishLatest = resolve; }),
+    (anchor) => calls.push(anchor));
+  await reflow.turn(-1);
+  finishOld();
+  await old;
+  assert.deepEqual(calls, []);
+  finishLatest();
+  await latest;
+  assert.deepEqual(calls, ["pre-resize anchor", "start 1", "end 1", "start -1", "end -1"]);
+
+  let finishClosing!: () => void;
+  const closing = reflow.reflow(() => new Promise<void>((resolve) => { finishClosing = resolve; }),
+    () => calls.push("closed restore"));
+  await reflow.turn(1);
+  reflow.cancel();
+  reflow.clearTurns();
+  finishClosing();
+  await closing;
+  await reflow.drainTurns();
+  assert.equal(calls.length, 5);
+});
+
+for (const [format, operation] of [
+  ["txt", "TOC"], ["epub", "TOC"], ["epub", "forward"], ["epub", "backward"],
+  ["epub", "TOC supersedes forward"], ["epub", "forward supersedes TOC"], ["epub", "destroy during open"],
+  ["epub", "resize during image load"],
+] as const) {
+  test(`${format} ${operation} preserves the winning chapter and reader lifecycle`, async () => {
+    const engine = new LocalReaderEngine({ fontSize: 19, fontFamily: "serif" }, {
+      onSnapshot: () => {},
+      onWorksUpdated: () => {},
+      onSettingsUpdated: () => {},
+      isToolsDialogOpen: () => false,
+    });
+    const writes: SourcePosition[] = [];
+    const box = { left: 0, right: 100, top: 0, bottom: 100, width: 100, height: 100 };
+    const char = { left: 5, right: 12, top: 5, bottom: 20, width: 7, height: 15 };
+    class TestElement {
+      dataset: Record<string, string> = {};
+      textContent = "";
+      children: TestElement[] = [];
+      classList = { add: () => {}, remove: () => {}, contains: () => false, toggle: () => {} };
+      set innerHTML(text: string) {
+        const paragraph = new TestElement();
+        paragraph.textContent = text;
+        this.appendChild(paragraph);
+      }
+      appendChild(child: TestElement) { this.children.push(child); }
+      append(...children: TestElement[]) { this.children.push(...children); }
+      replaceChildren() { this.children.length = 0; }
+      closest() { return null; }
+      getBoundingClientRect() { return box; }
+      querySelectorAll() { return this.children.at(-1)?.children ?? []; }
+    }
+    const initial = operation === "backward" ? 1 : 0;
+    const target = 1 - initial;
+    const imageLoad = operation === "resize during image load";
+    const opened = {
+        format,
+        source: { sourceId: "toc-fixture", title: "Fixture", url: null },
+        work: {},
+        epub: { spine: [0, 1, 2].map((index) => ({
+          index, charCount: 1, isImageOnly: imageLoad && index > 0,
+          spreadProperty: ["", "page-spread-right", "page-spread-left"][index],
+        })), toc: [] },
+        txt: { sections: [
+          { title: "Old chapter", paragraphs: [{ index: 0, charStart: 0, text: "A" }] },
+          { title: "New chapter", paragraphs: [{ index: 1, charStart: 42, text: "B" }] },
+        ] },
+    } as unknown as LocalBookOpenResult;
+    const content = new TestElement();
+    const stageEl = { clientWidth: 400 };
+    Object.assign(engine, {
+      openResult: opened,
+      refreshWorkInState: async () => [],
+      dom: { stageEl, contentEl: content, viewportEl: new TestElement() },
+      applyReflowLayout: () => {},
+      scrollToPageIndex: () => {},
+      getCurrentZeroBasedPage: () => 0,
+    });
+
+    const listeners = new Set<unknown>();
+    const globals = {
+      window: { innerWidth: 400, getComputedStyle: () => ({ fontSize: "19px" }),
+        clearTimeout: () => {},
+        addEventListener: (_: string, listener: unknown) => { listeners.add(listener); },
+        removeEventListener: (_: string, listener: unknown) => { listeners.delete(listener); } },
+      document: {
+        fonts: { ready: Promise.resolve() },
+        createElement: () => new TestElement(),
+        createTreeWalker(el: TestElement) {
+          const nodes = [{ nodeType: 3, data: el.textContent }];
+          return { nextNode: () => nodes.shift() ?? null };
+        },
+        createRange: () => ({
+          selectNodeContents: () => {}, setStart: () => {}, setEnd: () => {},
+          getBoundingClientRect: () => char, getClientRects: () => [char],
+        }),
+      },
+      NodeFilter: { SHOW_TEXT: 4 },
+      Node: { TEXT_NODE: 3 },
+      requestAnimationFrame: (callback: () => void) => { callback(); return 0; },
+    };
+    const original = Object.getOwnPropertyDescriptors(globalThis);
+    const save = ipc.saveLocalPosition;
+    const load = ipc.loadEpubChapter;
+    let finishLoad!: () => void;
+    const chapterGate = new Promise<void>((resolve) => { finishLoad = resolve; });
+    const delayedChapter = operation === "destroy during open" ? 0
+      : operation === "forward supersedes TOC" ? 2 : target;
+    let startLoad!: () => void;
+    const loadStarted = new Promise<void>((resolve) => { startLoad = resolve; });
+    const chapterLoads: number[] = [];
+    try {
+      Object.assign(globalThis, globals);
+      ipc.saveLocalPosition = async (_, position) => { writes.push(position); return []; };
+      ipc.loadEpubChapter = async (_, index) => {
+        chapterLoads.push(index);
+        if (index === delayedChapter) {
+          startLoad();
+          await chapterGate;
+        }
+        return {
+          spineIndex: index, href: `${index}.xhtml`, title: "", html: "ABC"[index],
+          isImageOnly: imageLoad && index > 0, plainTextLen: 1, charCount: 1,
+        };
+      };
+      if (operation === "destroy during open") {
+        const opening = engine.open(opened.source, opened);
+        await Promise.race([loadStarted, opening]);
+        engine.destroy();
+        finishLoad();
+        await opening;
+        assert.equal(engine["phase"], "ready");
+        assert.equal(listeners.size, 0);
+        assert.deepEqual(content.children, []);
+        return;
+      }
+      await engine.jumpToTocIndex(initial);
+      await engine.persistNow();
+      if (imageLoad) {
+        const jump = engine.jumpToTocIndex(target);
+        await loadStarted;
+        const resize = engine["handleReflowResize"].bind(engine);
+        let replay: Promise<void> | undefined;
+        let replayCount = 0;
+        engine["handleReflowResize"] = () => {
+          replayCount++;
+          replay = resize();
+          return replay;
+        };
+        await resize();
+        stageEl.clientWidth = 800;
+        await resize();
+        assert.deepEqual(chapterLoads, [0, 1]);
+        finishLoad();
+        await jump;
+        await replay;
+        assert.equal(replayCount, 1);
+        assert.deepEqual(chapterLoads, [0, 1, 1, 2]);
+        assert.deepEqual(engine["pairedSpineIndices"], [1, 2]);
+        assert.deepEqual(content.children[0].children.map((pane) => pane.children[0].textContent), ["B", "C"]);
+        engine.destroy();
+        return;
+      }
+      if (operation === "TOC supersedes forward" || operation === "forward supersedes TOC") {
+        const tocWins = operation === "TOC supersedes forward";
+        const old = tocWins ? engine.turnPageByVisualButton("left") : engine.jumpToTocIndex(2);
+        await loadStarted;
+        await (tocWins ? engine.jumpToTocIndex(2) : engine.turnPageByVisualButton("left"));
+        finishLoad();
+        await old;
+        await engine.persistNow();
+        assert.deepEqual(writes.map(({ chapterId }) => chapterId), ["0", tocWins ? "2" : "1"]);
+        assert.equal(content.children[0]?.children[0]?.textContent, tocWins ? "C" : "B");
+        engine.destroy();
+        return;
+      }
+      const jump = operation === "TOC" ? engine.jumpToTocIndex(target)
+        : engine.turnPageByVisualButton(operation === "forward" ? "left" : "right");
+      if (format === "epub") await loadStarted;
+      const close = engine.persistNow().then(() => engine.destroy());
+      if (format === "epub") {
+        await Promise.resolve();
+        assert.equal(writes.length, 1);
+      }
+      finishLoad();
+      await close;
+      await jump;
+      assert.deepEqual(writes.map(({ chapterId, charOffset, firstLineSnippet, epubCfi }) =>
+        [chapterId, charOffset, firstLineSnippet, epubCfi]), format === "txt"
+        ? [["0", 0, "A", null], ["1", 42, "B", null]]
+        : [initial, target].map((index) => [String(index), 0, "AB"[index], `epubcfi(/6/${2 * (index + 1)}!/4/1:0)`]));
+    } finally {
+      ipc.saveLocalPosition = save;
+      ipc.loadEpubChapter = load;
+      for (const key of Object.keys(globals) as (keyof typeof globals)[]) {
+        const descriptor = original[key];
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else Reflect.deleteProperty(globalThis, key);
+      }
+    }
+  });
+}
+
+test("PDF close destroys the pending loading task and discards a late document", async () => {
+  await checkFoldablePdf(async (engine) => {
+    engine["pdfDoc"] = null;
+    type LoadingTask = NonNullable<LocalReaderEngine["pdfLoadingTask"]>;
+    type PdfDocument = Awaited<LoadingTask["promise"]>;
+    let finishLoad!: (doc: PdfDocument) => void;
+    const promise = new Promise<PdfDocument>((resolve) => { finishLoad = resolve; });
+    let taskDestroyed = 0;
+    let lateDocumentDestroyed = 0;
+    const task = {
+      promise,
+      destroy: async () => { taskDestroyed++; },
+    } as unknown as LoadingTask;
+    const doc = {
+      loadingTask: { destroy: async () => { lateDocumentDestroyed++; } },
+    } as unknown as PdfDocument;
+
+    const opening = engine["loadPdfDocument"](task);
+    engine.destroy();
+    assert.equal(taskDestroyed, 1);
+    assert.equal(engine["pdfLoadingTask"], null);
+    finishLoad(doc);
+    assert.equal(await opening, null);
+    assert.equal(engine["pdfDoc"], null);
+    assert.equal(lateDocumentDestroyed, 1);
+  });
+});
+
+test("PDF unfolds page 2 into spread 1–2 and advances to 3–4", async () => {
+  await checkFoldablePdf(async (engine, pages, viewport, content) => {
+    await engine.setSpreadPref("single");
+    assert.deepEqual(pages.splice(0), [2]);
+    assert.equal(viewport.dataset.hingeSide, "right");
+    assert.equal(content.children[0].children[0].width, 289);
+
+    await engine.setSpreadPref("paired");
+    assert.deepEqual(pages.splice(0), [1, 2]);
+    assert.deepEqual(content.children[0].children.map((canvas) => canvas.width), [219, 219]);
+    await engine.turnPageByVisualButton("left");
+    assert.deepEqual(pages.splice(0), [3, 4]);
+
+    await engine.jumpToPdfPage(5);
+    assert.deepEqual(pages, [5]);
+    assert.equal(viewport.dataset.hingeSide, "right");
+    assert.equal(content.children[0].children[0].width, 289);
+  });
+});
+
+class PdfTestElement {
+  dataset: Record<string, string> = {};
+  style = { setProperty: () => {}, removeProperty: () => {} };
+  width = 0;
+  children: PdfTestElement[] = [];
+  appendChild(child: PdfTestElement) { this.children.push(child); }
+  replaceChildren() { this.children.length = 0; }
+  getContext() { return null; }
+}
+
+async function checkFoldablePdf(
+  check: (engine: LocalReaderEngine, pages: number[], viewport: PdfTestElement, content: PdfTestElement) => Promise<void>,
+) {
+  const engine = new LocalReaderEngine({ fontSize: 19, fontFamily: "serif" }, {
+    onSnapshot: () => {},
+    onWorksUpdated: () => {},
+    onSettingsUpdated: () => {},
+    isToolsDialogOpen: () => false,
+  });
+  const pages: number[] = [];
+  const viewport = new PdfTestElement();
+  const content = new PdfTestElement();
+  Object.assign(engine, {
+    openResult: { format: "pdf", source: { sourceId: "pdf-fixture", title: "Fixture" } },
+    dom: {
+      stageEl: { clientWidth: 580, clientHeight: 700 },
+      viewportEl: viewport,
+      contentEl: content,
+      spineLineEl: new PdfTestElement(),
+    },
+    pdfPage: 2,
+    pdfNumPages: 5,
+    pdfDoc: {
+      async getPage(page: number) {
+        pages.push(page);
+        return {
+          getViewport: ({ scale }: { scale: number }) => ({ width: 100 * scale, height: 100 * scale }),
+          getTextContent: async () => ({ items: [] }),
+        };
+      },
+    },
+  });
+  const original = Object.getOwnPropertyDescriptors(globalThis);
+  const save = ipc.saveLocalPosition;
+  try {
+    Object.assign(globalThis, {
+      window: {
+        viewport: { segments: [
+          { left: 0, right: 243, top: 0, bottom: 700 },
+          { left: 267, right: 580, top: 0, bottom: 700 },
+        ] },
+        clearTimeout: () => {},
+        setTimeout: () => {},
+        removeEventListener: () => {},
+      },
+      document: { createElement: () => new PdfTestElement() },
+    });
+    ipc.saveLocalPosition = async () => [];
+    await check(engine, pages, viewport, content);
+  } finally {
+    engine.destroy();
+    ipc.saveLocalPosition = save;
+    for (const key of ["window", "document"] as const) {
+      const descriptor = original[key];
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+}
+
+test("portable options default to x64 and validate explicit architecture and target", () => {
+  assert.deepEqual(parsePortableArgs([]), { arch: "x64", targetDir: undefined });
+  assert.deepEqual(parsePortableArgs(["--arch", "arm64", "--target-dir", "some target"]), {
+    arch: "arm64", targetDir: path.resolve("some target"),
+  });
+  assert.throws(() => parsePortableArgs(["--arch", "x86"]), /Invalid/);
+  assert.throws(() => parsePortableArgs(["--target-dir"]), /Expected/);
+});
+
+test("portable staging excludes databases and data even beside the executable", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "yean-portable-test-"));
+  assert.equal(path.dirname(fs.realpathSync(root)), fs.realpathSync(os.tmpdir()));
+  try {
+    const stage = path.join(root, "stage");
+    const profiles = path.join(root, "profiles");
+    fs.mkdirSync(stage);
+    fs.mkdirSync(profiles);
+    fs.mkdirSync(path.join(root, "data"));
+    fs.mkdirSync(path.join(profiles, "data.json"));
+    fs.writeFileSync(path.join(root, "data/reader.db"), "private");
+    fs.writeFileSync(path.join(root, "reader.db"), "private");
+    fs.writeFileSync(path.join(root, "yean-reader.exe"), "fake exe");
+    fs.writeFileSync(path.join(profiles, "reader.db"), "private");
+    fs.writeFileSync(path.join(profiles, "site.json"), "{}");
+    assert.deepEqual(stagePortable(stage, path.join(root, "yean-reader.exe"), profiles).sort(),
+      ["PORTABLE-README.txt", "portable.marker", "site-profiles/", "site-profiles/site.json", "yean-reader.exe"]);
+    assert.deepEqual(fs.readdirSync(stage).sort(), ["PORTABLE-README.txt", "portable.marker", "site-profiles", "yean-reader.exe"]);
+    assert.deepEqual(fs.readdirSync(path.join(stage, "site-profiles")), ["site.json"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

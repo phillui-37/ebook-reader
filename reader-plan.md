@@ -81,3 +81,7 @@
 - `D:/projects/fs-personal-assistant/core/Web/DocumentReader.fs` 區分格式、內容版本及恢復位置。新 app 的 metadata 識別另行定義。
 - `D:/projects/fs-personal-assistant/site-profiles/providers/bilinovel.json` 分開 detail、catalog、chapter，並列出作品及章節 ID。其驗證記錄有指定平台及樣本。
 - `D:/projects/fs-personal-assistant/site-profiles/providers/kindle-jp.json` 將商品規則列為未驗證，並標明已購書庫匯入尚未驗證。這是首輪 spike 的測試起點。
+
+## Target MVP implementation status
+
+Stages 1 through 5 are implemented and passed the local automated gates. Stage 5 adds unified Back, durable position checkpoints, fold/resize anchor restoration and release packaging for all Target MVP architectures. The [platform acceptance checklist](docs/platform-acceptance.md) tracks clean installs, Android/foldable testing and live service checks. The manual acceptance gates above still apply.

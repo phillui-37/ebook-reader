@@ -1,4 +1,6 @@
-import { createMemo, Errored, For, Match, Show, Switch, useContext } from "solid-js";
+import { createMemo, Errored, For, Match, onSettled, Show, Switch, useContext } from "solid-js";
+import { ipc, onAppEvent } from "./ipc";
+import { dispatchSystemBackRequest } from "./stage5-lifecycle";
 import { ExternalToolsDialog } from "./components/ExternalToolsDialog";
 import { LocalImportDialog } from "./components/LocalImportDialog";
 import { MissingContentDialog } from "./components/MissingContentDialog";
@@ -25,6 +27,54 @@ function Shell() {
   const isReaderMode = createMemo(
     () => state.screen === "external-reader" || state.screen === "local-reader",
   );
+
+  onSettled(() => {
+    const checkpoint = (observe = false) => void actions.checkpoint(observe).catch((error) => actions.setNotice(String(error)));
+    const pause = () => checkpoint();
+    const visibility = () => { if (document.hidden) pause(); };
+    const resize = () => actions.resizeReader();
+    const visualViewport = window.visualViewport;
+    let disposed = false;
+    const listeners: Array<() => void> = [];
+    const keep = (unlisten: () => void) => {
+      if (disposed) unlisten();
+      else listeners.push(unlisten);
+    };
+    const lifecycle = onAppEvent("app-lifecycle-state", ({ state }) => {
+      if (disposed) return;
+      if (state === "paused") pause();
+      if (state === "resized" || state === "resumed") resize();
+    });
+    void lifecycle.then(keep).then(async () => {
+      if (disposed) return;
+      keep(await onAppEvent("app-back-requested", ({ requestId }) => {
+        if (disposed) return;
+        const reportError = (error: unknown) => actions.setNotice(String(error));
+        void dispatchSystemBackRequest(requestId, ipc.ackBackRequest, actions.requestBack, reportError)
+          .catch(reportError);
+      }));
+    }).catch((error) => actions.setNotice(String(error)));
+    document.addEventListener("visibilitychange", visibility);
+    window.addEventListener("pagehide", pause);
+    window.addEventListener("blur", pause);
+    window.addEventListener("resize", resize);
+    window.addEventListener("orientationchange", resize);
+    visualViewport?.addEventListener("resize", resize);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) checkpoint(true);
+    }, 5000);
+    return () => {
+      disposed = true;
+      listeners.forEach((unlisten) => unlisten());
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", visibility);
+      window.removeEventListener("pagehide", pause);
+      window.removeEventListener("blur", pause);
+      window.removeEventListener("resize", resize);
+      window.removeEventListener("orientationchange", resize);
+      visualViewport?.removeEventListener("resize", resize);
+    };
+  });
 
   const syncBadge = createMemo(() => {
     const summary = state.syncState;

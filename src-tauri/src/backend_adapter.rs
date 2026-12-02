@@ -702,3 +702,24 @@ pub fn save_local_position(
         .save_local_position(&source_id, position, direction_pref)
         .map_err(|e| e.to_string())
 }
+
+#[tauri::command]
+pub async fn external_reader_back(app: AppHandle) -> Result<tauri_plugin_external_webview::BackResult, String> {
+    external_webview::back(&app).await
+}
+
+#[tauri::command]
+pub async fn finish_system_back(
+    app: AppHandle,
+    request_id: u32,
+    handled: bool,
+    accepted: Option<bool>,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    return tauri_plugin_external_webview::notify_back_unhandled(&app, request_id, handled, accepted.unwrap_or_default()).await;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, request_id, handled, accepted);
+        Ok(())
+    }
+}

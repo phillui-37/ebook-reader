@@ -14,7 +14,11 @@
     "ci:check": "npm run lint && npm run typecheck && npm run test:frontend && npm run build && npm run test:rust",
     "tauri": "tauri",
     "package:win-portable": "node scripts/package-win-portable.mjs",
-    "package:android-apk": "node scripts/build-android-apk.mjs"
+    "package:android-apk": "node scripts/build-android-apk.mjs",
+    "package:win-portable:x64": "node scripts/package-win-portable.mjs --arch x64",
+    "package:win-portable:arm64": "node scripts/package-win-portable.mjs --arch arm64",
+    "package:android-apk:x86_64": "node scripts/build-android-apk.mjs --abi x86_64",
+    "package:android-apk:arm64": "node scripts/build-android-apk.mjs --abi arm64"
   },
   "dependencies": {
     "@fontsource/noto-sans-jp": "^5.3.1",

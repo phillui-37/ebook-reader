@@ -28,9 +28,17 @@ import {
   type WorkStatus,
   type WorkSummary,
 } from "../ipc";
+import type { UpsertSourceInput } from "../types";
+import { createExternalCheckpoint, createLifecycleSaveCoordinator, dispatchBackNavigation } from "../stage5-lifecycle";
 import { formatPositionSummary, normalizeStage1Platform } from "../presets";
 import { createNavigationGuard, kindleAsinFromUrl, observationMessage, persistablePosition, retainedPosition } from "../stage4-helpers";
 import { applyBookCacheProgress, DEFAULT_NEXTCLOUD_URL, parseIpcErrorCode } from "../stage3-helpers";
+
+type LocalLifecycle = {
+  dismissTools: () => boolean;
+  flush: () => Promise<void>;
+  resize: () => void;
+};
 
 export type Screen =
   | "library"
@@ -83,6 +91,10 @@ export interface AppStoreState {
 export interface AppStoreActions {
   reloadState: () => Promise<void>;
   setNotice: (msg: string) => void;
+  requestBack: (requestId?: number) => Promise<void>;
+  checkpoint: (observe?: boolean) => Promise<void>;
+  resizeReader: () => void;
+  registerLocalReader: (reader: LocalLifecycle) => () => void;
   switchScreen: (target: Screen) => Promise<void>;
   openLocalReaderForSource: (source: SourceRecord, result?: LocalBookOpenResult, contentChanged?: boolean) => Promise<void>;
   browseForSource: (sourceId: string | null) => void;
@@ -198,6 +210,20 @@ export function createAppStore(): AppStoreValue {
     },
   );
 
+  let localReader: LocalLifecycle | undefined;
+  let backPending = false;
+  const externalSaves = createLifecycleSaveCoordinator(
+    async (input: UpsertSourceInput) => actions.updateWorks(await ipc.upsertSourceAndPosition(input)),
+    (input) => JSON.stringify({ ...input, position: { ...input.position, updatedAt: undefined } }),
+  );
+
+  const checkpointExternal = createExternalCheckpoint(
+    () => observePage(true),
+    () => !pendingRestore && activeObservation && current(activeObservation.token)
+      ? activeObservation.promise : undefined,
+    externalSaves.flush,
+  );
+
   let syncRequest = 0;
   let downloadActive = false;
 
@@ -210,6 +236,7 @@ export function createAppStore(): AppStoreValue {
 
   const navigation = createNavigationGuard();
   let probeRequest = 0;
+  let activeObservation: { token: ReturnType<typeof navigation.capture>; promise: Promise<ProbeResult | undefined> } | undefined;
   let probeTimer: ReturnType<typeof setTimeout> | undefined;
   let restoreRequest = 0;
   let expectedRestoreUrl: string | undefined;
@@ -249,12 +276,25 @@ export function createAppStore(): AppStoreValue {
     }, 500);
   }
 
-  async function observePage(preserveStatus = false) {
+  function observePage(preserveStatus = false) {
     const session = state.activeSession;
     if (!session || pendingRestore || state.screen !== "external-reader") return;
     const token = navigation.capture(session.sourceId);
     const request = ++probeRequest;
     clearTimeout(probeTimer);
+    const promise = probePage(session, token, request, preserveStatus).finally(() => {
+      if (activeObservation?.promise === promise) activeObservation = undefined;
+    });
+    activeObservation = { token, promise };
+    return promise;
+  }
+
+  async function probePage(
+    session: NonNullable<AppStoreState["activeSession"]>,
+    token: ReturnType<typeof navigation.capture>,
+    request: number,
+    preserveStatus: boolean,
+  ) {
     try {
       const probe = await ipc.probeExternalPage(session.providerId);
       if (!current(token) || request !== probeRequest || pendingRestore) return;
@@ -275,6 +315,15 @@ export function createAppStore(): AppStoreValue {
             ? "目前頁面屬於另一部書 · " + retainedPosition : observationMessage(observation);
         }
       });
+      const position = persistablePosition(probe);
+      if (saved && position && probe.identityKey === saved.identityKey && observation.canPersistPosition) {
+        externalSaves.update({
+          sourceId: saved.sourceId, providerId: saved.providerId, identityKey: saved.identityKey,
+          title: saved.title, author: saved.author, url: saved.url, directionPref: session.directionPref,
+          position: session.directionPref && session.directionPref !== "auto"
+            ? { ...position, direction: session.directionPref } : position,
+        });
+      }
       return wrongBook ? undefined : probe;
     } catch (error) {
       if (!current(token) || request !== probeRequest) return;
@@ -434,13 +483,69 @@ export function createAppStore(): AppStoreValue {
       });
     },
 
+    registerLocalReader(reader) {
+      localReader = reader;
+      return () => { if (localReader === reader) localReader = undefined; };
+    },
+
+    resizeReader() {
+      localReader?.resize();
+    },
+
+    async checkpoint(observe = false) {
+      if (state.screen === "local-reader") await localReader?.flush();
+      if (state.screen === "external-reader") await checkpointExternal(observe && Boolean(state.activeSession?.sourceId));
+    },
+
+    async requestBack(requestId) {
+      if (backPending) {
+        if (requestId !== undefined) await ipc.allowSystemBack(requestId, true);
+        return;
+      }
+      backPending = true;
+      let handled = true;
+      try {
+        const result = await dispatchBackNavigation({
+          screen: state.screen,
+          dismissOverlay: () => {
+            if (state.dialog.kind === "none") return localReader?.dismissTools() ?? false;
+            actions.closeDialog();
+            return true;
+          },
+          externalVisible: !!state.activeSession,
+          externalReaderBack: ipc.externalReaderBack,
+          closeReader: () => actions.switchScreen("library"),
+          returnLibrary: () => actions.switchScreen("library"),
+        });
+        handled = result.handled;
+      } catch (error) {
+        actions.setNotice(String(error));
+      } finally {
+        try {
+          if (requestId !== undefined) await ipc.allowSystemBack(requestId, handled);
+        } finally {
+          backPending = false;
+        }
+      }
+    },
+
     async switchScreen(target: Screen) {
+      if (state.screen !== target) {
+        try {
+          await actions.checkpoint(true);
+        } catch (error) {
+          actions.setNotice(String(error));
+          return;
+        }
+      }
       if (state.screen === "external-reader" && target !== "external-reader") invalidateNavigation();
       if (state.activeSession && target !== "external-reader" && target !== "sources") {
         try {
           await ipc.closeExternalReader();
         } catch (error) {
           actions.setNotice(String(error));
+          scheduleProbe(true);
+          return;
         }
       }
       setState((draft) => {
@@ -525,7 +630,7 @@ export function createAppStore(): AppStoreValue {
         return;
       }
       try {
-        const works = await ipc.upsertSourceAndPosition({
+        externalSaves.update({
           sourceId: source.sourceId,
           providerId: source.providerId,
           identityKey: source.identityKey,
@@ -535,8 +640,8 @@ export function createAppStore(): AppStoreValue {
           directionPref: session.directionPref,
           position,
         });
+        await externalSaves.flush();
         setState((draft) => {
-          draft.boot.works = works;
           if (current(token) && draft.activeSession) {
             draft.activeSession.statusMessage = position
               ? "已記錄目前位置 · " + formatPositionSummary(position) : observationMessage(probe);
@@ -615,12 +720,12 @@ export function createAppStore(): AppStoreValue {
         return;
       }
       try {
-        const works = await ipc.upsertSourceAndPosition({
+        externalSaves.update({
           sourceId: source.sourceId, providerId: source.providerId, identityKey: source.identityKey,
           title: source.title, author: source.author, url: source.url, directionPref: session.directionPref, position,
         });
+        await externalSaves.flush();
         setState((draft) => {
-          draft.boot.works = works;
           if (current(token) && draft.activeSession) {
             draft.activeSession.manualLocationTarget = null;
             draft.activeSession.statusMessage =  "已確認 Kindle Location " + loc;

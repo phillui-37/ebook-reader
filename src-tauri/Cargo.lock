@@ -5972,6 +5972,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "objc2-web-kit",
  "reader_core",
  "rfd",
  "serde",
@@ -5982,6 +5983,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "webkit2gtk",
 ]
 
 [[package]]

@@ -2,7 +2,7 @@
 
 跨平台電子書與網站閱讀器（Tauri 2 + Rust + Solid 2.0 / TypeScript / CSS + SQLite），採用非 Material 侘寂（Wabi-sabi）書刊排印與離線內嵌 Noto Sans / Noto Serif 字型。
 
-目前進度：**Stage 4（Bilinovel、Kindle JP 與可更新網站規則）**。完整規格、路線圖與驗收條件見 [reader-plan.md](reader-plan.md)，Stage 1 模組與 IPC 契約見 [docs/stage1-contract.md](docs/stage1-contract.md)。
+目前進度為 **Target MVP（Stage 1 至 Stage 5）**，已實作並通過本機自動檢查。真機與線上服務的手動驗收見 [平台驗收清單](docs/platform-acceptance.md)。另見 [reader-plan.md](reader-plan.md)、[Stage 1 契約](docs/stage1-contract.md) 及 [同步契約](docs/sync-contract.md)。
 
 ## WebDAV 書庫與進度同步
 
@@ -22,7 +22,7 @@
 
 ### 前置需求
 - Rust `1.90+`（`cargo` / `rustc`）
-- Node.js `22+` 與 `npm`
+- Node.js `26` 與 `npm`
 - Windows：WebView2 Runtime（Windows 11 內建）
 - Linux：WebKitGTK 4.1（`webkit2gtk-4.1`）
 - macOS：Apple Silicon macOS（`WKWebView` 內建）
@@ -32,7 +32,9 @@
 
 ```bash
 # 安裝前端依賴並執行 Solid 2.0 lint、型別檢查、前後端測試與離線建置
-npm install
+npm ci
+cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+cargo fetch --locked --manifest-path src-tauri/crates/reader-core/Cargo.toml
 npm run ci:check
 
 # 單獨執行 Solid 2.0 嚴格 lint（禁止所有 Solid 1.9 語法／API）
@@ -40,15 +42,35 @@ npm run lint
 
 # 建置桌面執行檔（Release）
 cargo build --release --manifest-path src-tauri/Cargo.toml
+cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
 ```
 
-### 產出目標封裝格式
-- **Windows x64 / ARM64**：
-  - Portable 免安裝版（`.zip`，含 `portable.marker`，資料與登入狀態保存於程式旁 `./data/`）：
-    ```bash
-    node scripts/package-win-portable.mjs
-    ```
-  - 安裝包（`.msi`）：透過 Tauri bundler 產出。
-- **macOS Apple Silicon**：`.dmg`（掛載磁碟映像後將 `.app` 拖入 `Applications`）。
-- **Linux x64**：`.AppImage`。
-- **Android**：`.apk`。
+### Platform packages
+
+Run each desktop build on its packaging OS. Install the relevant Rust target with `rustup target add <target>` first.
+
+```bash
+# Windows MSI and portable ZIP (run the matching build before packaging)
+npm run tauri -- build --target x86_64-pc-windows-msvc --bundles msi
+npm run package:win-portable:x64
+npm run tauri -- build --target aarch64-pc-windows-msvc --bundles msi
+npm run package:win-portable:arm64
+# Optional Cargo target root
+npm run package:win-portable -- --arch arm64 --target-dir "path/to/target"
+
+# Linux x64 AppImage
+npm run tauri -- build --target x86_64-unknown-linux-gnu --bundles appimage
+
+# macOS Apple Silicon DMG (drag the .app into Applications)
+npm run tauri -- build --target aarch64-apple-darwin --bundles dmg
+
+# Android debug APKs (x86_64 emulator and arm64 device)
+npm run package:android-apk:x86_64
+npm run package:android-apk:arm64
+npm run package:android-apk:x86_64 -- --mode release
+npm run package:android-apk:arm64 -- --mode release
+```
+
+Desktop installers are under `src-tauri/target/<target>/release/bundle/`. Portable ZIPs and APKs are under `artifacts/`. The default portable command targets x64 and the default Android command builds an x86_64 debug APK. The PowerShell portable entry point accepts the same options.
+
+Set `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` together to sign a release APK. Debug builds ignore release signing variables. Local release builds without signing variables yield unsigned APKs. The release workflow uses `ANDROID_KEYSTORE_BASE64` and the three signing credentials from GitHub Actions Secrets, or packages debug APKs when no signing secrets are configured. Manual workflow runs upload artifacts. Matching `v*` tags also attach them to the GitHub release.
