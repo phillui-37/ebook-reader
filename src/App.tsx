@@ -1,6 +1,9 @@
 import { createMemo, Errored, For, Match, Show, Switch, useContext } from "solid-js";
 import { ExternalToolsDialog } from "./components/ExternalToolsDialog";
 import { LocalImportDialog } from "./components/LocalImportDialog";
+import { MissingContentDialog } from "./components/MissingContentDialog";
+import { SyncScreen } from "./screens/SyncScreen";
+import { WebDavScreen } from "./screens/WebDavScreen";
 import { RelationDialog } from "./components/RelationDialog";
 import { ExternalReaderScreen } from "./screens/ExternalReaderScreen";
 import { LibraryScreen } from "./screens/LibraryScreen";
@@ -12,6 +15,8 @@ import { AppStoreContext, createAppStore, type Screen } from "./state/appStore";
 const NAV_TABS: ReadonlyArray<{ key: Screen; label: string }> = [
   { key: "library", label: "書架" },
   { key: "sources", label: "開啟／加入網站與 Kindle" },
+  { key: "webdav", label: "WebDAV 書庫" },
+  { key: "sync", label: "同步" },
   { key: "stage1-checks", label: "Stage 1 驗收矩陣" },
 ];
 
@@ -20,6 +25,13 @@ function Shell() {
   const isReaderMode = createMemo(
     () => state.screen === "external-reader" || state.screen === "local-reader",
   );
+
+  const syncBadge = createMemo(() => {
+    const summary = state.syncState;
+    if (!summary) return "";
+    const count = summary.pendingChangesCount + summary.conflicts.length;
+    return [summary.offline ? "離線" : "", count ? String(count) : ""].filter(Boolean).join(" · ");
+  });
 
   return (
     <>
@@ -43,6 +55,9 @@ function Shell() {
                     onClick={() => void actions.switchScreen(tab.key)}
                   >
                     {tab.label}
+                    <Show when={tab.key === "sync" && syncBadge()}>
+                      <span class="badge accent sync-badge">{syncBadge()}</span>
+                    </Show>
                   </button>
                 )}
               </For>
@@ -57,6 +72,12 @@ function Shell() {
             </Match>
             <Match when={state.screen === "sources"}>
               <SourcesScreen />
+            </Match>
+            <Match when={state.screen === "webdav"}>
+              <WebDavScreen />
+            </Match>
+            <Match when={state.screen === "sync"}>
+              <SyncScreen />
             </Match>
             <Match when={state.screen === "external-reader"}>
               <ExternalReaderScreen />
@@ -99,6 +120,7 @@ function Shell() {
       <ExternalToolsDialog />
       <RelationDialog />
       <LocalImportDialog />
+      <MissingContentDialog />
     </>
   );
 }

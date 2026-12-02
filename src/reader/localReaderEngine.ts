@@ -1,5 +1,4 @@
-import * as pdfjsLib from "pdfjs-dist";
-import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import type { PDFDocumentProxy } from "pdfjs-dist";
 import {
   captureFirstVisibleAnchor,
   findAnchorNode,
@@ -7,6 +6,7 @@ import {
   type AnchorCapture,
   type ResolvedAnchor,
 } from "../epub-cfi";
+import { confirmRecovery } from "../stage3-helpers";
 import { ipc } from "../ipc";
 import { BookPaginationModel, resolvePairedImageSpread } from "../pagination";
 import type {
@@ -22,7 +22,6 @@ import type {
   WorkSummary,
 } from "../types";
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export type SpreadPref = "auto" | "single" | "paired";
 
@@ -90,7 +89,7 @@ export class LocalReaderEngine {
   private currentChapter: EpubChapterPayload | null = null;
   private activeAnchor: AnchorCapture | null = null;
 
-  private pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
+  private pdfDoc: PDFDocumentProxy | null = null;
   private pdfPage = 1;
   private pdfNumPages = 1;
   private pdfRatio = 0;
@@ -119,7 +118,7 @@ export class LocalReaderEngine {
     this.attachResizeObserver();
   }
 
-  async open(source: SourceRecord): Promise<void> {
+  async open(source: SourceRecord, result?: LocalBookOpenResult | null, contentChanged = false): Promise<void> {
     this.destroyed = false;
     this.phase = "loading";
     this.errorMessage = null;
@@ -127,7 +126,8 @@ export class LocalReaderEngine {
     this.emitSnapshot();
 
     try {
-      const opened = await ipc.openLocalBook(source.sourceId);
+      const loaded = result ?? await ipc.openLocalBook(source.sourceId);
+      const opened = contentChanged ? { ...loaded, contentChanged: true } : loaded;
       if (this.destroyed) return;
       this.openResult = opened;
       this.callbacks.onWorksUpdated(await this.refreshWorkInState(opened.work));
@@ -177,16 +177,19 @@ export class LocalReaderEngine {
     this.emitSnapshot();
   }
 
-  async relinkFile(nextPath: string): Promise<void> {
+  async relinkFile(nextPath: string, preview?: LocalBookOpenResult): Promise<LocalBookOpenResult | undefined> {
     if (!this.openResult) return;
-    const relinked = await ipc.relinkLocalSourceFile(this.openResult.source.sourceId, nextPath);
-    if (this.destroyed) return;
+    const confirmation = preview ? confirmRecovery(preview) : {};
+    const relinked = await ipc.relinkLocalSourceFile(this.openResult.source.sourceId, nextPath,
+      confirmation.confirmChanged, confirmation.expectedCandidateHash, confirmation.expectedSourceRevision);
+    if (this.destroyed || relinked.confirmationRequired) return relinked;
     this.openResult = relinked;
     if (relinked.fileMissing) {
       this.phase = "missing-file";
       this.emitSnapshot();
       return;
     }
+    this.callbacks.onWorksUpdated(await this.refreshWorkInState(relinked.work));
     this.recoveryBanner = relinked.contentChanged
       ? "已重新連結檔案（內容雜湊與前版不同），正在嘗試定位至原讀處…"
       : "✓ 已重新連結檔案並保留原進度";
@@ -909,7 +912,12 @@ export class LocalReaderEngine {
       return;
     }
 
-    const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(bytes) });
+    const [pdfjs, worker] = await Promise.all([
+      import("pdfjs-dist"), import("pdfjs-dist/build/pdf.worker.min.mjs?url"),
+    ]);
+    if (this.destroyed) return;
+    pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
+    const loadingTask = pdfjs.getDocument({ data: new Uint8Array(bytes) });
     this.pdfDoc = await loadingTask.promise;
     if (this.destroyed) return;
 

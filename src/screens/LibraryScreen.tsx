@@ -106,6 +106,7 @@ function WorkCard(props: { work: WorkSummary; inSeriesGroup: boolean }) {
                         <Show when={langLabel()}>
                           {(lang) => <span class="badge">{lang()}</span>}
                         </Show>
+                        <Show when={source.contentMissing}><span class="badge accent">尚無本機內容</span></Show>
                         <span>{posSummary()}</span>
                         <Show when={source.position?.updatedAt}>
                           {(ts) => (
@@ -120,7 +121,7 @@ function WorkCard(props: { work: WorkSummary; inSeriesGroup: boolean }) {
                         class="btn primary btn-open-source"
                         onClick={() => void actions.openReaderForSource(source, props.work)}
                       >
-                        打開
+                        {source.contentMissing ? "取得內容並續讀" : "打開"}
                       </button>
                       <Show when={totalSources() > 1}>
                         <button
@@ -204,6 +205,7 @@ export function LibraryScreen() {
               <h2 class="serif">{entry().work.title}</h2>
               <p class="meta">
                 {entry().source.author || "佚名"} · {formatPositionSummary(entry().source.position)}
+                <Show when={entry().source.contentMissing}>　<span class="badge accent">尚無本機內容</span></Show>
               </p>
               <div class="row-actions">
                 <button
@@ -212,7 +214,7 @@ export function LibraryScreen() {
                   id="btn-hero-resume"
                   onClick={() => void actions.openReaderForSource(entry().source, entry().work)}
                 >
-                  繼續閱讀　→
+                  {entry().source.contentMissing ? "取得內容並續讀" : "繼續閱讀　→"}
                 </button>
               </div>
             </div>

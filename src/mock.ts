@@ -2,9 +2,11 @@
 // (`!("__TAURI_INTERNALS__" in window)`), so `vite dev` / `vite preview` can be inspected.
 // Never used inside Tauri: src/ipc.ts always invokes the real commands there.
 
-import bilinovelRaw from "../site-profiles/bilinovel.json?raw";
-import kindleRaw from "../site-profiles/kindle-jp.json?raw";
+import bilinovelProfile from "../site-profiles/bilinovel.json" with { type: "json" };
+import kindleProfile from "../site-profiles/kindle-jp.json" with { type: "json" };
+import { createMockStage3, mockRecoveryPreview } from "./mock-stage3.ts";
 import type {
+  DavBinding,
   BootstrapState,
   CandidateMatch,
   EditionSummary,
@@ -26,6 +28,7 @@ import type {
 } from "./types";
 
 const now = () => new Date().toISOString();
+const SAMPLE_TIME = "2026-12-02T12:00:00.000Z";
 let seq = 100;
 const id = (prefix: string) => `${prefix}-${(++seq).toString(36)}`;
 
@@ -41,16 +44,19 @@ const samplePosition = (over: Partial<SourcePosition>): SourcePosition => ({
   precision: "chapter-only",
   direction: "vertical-rl",
   spreadMode: "unknown",
-  updatedAt: now(),
+  updatedAt: SAMPLE_TIME,
   ...over,
 });
 
 const state: BootstrapState = {
   platform: "browser-preview",
-  arch: navigator.userAgent.includes("arm") ? "arm64" : "unknown",
+  arch: globalThis.navigator?.userAgent.includes("arm") ? "arm64" : "unknown",
   portable: false,
   dataDir: "（瀏覽器預覽 · 記憶體模擬，重新整理即重設）",
-  profiles: [summarize(bilinovelRaw), summarize(kindleRaw)],
+  profiles: [
+    summarize(JSON.stringify(bilinovelProfile, null, 2)),
+    summarize(JSON.stringify(kindleProfile, null, 2)),
+  ],
   stage1Checks: [],
   settings: { fontSize: 19, fontFamily: "serif" },
   works: [
@@ -60,7 +66,7 @@ const state: BootstrapState = {
       author: "夏目遙",
       status: "reading",
       lastReadSourceId: "s-sample-local-epub",
-      lastReadAt: now(),
+      lastReadAt: SAMPLE_TIME,
       editions: [
         {
           editionId: "e-sample-local-epub",
@@ -102,7 +108,7 @@ const state: BootstrapState = {
       author: "樣本作者",
       status: "reading",
       lastReadSourceId: "s-sample-bili",
-      lastReadAt: now(),
+      lastReadAt: SAMPLE_TIME,
       editions: [
         {
           editionId: "e-sample-bili",
@@ -196,6 +202,27 @@ function removeSource(src: SourceRecord) {
   }
   state.works = state.works.filter((w) => w.editions.length > 0);
 }
+
+const stage3 = createMockStage3(() => state.works, async (path) => {
+  const response = await mockInvoke("inspect_local_file", { path }) as LocalInspectionResponse;
+  response.candidates = await mockInvoke("match_local_candidates", response.inspection) as CandidateMatch[];
+  return response;
+});
+export const mockListenBookCacheProgress = stage3.listen;
+export const mockSetRemotePosition = stage3.setRemotePosition;
+
+const missingSample = clone(findSource("s-sample-local-epub")!);
+Object.assign(missingSample, {
+  sourceId: "s-sample-missing", title: "遠端 · 沿岸夜車", url: "",
+  contentMissing: true, davHref: "coastal-night-train.epub",
+});
+newWorkFor(missingSample, "reading");
+newWorkFor({
+  ...clone(missingSample),
+  sourceId: "s-sample-missing-local",
+  title: "遠端 · 待連結書檔",
+  davHref: null,
+}, "reading");
 
 function newWorkFor(src: SourceRecord, status: WorkStatus): WorkSummary {
   const workId = id("w");
@@ -435,9 +462,41 @@ function restore(sourceId: string): RestoreOutcome {
   return { restored: true, method: "url-only", targetUrl, detail: "已開啟章節網址。" };
 }
 
+function mockPdfBytes(): ArrayBuffer {
+  const stream = "BT /F1 22 Tf 48 720 Td (Yean Reader - WebDAV sample) Tj ET\n";
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Length ${stream.length} >>\nstream\n${stream}endstream`,
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = objects.map((body, index) => {
+    const offset = pdf.length;
+    pdf += `${index + 1} 0 obj\n${body}\nendobj\n`;
+    return offset;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, "0")} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return new TextEncoder().encode(pdf).buffer;
+}
+
 export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
   await new Promise((r) => setTimeout(r, 60));
   switch (cmd) {
+    case "list_webdav_configs": return stage3.listAccounts();
+    case "get_webdav_config": return stage3.getAccount(args.accountId);
+    case "save_webdav_config": return stage3.saveAccount(args.input);
+    case "test_webdav_connection": return stage3.testConnection(args.accountId);
+    case "list_webdav_directory": return stage3.listDirectory(args.accountId, args.href);
+    case "cache_webdav_book": return stage3.cacheBook(args);
+    case "get_sync_state": return stage3.summary(args.targetId);
+    case "set_sync_offline": return stage3.setOffline(args.offline, args.targetId ?? undefined);
+    case "sync_now": return stage3.sync(args);
+    case "resolve_sync_conflict": return stage3.resolve(args.targetId, args.conflictId, args.revision, args.choice);
     case "get_bootstrap_state":
       return clone(state);
     case "save_reader_settings":
@@ -467,8 +526,17 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
       return undefined;
     case "probe_external_page":
       return probeCurrent(args.providerId);
-    case "upsert_source_and_position":
-      return upsert(args.input);
+    case "upsert_source_and_position": {
+      const input = args.input as UpsertSourceInput;
+      const binding = args.davBinding as DavBinding | undefined;
+      const result = upsert(input);
+      if (!binding) return result;
+      const source = allSources().find((item) => item.sourceId === input.sourceId
+        || (item.url === input.url && item.providerId === input.providerId));
+      if (!source) throw new Error("[notFound] 找不到來源。");
+      Object.assign(source, { davAccountId: binding.accountId, davHref: binding.href, contentMissing: false });
+      return clone(state.works);
+    }
     case "restore_external_position":
       return restore(args.sourceId);
     case "set_work_status": {
@@ -501,7 +569,10 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
     case "inspect_local_file": {
       const fileName = String(args.fileName || args.path || "sample.txt").split(/[\\/]/).pop() || "sample.txt";
       const ext = fileName.split(".").pop()?.toLowerCase() || "txt";
-      const format = ext === "epub" ? "epub" : ext === "pdf" ? "pdf" : "txt";
+      if (ext !== "epub" && ext !== "pdf" && ext !== "txt") {
+        throw new Error("[unsupportedFormat] 請選擇 EPUB、PDF 或 TXT。");
+      }
+      const format = ext;
       const resp: LocalInspectionResponse = {
         inspection: {
           format,
@@ -520,7 +591,7 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
           detectedDirection: format === "epub" ? "vertical-rl" : null,
           metadataIncomplete: format !== "epub",
           encoding: format === "txt" ? "UTF-8" : null,
-          pageCount: format === "pdf" ? 2 : null,
+          pageCount: format === "pdf" ? 1 : null,
           chapterCount: format === "epub" ? 2 : null,
           totalChars: format === "txt" ? 1200 : null,
         },
@@ -532,6 +603,19 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
       const norm = (s: string) => s.trim().toLowerCase();
       const needle = norm(String(args.title || ""));
       const matches: CandidateMatch[] = [];
+      for (const src of allSources()) {
+        if (src.providerId !== args.providerId) continue;
+        const exactHash = args.fileHash && src.fileHash === args.fileHash;
+        if (!exactHash && (!args.identityKey || src.identityKey !== args.identityKey)) continue;
+        matches.push({
+          kind: exactHash ? "exact-source-hash" : "exact-identity-key",
+          workId: src.workId, workTitle: src.title, workAuthor: src.author,
+          editionId: src.editionId, editionLabel: src.editionLabel,
+          sourceId: src.sourceId, sourceProviderId: src.providerId, sourceUrl: src.url,
+          contentChanged: Boolean(src.fileHash && args.fileHash && src.fileHash !== args.fileHash),
+          reason: exactHash ? "內容雜湊相符" : "書籍識別相符",
+        });
+      }
       for (const w of state.works) {
         if ((args.identityKey && w.editions.some((e) => e.sources.some((s) => s.identityKey === args.identityKey))) || (needle && norm(w.title) === needle)) {
           matches.push({
@@ -556,8 +640,27 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
       const src = findSource(args.sourceId);
       if (!src) throw new Error("找不到來源");
       const work = findWork(src.workId)!;
-      if (work.status === "unread") work.status = "reading";
       const fmt = src.providerId === "local-epub" ? "epub" : src.providerId === "local-pdf" ? "pdf" : "txt";
+      const previousHash = src.position?.contentHash ?? src.fileHash ?? null;
+      let contentChanged = Boolean(previousHash && src.fileHash && previousHash !== src.fileHash);
+      if (cmd === "relink_local_source_file") {
+        const { inspection } = await mockInvoke("inspect_local_file", { path: args.newPath }) as LocalInspectionResponse;
+        if (inspection.format !== fmt) throw new Error("[unsupportedFormat] 檔案格式與來源不符。");
+        const recovery = mockRecoveryPreview(src, inspection, args, true);
+        contentChanged ||= recovery.contentChanged;
+        if (recovery.confirmationRequired) {
+          return {
+            ...recovery, source: clone(src), work: clone(work), format: fmt, previousHash, contentChanged,
+            fileMissing: true,
+            currentHash: inspection.fileHash,
+          } satisfies LocalBookOpenResult;
+        }
+        Object.assign(src, {
+          url: inspection.filePath, fileHash: inspection.fileHash, fileSize: inspection.fileSize,
+          contentMissing: false,
+        });
+      }
+      if (!src.contentMissing && work.status === "unread") work.status = "reading";
       const sampleTxt: TxtDocumentPayload | null =
         fmt === "txt"
           ? {
@@ -582,9 +685,10 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
         source: clone(src),
         work: clone(work),
         format: fmt,
-        fileMissing: false,
-        contentChanged: false,
-        previousHash: src.fileHash ?? null,
+        fileMissing: src.contentMissing ?? false,
+        confirmationRequired: false,
+        contentChanged,
+        previousHash,
         currentHash: src.fileHash ?? null,
         epub:
           fmt === "epub"
@@ -627,8 +731,11 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
       };
       return payload;
     }
-    case "read_local_book_bytes":
-      return new ArrayBuffer(0);
+    case "read_local_book_bytes": {
+      const source = findSource(args.sourceId);
+      if (source?.providerId === "local-pdf") return mockPdfBytes();
+      throw new Error("[notFound] 找不到書檔。");
+    }
     case "save_local_position": {
       const src = findSource(args.sourceId);
       if (!src) throw new Error("找不到來源");

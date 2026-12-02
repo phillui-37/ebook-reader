@@ -496,3 +496,26 @@ fn custom_username_change_invalidates_cache_and_rejects_old_clients() {
     assert_eq!(cached.path, bob_entry.unwrap().path);
     assert_eq!(fs::read(cached.path).unwrap(), b"Bob's book");
 }
+
+#[test]
+fn directory_cache_metadata_defers_blob_hashing_until_open() {
+    let tmp = tempdir().unwrap();
+    let server = DavServer::new();
+    server.state.lock().unwrap().files.insert("/dav/books/book.txt".into(), b"original".to_vec());
+    let store = ReaderStore::open(&tmp.path().join("reader.db"), None).unwrap();
+    let cache = BookCache::new(tmp.path()).unwrap();
+    let cached = cache.ensure_cached(
+        &store, &client(&server), "owner", "book.txt", None, None, None, false, |_, _| {},
+    ).unwrap().entry;
+
+    fs::write(&cached.path, b"modified").unwrap();
+    let listing = cache.list_cached_metadata(&store, "owner").unwrap();
+    assert_eq!(listing["book.txt"].sha256, cached.sha256);
+    assert_eq!(listing["book.txt"].etag, cached.etag);
+    assert_eq!(listing["book.txt"].size, cached.size);
+    assert!(cache.list_cached_metadata(&store, "other").unwrap().is_empty());
+    assert!(cache.resolve_cached_path(&store, "owner", "book.txt").unwrap().is_none());
+
+    fs::remove_file(&cached.path).unwrap();
+    assert!(cache.list_cached_metadata(&store, "owner").unwrap().is_empty());
+}

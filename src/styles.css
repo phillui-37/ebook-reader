@@ -548,3 +548,41 @@ th { font-weight: 700; color: var(--dim); font-size: 13px; white-space: nowrap; 
   display: block;
 }
 
+
+/* WebDAV library and progress sync */
+.stage3 { max-width: 980px; margin-inline: auto; }
+.stage3 .heading { margin-bottom: 10px; }
+.stage3 h1, .stage3 h2 { margin-block: 0 8px; }
+.stage3 fieldset { padding: 0; margin: 0; border: 0; min-inline-size: 0; }
+.stage3-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 20px; }
+.stage3-fields label, .stage3-field { display: flex; flex-direction: column; gap: 4px; }
+.stage3-field { margin-bottom: 12px; }
+.stage3-fields input, .stage3-fields select { min-width: 0; }
+.stage3 label.stage3-check { display: inline-flex; flex-direction: row; align-items: center; gap: 8px; align-self: end; min-height: var(--touch); }
+.stage3-check input[type="checkbox"] { min-height: 0; accent-color: var(--accent); }
+.stage3 .row-actions { margin-top: 12px; }
+.stage3-directory { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+.stage3-directory label { flex: 1 1 14rem; }
+.sync-badge { margin-inline-start: 5px; }
+.dav-crumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.stage3 .dav-crumbs [aria-current] { color: var(--accent); }
+.dav-files { list-style: none; padding: 0; margin-block: 8px; }
+.dav-file { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 20px; padding: 12px 0; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
+.dav-file-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.dav-file .row-actions { margin: 0; }
+.dav-transfer { flex-basis: 100%; }
+.cache-progress { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-block: 8px; }
+.cache-progress progress { width: clamp(100px, 30vw, 240px); accent-color: var(--accent); }
+.sync-summary, .conflict-columns { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.sync-summary { margin: 0 0 20px; }
+.sync-summary > div, .conflict-column { padding: 12px; border-top: 1px solid var(--rule); }
+.sync-summary dt { color: var(--dim); }
+.sync-summary dd { margin: 0; font-weight: 600; }
+.stage3-conflict.sheet { width: min(860px, calc(100vw - 32px)); }
+.conflict-column p { white-space: pre-line; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .stage3-fields, .conflict-columns { grid-template-columns: minmax(0, 1fr); }
+  .dav-file { align-items: start; }
+  .sync-summary { gap: 4px; }
+  .sync-summary > div { padding-inline: 4px; }
+}

@@ -1,26 +1,34 @@
+pub(crate) mod stage3;
+
 use crate::external_webview;
 use reader_core::{
-    local, rules, scripts, BootstrapState, CandidateMatch, CheckStatus, EpubChapterPayload,
+    cache::BookCache, local, rules, scripts, BootstrapState, CandidateMatch, CheckStatus, EpubChapterPayload,
     LocalBookOpenResult, LocalFormat, LocalInspectionResponse, ProbeResult, ReaderStore,
     ReaderSettings, ReadingDirection, RestoreMethod, RestoreOutcome, SiteProfileSummary, SourcePosition,
     Stage1Capability, Stage1CheckRecord, UpsertSourceInput, WorkStatus, WorkSummary,
 };
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, State};
 
 pub struct BackendAdapter {
     pub store: Mutex<ReaderStore>,
     pub data_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub book_cache: Arc<BookCache>,
     pub portable: bool,
 }
 
 impl BackendAdapter {
-    pub fn new(store: ReaderStore, data_dir: PathBuf, portable: bool) -> Self {
+    pub fn new(
+        store: ReaderStore, data_dir: PathBuf, db_path: PathBuf, book_cache: BookCache, portable: bool,
+    ) -> Self {
         Self {
             store: Mutex::new(store),
             data_dir,
+            db_path,
+            book_cache: Arc::new(book_cache),
             portable,
         }
     }
@@ -136,11 +144,13 @@ pub async fn probe_external_page(
 #[tauri::command]
 pub fn upsert_source_and_position(
     input: UpsertSourceInput,
+    dav_binding: Option<stage3::DavBinding>,
     adapter: State<'_, BackendAdapter>,
 ) -> Result<Vec<WorkSummary>, String> {
     let mut store = adapter.store.lock().map_err(|e| e.to_string())?;
+    let binding = dav_binding.as_ref().map(|binding| (binding.account_id.as_str(), binding.href.as_str()));
     store
-        .upsert_source_and_position(input)
+        .upsert_source_with_dav_binding(input, binding)
         .map_err(|e| e.to_string())
 }
 
@@ -295,9 +305,17 @@ fn inspect_local_file_inner(
     path: &Path,
     adapter: &State<'_, BackendAdapter>,
 ) -> Result<LocalInspectionResponse, String> {
-    let inspection = local::inspect_local_file(path).map_err(|e| e.to_string())?;
+    let inspection = local::inspect_local_file(path).map_err(stage3::ipc_error)?;
     let store = adapter.store.lock().map_err(|e| e.to_string())?;
-    let candidates = store
+    let candidates = find_candidates(&inspection, &store).map_err(stage3::ipc_error)?;
+    Ok(LocalInspectionResponse { inspection, candidates })
+}
+
+fn find_candidates(
+    inspection: &reader_core::LocalFileInspection,
+    store: &ReaderStore,
+) -> Result<Vec<CandidateMatch>, reader_core::CoreError> {
+    store
         .find_local_candidates(
             &inspection.provider_id,
             Some(&inspection.file_hash),
@@ -306,11 +324,6 @@ fn inspect_local_file_inner(
             inspection.author.as_deref(),
             inspection.edition_label.as_deref(),
         )
-        .map_err(|e| e.to_string())?;
-    Ok(LocalInspectionResponse {
-        inspection,
-        candidates,
-    })
 }
 
 #[tauri::command]
@@ -346,56 +359,141 @@ pub fn open_local_book(
 }
 
 #[tauri::command]
-pub fn relink_local_source_file(
+pub async fn relink_local_source_file(
     source_id: String,
     new_path: String,
+    confirm_changed: Option<bool>,
+    expected_candidate_hash: Option<String>,
+    expected_source_revision: Option<String>,
     adapter: State<'_, BackendAdapter>,
 ) -> Result<LocalBookOpenResult, String> {
-    let target = Path::new(new_path.trim());
-    if !target.exists() {
-        return Err(format!("找不到檔案：{}", target.display()));
-    }
-    let mut store = adapter.store.lock().map_err(|e| e.to_string())?;
-    let existing = store
-        .get_source(&source_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Source '{source_id}' not found"))?;
-    let expected_fmt = format_for_source(&existing)?;
-    let actual_fmt = local::detect_format_from_path(target).map_err(|e| e.to_string())?;
-    if expected_fmt != actual_fmt {
-        return Err(format!(
-            "檔案格式不相符：原來源為 {}，所選檔案為 {}",
-            existing.provider_id,
-            actual_fmt.provider_id()
-        ));
-    }
-
-    let prev_hash = existing
-        .position
-        .as_ref()
-        .and_then(|p| p.content_hash.clone())
-        .or_else(|| existing.file_hash.clone());
-
-    let inspection = local::inspect_local_file(target).map_err(|e| e.to_string())?;
-    store
-        .update_local_source_file(
-            &source_id,
-            &inspection.file_path,
-            &inspection.file_hash,
-            inspection.file_size,
-            inspection.detected_direction,
-        )
-        .map_err(|e| e.to_string())?;
-
-    open_local_book_inner(&mut store, &source_id, prev_hash)
+    stage3::run(&adapter, move |mut store, _| {
+        let confirmation = RecoveryConfirmation {
+            confirmed: confirm_changed.unwrap_or(false),
+            candidate_hash: expected_candidate_hash.as_deref(),
+            source_revision: expected_source_revision.as_deref(),
+        };
+        relink_local_source(&mut store, &source_id, &new_path, confirmation)
+    }).await
 }
 
-fn format_for_source(source: &reader_core::SourceRecord) -> Result<LocalFormat, String> {
+struct RecoveryConfirmation<'a> {
+    confirmed: bool,
+    candidate_hash: Option<&'a str>,
+    source_revision: Option<&'a str>,
+}
+
+struct SourceRecovery {
+    source: reader_core::SourceRecord,
+    mismatch: bool,
+    preview: Option<(String, String)>,
+}
+
+fn recover_source(
+    store: &mut ReaderStore,
+    source_id: &str,
+    info: &reader_core::LocalFileInspection,
+    binding: Option<(&str, &str)>,
+    confirmation: RecoveryConfirmation<'_>,
+) -> Result<SourceRecovery, String> {
+    loop {
+        let source = store.get_source(source_id).map_err(stage3::ipc_error)?
+            .ok_or_else(|| stage3::ipc_error(reader_core::CoreError::NotFound("source".into())))?;
+        if format_for_source(&source).map_err(stage3::ipc_error)? != info.format {
+            return Err(stage3::ipc_error(reader_core::CoreError::UnsupportedFormat {
+                path: info.file_name.clone(), detail: format!("Source expects {}", source.provider_id),
+            }));
+        }
+
+        let mut hashes = source.file_hash.as_deref().into_iter()
+            .chain(source.position.as_ref().and_then(|position| position.content_hash.as_deref()))
+            .filter(|hash| !hash.trim().is_empty())
+            .peekable();
+        let mismatch = if hashes.peek().is_some() {
+            hashes.any(|hash| !hash.eq_ignore_ascii_case(&info.file_hash))
+        } else {
+            !source.identity_key.is_empty()
+                && info.identity_key.as_deref() != Some(source.identity_key.as_str())
+                && source.identity_key != format!("{}:sha256:{}", info.provider_id, &info.file_hash[..24])
+        };
+        let snapshot = serde_json::to_vec(&source).map_err(|err| err.to_string())?;
+        let revision = local::sha256_bytes(&snapshot);
+        let needs_preview = if confirmation.confirmed {
+            confirmation.candidate_hash != Some(info.file_hash.as_str())
+                || confirmation.source_revision != Some(revision.as_str())
+        } else {
+            mismatch || (binding.is_none() && source.content_missing)
+        };
+        if needs_preview {
+            let reason = if mismatch { "hash-or-identity" } else if confirmation.confirmed {
+                "preview-changed"
+            } else { "missing-content" };
+            return Ok(SourceRecovery { source, mismatch, preview: Some((reason.into(), revision)) });
+        }
+
+        // Compare the same source snapshot again under the writer lock.
+        if store.update_local_source_with_dav_binding(
+            source_id, &info.file_path, &info.file_hash, info.file_size, info.detected_direction,
+            binding, Some(&source),
+        ).map_err(stage3::ipc_error)?.is_some() {
+            return Ok(SourceRecovery { source, mismatch, preview: None });
+        }
+    }
+}
+
+fn relink_local_source(
+    store: &mut ReaderStore, source_id: &str, new_path: &str, confirmation: RecoveryConfirmation<'_>,
+) -> Result<LocalBookOpenResult, String> {
+    let target = Path::new(new_path.trim());
+    if !target.is_file() {
+        return Err(stage3::ipc_error(reader_core::CoreError::NotFound(target.display().to_string())));
+    }
+    let actual_fmt = local::detect_format_from_path(target).map_err(stage3::ipc_error)?;
+    let existing = store.get_source(source_id).map_err(stage3::ipc_error)?
+        .ok_or_else(|| stage3::ipc_error(reader_core::CoreError::NotFound("source".into())))?;
+    if format_for_source(&existing).map_err(stage3::ipc_error)? != actual_fmt {
+        return Err(stage3::ipc_error(reader_core::CoreError::UnsupportedFormat {
+            path: target.display().to_string(), detail: format!("Source expects {}", existing.provider_id),
+        }));
+    }
+    let inspection = local::inspect_local_file(target).map_err(stage3::ipc_error)?;
+    let SourceRecovery { source, mismatch, preview } =
+        recover_source(store, source_id, &inspection, None, confirmation)?;
+    let prev_hash = source.position.as_ref().and_then(|p| p.content_hash.clone())
+        .or_else(|| source.file_hash.clone());
+
+    if let Some((reason, revision)) = preview {
+        let work = store.get_work(&source.work_id).map_err(stage3::ipc_error)?
+            .ok_or_else(|| stage3::ipc_error(reader_core::CoreError::NotFound("work".into())))?;
+        return Ok(LocalBookOpenResult {
+            source,
+            work,
+            format: actual_fmt,
+            file_missing: true,
+            content_changed: mismatch,
+            confirmation_required: true,
+            mismatch_reason: Some(reason),
+            candidate_hash: Some(inspection.file_hash.clone()),
+            source_revision: Some(revision),
+            previous_hash: prev_hash,
+            current_hash: Some(inspection.file_hash),
+            epub: None,
+            txt: None,
+            pdf_page_count: None,
+            detected_direction: inspection.detected_direction,
+        });
+    }
+    let mut opened = open_local_book_inner(store, source_id, prev_hash)?;
+    opened.content_changed |= mismatch;
+    Ok(opened)
+}
+
+fn format_for_source(source: &reader_core::SourceRecord) -> Result<LocalFormat, reader_core::CoreError> {
     match source.provider_id.as_str() {
         "local-epub" => Ok(LocalFormat::Epub),
         "local-pdf" => Ok(LocalFormat::Pdf),
         "local-txt" => Ok(LocalFormat::Txt),
-        _ => local::detect_format_from_path(Path::new(&source.url)).map_err(|e| e.to_string()),
+        _ => local::detect_format_from_path(Path::new(&source.url)),
     }
 }
 
@@ -408,10 +506,10 @@ fn open_local_book_inner(
         .get_source(source_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Source '{source_id}' not found"))?;
-    let format = format_for_source(&source)?;
+    let format = format_for_source(&source).map_err(stage3::ipc_error)?;
     let path = Path::new(&source.url);
 
-    if !path.exists() {
+    if source.content_missing || !path.is_file() {
         let work = store
             .get_work(&source.work_id)
             .map_err(|e| e.to_string())?
@@ -425,6 +523,10 @@ fn open_local_book_inner(
             work,
             format,
             file_missing: true,
+            confirmation_required: false,
+            mismatch_reason: None,
+            candidate_hash: None,
+            source_revision: None,
             content_changed: false,
             previous_hash,
             current_hash: None,
@@ -489,6 +591,10 @@ fn open_local_book_inner(
         work,
         format,
         file_missing: false,
+        confirmation_required: false,
+        mismatch_reason: None,
+        candidate_hash: None,
+        source_revision: None,
         content_changed,
         previous_hash,
         current_hash: Some(current_hash),

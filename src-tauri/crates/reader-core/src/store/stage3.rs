@@ -61,6 +61,16 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
 }
 
 impl ReaderStore {
+    pub fn sync_device_id(&self) -> Result<String, CoreError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO app_settings VALUES ('sync_device_id', ?1, ?2)",
+            params![uuid::Uuid::new_v4().to_string(), now_utc_iso()],
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT value FROM app_settings WHERE key='sync_device_id'", [], |row| row.get(0),
+        )?)
+    }
+
     pub fn sync_offline(&self) -> Result<bool, CoreError> {
         Ok(self.conn.query_row(
             "SELECT value = '1' FROM app_settings WHERE key = 'sync_offline'",
@@ -149,16 +159,7 @@ impl ReaderStore {
     }
 
     pub fn bind_dav_source(&self, source_id: &str, account_id: &str, href: &str) -> Result<(), CoreError> {
-        if href.is_empty() || !safe_relative(href) {
-            return Err(CoreError::InvalidDavPath);
-        }
-        if self.conn.execute(
-            "UPDATE sources SET dav_account_id=?2, dav_href=?3 WHERE source_id=?1",
-            params![source_id, account_id, href.trim_start_matches('/')],
-        )? == 0 {
-            return Err(CoreError::NotFound("source".into()));
-        }
-        Ok(())
+        write_dav_binding(&self.conn, source_id, account_id, href)
     }
 
     pub fn dav_source_binding(&self, source_id: &str) -> Result<Option<DavSourceBinding>, CoreError> {
@@ -177,6 +178,35 @@ pub struct DavSourceBinding {
     pub account_id: Option<String>,
     pub href: Option<String>,
     pub content_missing: bool,
+}
+
+pub(super) fn write_cached_dav_binding(
+    conn: &Connection, source_id: &str, account_id: &str, href: &str, file_hash: Option<&str>,
+) -> Result<(), CoreError> {
+    let present: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM book_cache WHERE account_id=?1 AND href=?2 AND sha256=?3)",
+        params![account_id, href.trim_start_matches('/'), file_hash],
+        |row| row.get(0),
+    )?;
+    if !present {
+        return Err(CoreError::PreconditionFailed);
+    }
+    write_dav_binding(conn, source_id, account_id, href)
+}
+
+fn write_dav_binding(
+    conn: &Connection, source_id: &str, account_id: &str, href: &str,
+) -> Result<(), CoreError> {
+    if href.trim_start_matches('/').is_empty() || !safe_relative(href) {
+        return Err(CoreError::InvalidDavPath);
+    }
+    if conn.execute(
+        "UPDATE sources SET dav_account_id=?2, dav_href=?3 WHERE source_id=?1",
+        params![source_id, account_id, href.trim_start_matches('/')],
+    )? == 0 {
+        return Err(CoreError::NotFound("source".into()));
+    }
+    Ok(())
 }
 
 fn preset_from_db(value: String) -> DavPreset {

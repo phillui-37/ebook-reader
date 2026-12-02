@@ -24,6 +24,7 @@ export function LocalImportDialog() {
     state.dialog.kind === "local-import" ? state.dialog.response : null,
   );
   const isOpen = createMemo(() => response() !== null);
+  const binding = createMemo(() => state.dialog.kind === "local-import" ? state.dialog.davBinding : undefined);
 
   const [title, setTitle] = createSignal("");
   const [author, setAuthor] = createSignal("");
@@ -53,7 +54,8 @@ export function LocalImportDialog() {
       const exactHash = resp.candidates.find((c) => c.kind === "exact-source-hash");
       const exactId = resp.candidates.find((c) => c.kind === "exact-identity-key");
 
-      setTitle(isTxt ? "" : inspection.title || "");
+      const fileTitle = inspection.fileName.replace(/\.[^.]+$/u, "");
+      setTitle(isTxt && !binding() ? "" : inspection.title || (binding() ? fileTitle : ""));
       setAuthor(isTxt ? "" : inspection.author || "");
       setSeriesName(isTxt ? "" : inspection.seriesName || "");
       setVolumeNumber(isTxt ? "" : inspection.volumeNumber || "");
@@ -152,7 +154,7 @@ export function LocalImportDialog() {
         detectedDirection: inspection.detectedDirection ?? null,
         directionPref: directionPref(),
         position: null,
-      });
+      }, binding());
 
       const allPairs = works.flatMap((w) =>
         w.editions.flatMap((ed) => ed.sources.map((s) => ({ w, s }))),

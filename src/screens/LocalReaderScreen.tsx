@@ -82,7 +82,7 @@ export function LocalReaderScreen() {
     if (stageEl && viewportEl && contentEl && spineLineEl) {
       instance.attachDom({ stageEl, viewportEl, contentEl, spineLineEl });
     }
-    void instance.open(source);
+    void instance.open(source, state.localOpenResult, state.localContentChanged);
 
     return () => {
       instance.destroy();
@@ -100,7 +100,11 @@ export function LocalReaderScreen() {
     const nextPath = relinkPath().trim();
     if (!nextPath || !engine) return;
     try {
-      await engine.relinkFile(nextPath);
+      const instance = engine;
+      let result = await instance.relinkFile(nextPath);
+      while (engine === instance && result?.confirmationRequired && confirm("檔案內容或識別資訊有變更。連結會保留原有錨點，還原精準度可能降低。確定連結？")) {
+        result = await instance.relinkFile(nextPath, result);
+      }
     } catch (err) {
       alert(`重新連結失敗：${err instanceof Error ? err.message : String(err)}`);
     }

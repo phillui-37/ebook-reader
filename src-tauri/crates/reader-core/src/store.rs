@@ -154,6 +154,14 @@ impl ReaderStore {
         Ok(store)
     }
 
+    /// Open a worker connection to a database migrated during application startup.
+    pub fn open_existing(db_path: &Path) -> Result<Self, CoreError> {
+        let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        Ok(Self { conn, data_dir: db_path.parent().map(Path::to_path_buf) })
+    }
+
     fn seed_profiles_from_dir(&self, dir: &Path) -> Result<(), CoreError> {
         if !dir.exists() {
             return Ok(());
@@ -834,6 +842,14 @@ impl ReaderStore {
         &mut self,
         input: UpsertSourceInput,
     ) -> Result<Vec<WorkSummary>, CoreError> {
+        self.upsert_source_with_dav_binding(input, None)
+    }
+
+    pub fn upsert_source_with_dav_binding(
+        &mut self,
+        input: UpsertSourceInput,
+        binding: Option<(&str, &str)>,
+    ) -> Result<Vec<WorkSummary>, CoreError> {
         let tx = self.conn.transaction()?;
         let now = now_utc_iso();
 
@@ -1075,6 +1091,11 @@ impl ReaderStore {
             }
         };
 
+        if let Some((account, href)) = binding {
+            stage3::write_cached_dav_binding(&tx, &source_id, account, href, input.file_hash.as_deref())?;
+            tx.execute("UPDATE sources SET content_missing=0 WHERE source_id=?1", [&source_id])?;
+        }
+
         if let Some(pos) = input.position {
             upsert_position_tx(&tx, &source_id, &final_work_id, &pos, &now)?;
         } else {
@@ -1227,27 +1248,50 @@ impl ReaderStore {
         file_size: u64,
         detected_direction: Option<ReadingDirection>,
     ) -> Result<SourceRecord, CoreError> {
+        self.update_local_source_with_dav_binding(
+            source_id, new_path, file_hash, file_size, detected_direction, None, None,
+        )?.ok_or_else(|| CoreError::NotFound(format!("source '{source_id}'")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_local_source_with_dav_binding(
+        &mut self,
+        source_id: &str,
+        new_path: &str,
+        file_hash: &str,
+        file_size: u64,
+        detected_direction: Option<ReadingDirection>,
+        binding: Option<(&str, &str)>,
+        expected_source: Option<&SourceRecord>,
+    ) -> Result<Option<SourceRecord>, CoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(expected) = expected_source {
+            if self.get_source(source_id)?.as_ref() != Some(expected) {
+                return Ok(None);
+            }
+        }
+        if let Some((account, href)) = binding {
+            stage3::write_cached_dav_binding(&tx, source_id, account, href, Some(file_hash))?;
+        }
         let now = now_utc_iso();
-        let existing = self
-            .get_source(source_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("source '{source_id}'")))?;
-        let final_detected = detected_direction.or(existing.detected_direction);
-        self.conn.execute(
+        tx.execute(
             "UPDATE sources
-             SET url = ?1, file_hash = ?2, file_size = ?3, detected_direction = ?4, updated_at = ?5,
+             SET url = ?1, file_hash = ?2, file_size = ?3,
+                 detected_direction = COALESCE(?4, detected_direction), updated_at = ?5,
                  content_missing = 0
              WHERE source_id = ?6",
             params![
                 new_path,
                 file_hash,
                 i64::try_from(file_size).ok(),
-                final_detected.map(|d| d.as_str()),
+                detected_direction.map(|d| d.as_str()),
                 now,
                 source_id
             ],
         )?;
-        self.get_source(source_id)?
-            .ok_or_else(|| CoreError::NotFound(format!("source '{source_id}'")))
+        let updated = self.get_source(source_id)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn save_local_position(
