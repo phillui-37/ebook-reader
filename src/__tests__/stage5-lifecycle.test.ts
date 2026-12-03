@@ -16,6 +16,11 @@ import { ipc } from "../ipc.ts";
 import { LocalReaderEngine } from "../reader/localReaderEngine.ts";
 import type { LocalBookOpenResult, SourcePosition } from "../types.ts";
 import { parsePortableArgs, stagePortable } from "../../scripts/package-win-portable.mjs";
+import {
+  extractWindowsSymlinkFallbackSource,
+  parseAndroidBuildArgs,
+  resolveAndroidTargetSpec,
+} from "../../scripts/build-android-apk.mjs";
 
 const cases = [
   ["external-reader", true, true, true, "dismiss-overlay", ["overlay"]],
@@ -603,4 +608,25 @@ test("portable staging excludes databases and data even beside the executable", 
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("android packaging resolves x86_64/arm64 Gradle variants and detects Windows symlink failures", () => {
+  assert.deepEqual(parseAndroidBuildArgs([]), { abi: "x86_64", mode: "debug" });
+  assert.deepEqual(parseAndroidBuildArgs(["--abi", "arm64", "--mode", "release"]), { abi: "arm64", mode: "release" });
+  assert.throws(() => parseAndroidBuildArgs(["--abi", "mips"]), /Usage/);
+  assert.deepEqual(resolveAndroidTargetSpec("x86_64", "debug"), {
+    abi: "x86_64", mode: "debug", tauriTarget: "x86_64",
+    rustTriple: "x86_64-linux-android", jniAbiDir: "x86_64", gradleVariant: "X86_64Debug",
+  });
+  assert.deepEqual(resolveAndroidTargetSpec("arm64", "release"), {
+    abi: "arm64", mode: "release", tauriTarget: "aarch64",
+    rustTriple: "aarch64-linux-android", jniAbiDir: "arm64-v8a", gradleVariant: "Arm64Release",
+  });
+  const winErr = 'Failed to create a symbolic link from "D:\\\\custom-target\\\\x86_64-linux-android\\\\debug\\\\libyean_reader_lib.so" to file "D:\\\\repo\\\\jniLibs\\\\x86_64\\\\libyean_reader_lib.so"';
+  assert.equal(
+    extractWindowsSymlinkFallbackSource("win32", winErr),
+    "D:\\custom-target\\x86_64-linux-android\\debug\\libyean_reader_lib.so",
+  );
+  assert.equal(extractWindowsSymlinkFallbackSource("linux", winErr), undefined);
+  assert.equal(extractWindowsSymlinkFallbackSource("win32", "error[E0425]: cannot find value"), undefined);
 });

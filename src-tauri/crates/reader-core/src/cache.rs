@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::file_lock::{lock_exclusive, try_lock_exclusive};
 use crate::store::now_utc_iso;
 use crate::webdav::{decode_segment, is_strong_etag, safe_relative, WebDavClient};
 use crate::{CoreError, ReaderStore};
@@ -81,7 +82,7 @@ impl BookCache {
     fn lock_parts_directory(&self) -> Result<File, CoreError> {
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
             .open(self.root.join(".tmp").join("parts.lock"))?;
-        lock.lock()?;
+        lock_exclusive(&lock)?;
         Ok(lock)
     }
 
@@ -95,7 +96,7 @@ impl BookCache {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
-            match file.try_lock() {
+            match try_lock_exclusive(&file) {
                 Ok(()) => match fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -226,7 +227,7 @@ impl BookCache {
                 file: OpenOptions::new().write(true).create_new(true).open(&part.0)?,
                 hash: Sha256::new(),
             };
-            writer.file.lock()?;
+            lock_exclusive(&writer.file)?;
             drop(directory);
             let meta = client.download_to_writer(href, &mut writer, on_progress)?;
             let length_verified = meta.framed_complete && meta.content_length == Some(meta.received_bytes);
@@ -257,11 +258,19 @@ impl BookCache {
             let name = format!("{sha256}.{extension}");
             let path = self.root.join(&name);
             // A same-volume hard link publishes atomically without replacing a concurrent writer.
+            // Fall back to rename on platforms where SELinux or filesystem policy denies hard links (e.g. Android).
             match fs::hard_link(&part.0, &path) {
                 Ok(()) => {},
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::AlreadyExists
+                            | io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::Unsupported
+                    ) =>
+                {
                     if !verified(&path, meta.received_bytes, &sha256) {
-                        // Repair a blob whose on-disk bytes no longer match its name.
+                        // Repair a missing/corrupt blob or publish via atomic rename when hard links are disallowed.
                         fs::rename(&part.0, &path)?;
                     }
                 },
