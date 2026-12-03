@@ -159,9 +159,9 @@ jobs:
             platform-tools
             platforms;android-35
             platforms;android-36
-            platforms;android-37
+            platforms;android-37.0
             build-tools;37.0.0
-            ndk;28.2.13676358
+            ndk;30.0.16248370
           ANDROID_USE_KVM: "1"
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -191,7 +191,7 @@ jobs:
               set -euo pipefail
               export CARGO_HOME=/gradle-cache/cargo-home
               export npm_config_cache=/gradle-cache/npm-cache
-              export NDK_HOME=/sdk/ndk/28.2.13676358
+              export NDK_HOME=/sdk/ndk/30.0.16248370
               mkdir -p "$CARGO_HOME" "$npm_config_cache"
               npm ci
               if [[ -f /workspace/.ci-signing.env ]]; then
