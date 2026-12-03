@@ -2,6 +2,15 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "Runner for macOS ARM64 DMG build"
+        type: choice
+        required: false
+        default: github-hosted
+        options:
+          - github-hosted
+          - self-hosted-mbp
   push:
     tags: ['v*']
 
@@ -11,6 +20,7 @@ permissions:
 jobs:
   windows-x64:
     runs-on: windows-2025
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -26,6 +36,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
+          retention-days: 7
           if-no-files-found: error
           path: |
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
@@ -33,6 +44,7 @@ jobs:
 
   windows-arm64:
     runs-on: windows-2025
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -48,36 +60,48 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows-arm64
+          retention-days: 7
           if-no-files-found: error
           path: |
             src-tauri/target/aarch64-pc-windows-msvc/release/bundle/msi/*.msi
             artifacts/yean-reader-win-arm64-portable.zip
 
   linux-x64:
-    runs-on: ubuntu-22.04
+    if: github.repository == 'phillui-37/ebook-reader'
+    runs-on: [self-hosted, Linux, X64, xps, linux-x64]
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 26
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-gnu
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf
-      - run: npm ci
-      - run: npm run tauri -- build --ci --target x86_64-unknown-linux-gnu --bundles appimage
+      - name: Build Linux x64 AppImage in XPS Podman container
+        run: |
+          podman run --rm \
+            --userns=keep-id \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --volume ebook-reader-cargo-cache:/cargo-cache \
+            --volume ebook-reader-npm-cache:/npm-cache \
+            --workdir /workspace \
+            -e CARGO_HOME=/cargo-cache \
+            -e npm_config_cache=/npm-cache \
+            -e HOME=/tmp \
+            -e APPIMAGE_EXTRACT_AND_RUN=1 \
+            localhost/ci-tauri-linux-android:latest \
+            bash -lc '
+              set -euo pipefail
+              npm ci
+              npm run tauri -- build --ci --target x86_64-unknown-linux-gnu --bundles appimage
+            '
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x64
+          retention-days: 7
           if-no-files-found: error
           path: |
             src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
 
-  macos-arm64:
+  macos-arm64-hosted:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.macos_runner == 'self-hosted-mbp') }}
     runs-on: macos-15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -92,68 +116,106 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: macos-arm64
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+
+  macos-arm64-mbp:
+    if: ${{ github.repository == 'phillui-37/ebook-reader' && github.event_name == 'workflow_dispatch' && inputs.macos_runner == 'self-hosted-mbp' }}
+    runs-on: [self-hosted, macOS, ARM64, mbp, macos-arm64]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build macOS ARM64 DMG on local MacBook Pro
+        env:
+          DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+        run: |
+          export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
+          npm ci
+          npm run tauri -- build --ci --target aarch64-apple-darwin --bundles dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          retention-days: 7
           if-no-files-found: error
           path: |
             src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
 
   android:
-    runs-on: ubuntu-latest
+    if: github.repository == 'phillui-37/ebook-reader'
+    runs-on: [self-hosted, Linux, X64, xps, android-kvm]
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - abi: arm64
-            target: aarch64-linux-android
-          - abi: x86_64
-            target: x86_64-linux-android
+        abi: [arm64, x86_64]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 26
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 21
-      - uses: android-actions/setup-android@v3
-      - run: sdkmanager 'platforms;android-35' 'platforms;android-36' 'platforms;android-37' 'build-tools;37.0.0' 'ndk;28.2.13676358'
-      - run: npm ci
-      - name: Build APK
-        shell: bash
+      - name: Build Android APK (${{ matrix.abi }}) via XPS on-demand SDK
         env:
+          ANDROID_IMAGE: localhost/ci-tauri-linux-android:latest
+          ANDROID_PACKAGES: >-
+            platform-tools
+            platforms;android-35
+            platforms;android-36
+            platforms;android-37.0
+            build-tools;37.0.0
+            ndk;30.0.16248370
+          ANDROID_USE_KVM: "1"
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           BUILD_ABI: ${{ matrix.abi }}
         run: |
-          export NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          cleanup_signing() {
+            rm -f "$GITHUB_WORKSPACE/.ci-release.jks" "$GITHUB_WORKSPACE/.ci-signing.env"
+          }
+          trap cleanup_signing EXIT
           if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
-            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/yean-reader.jks"
-            trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
             umask 077
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
-            unset ANDROID_KEYSTORE_BASE64
-            npm run package:android-apk -- --abi "$BUILD_ABI" --mode release
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$GITHUB_WORKSPACE/.ci-release.jks"
+            {
+              printf 'export ANDROID_KEYSTORE_PATH=%q\n' "/workspace/.ci-release.jks"
+              printf 'export ANDROID_KEYSTORE_PASSWORD=%q\n' "$ANDROID_KEYSTORE_PASSWORD"
+              printf 'export ANDROID_KEY_ALIAS=%q\n' "$ANDROID_KEY_ALIAS"
+              printf 'export ANDROID_KEY_PASSWORD=%q\n' "$ANDROID_KEY_PASSWORD"
+            } > "$GITHUB_WORKSPACE/.ci-signing.env"
           elif [[ -n "$ANDROID_KEYSTORE_PASSWORD$ANDROID_KEY_ALIAS$ANDROID_KEY_PASSWORD" ]]; then
             echo "Android signing requires ANDROID_KEYSTORE_BASE64 and all three signing credentials." >&2
             exit 1
-          else
-            npm run package:android-apk -- --abi "$BUILD_ABI" --mode debug
           fi
+          /srv/ai-infra/ci-tools/android-run.sh "$GITHUB_WORKSPACE" -- \
+            bash -lc '
+              set -euo pipefail
+              export CARGO_HOME=/gradle-cache/cargo-home
+              export npm_config_cache=/gradle-cache/npm-cache
+              export NDK_HOME=/sdk/ndk/30.0.16248370
+              mkdir -p "$CARGO_HOME" "$npm_config_cache"
+              npm ci
+              if [[ -f /workspace/.ci-signing.env ]]; then
+                # shellcheck disable=SC1091
+                source /workspace/.ci-signing.env
+                npm run package:android-apk -- --abi "'"$BUILD_ABI"'" --mode release
+              else
+                npm run package:android-apk -- --abi "'"$BUILD_ABI"'" --mode debug
+              fi
+            '
       - uses: actions/upload-artifact@v4
         with:
           name: android-${{ matrix.abi }}
-          path: artifacts/*.apk
+          retention-days: 7
+          path: artifacts/yean-reader-android-${{ matrix.abi }}-*.apk
           if-no-files-found: error
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows-x64, windows-arm64, linux-x64, macos-arm64, android]
+    if: >-
+      always() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
+    needs: [windows-x64, windows-arm64, linux-x64, macos-arm64-hosted, macos-arm64-mbp, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
