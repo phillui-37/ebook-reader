@@ -1,14 +1,31 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      use_local_mac:
+        description: "Run macOS verification on local MacBook Pro runner instead of GitHub-hosted macos-15"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  # Public-repo safety: untrusted pull_request runs stay on free GitHub-hosted runners.
+  linux-hosted-pr:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -16,8 +33,7 @@ jobs:
           node-version: 26
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
-      - if: runner.os == 'Linux'
-        run: |
+      - run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf
       - run: npm ci
@@ -25,3 +41,111 @@ jobs:
       - run: cargo fetch --locked --manifest-path src-tauri/crates/reader-core/Cargo.toml
       - run: npm run ci:check
       - run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
+
+  # Owner-only push / workflow_dispatch runs use local XPS self-hosted Podman workers.
+  linux-xps:
+    if: github.repository == 'phillui-37/ebook-reader' && github.event_name != 'pull_request'
+    runs-on: [self-hosted, Linux, X64, xps, linux-x64]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Linux build, tests, and Tauri host in Podman
+        run: |
+          podman run --rm \
+            --userns=keep-id \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --volume ebook-reader-cargo-cache:/cargo-cache \
+            --volume ebook-reader-npm-cache:/npm-cache \
+            --workdir /workspace \
+            -e CARGO_HOME=/cargo-cache \
+            -e npm_config_cache=/npm-cache \
+            -e HOME=/tmp \
+            localhost/ci-tauri-linux-android:latest \
+            bash -lc '
+              set -euo pipefail
+              npm ci
+              cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+              cargo fetch --locked --manifest-path src-tauri/crates/reader-core/Cargo.toml
+              npm run ci:check
+              cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
+            '
+
+  android-xps:
+    if: github.repository == 'phillui-37/ebook-reader' && github.event_name != 'pull_request'
+    runs-on: [self-hosted, Linux, X64, xps, android-kvm]
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Android x86_64 debug APK via XPS on-demand SDK in Podman
+        env:
+          ANDROID_IMAGE: localhost/ci-tauri-linux-android:latest
+          ANDROID_PACKAGES: >-
+            platform-tools
+            platforms;android-35
+            platforms;android-36
+            platforms;android-37
+            build-tools;37.0.0
+            ndk;28.2.13676358
+          ANDROID_USE_KVM: "1"
+        run: |
+          /srv/ai-infra/ci-tools/android-run.sh "$GITHUB_WORKSPACE" -- \
+            bash -lc '
+              set -euo pipefail
+              export CARGO_HOME=/gradle-cache/cargo-home
+              export npm_config_cache=/gradle-cache/npm-cache
+              export NDK_HOME=/sdk/ndk/28.2.13676358
+              mkdir -p "$CARGO_HOME" "$npm_config_cache"
+              npm ci
+              npm run package:android-apk:x86_64
+              ls -lh artifacts/yean-reader-android-x86_64-debug.apk
+            '
+
+  windows-hosted:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - run: cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+      - run: cargo fetch --locked --manifest-path src-tauri/crates/reader-core/Cargo.toml
+      - run: npm run ci:check
+      - run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
+
+  macos-hosted:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.use_local_mac) }}
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - run: cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+      - run: cargo fetch --locked --manifest-path src-tauri/crates/reader-core/Cargo.toml
+      - run: npm run ci:check
+      - run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
+
+  macos-local-mbp:
+    if: ${{ github.repository == 'phillui-37/ebook-reader' && github.event_name == 'workflow_dispatch' && inputs.use_local_mac }}
+    runs-on: [self-hosted, macOS, ARM64, mbp, macos-arm64]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify macOS ARM64 build and tests on local MacBook Pro
+        env:
+          DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+        run: |
+          export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
+          npm ci
+          cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+          cargo fetch --locked --manifest-path src-tauri/crates/reader-core/Cargo.toml
+          npm run ci:check
+          cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
