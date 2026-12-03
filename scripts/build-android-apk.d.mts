@@ -1,0 +1,14 @@
+export function parseAndroidBuildArgs(args: string[]): { abi: "x86_64" | "arm64"; mode: "debug" | "release" };
+export function resolveAndroidTargetSpec(abi: "x86_64" | "arm64", mode: "debug" | "release"): {
+  abi: "x86_64" | "arm64";
+  mode: "debug" | "release";
+  tauriTarget: "x86_64" | "aarch64";
+  rustTriple: "x86_64-linux-android" | "aarch64-linux-android";
+  jniAbiDir: "x86_64" | "arm64-v8a";
+  gradleVariant: string;
+};
+export function extractWindowsSymlinkFallbackSource(
+  platform: string,
+  output: string,
+  expectedFilename?: string,
+): string | undefined;

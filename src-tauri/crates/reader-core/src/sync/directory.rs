@@ -7,6 +7,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use super::{digest, ExpectedRevision, ProgressSyncAdapter, SyncRevision, SyncSnapshot, VersionedSnapshot};
+use crate::file_lock::try_lock_exclusive;
 use crate::CoreError;
 
 pub struct DirectorySyncAdapter {
@@ -36,7 +37,7 @@ impl DirectorySyncAdapter {
         let path = self.directory.join(".lock");
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
         for _ in 0..100 {
-            match file.try_lock() {
+            match try_lock_exclusive(&file) {
                 Ok(()) => return Ok(file),
                 Err(fs::TryLockError::WouldBlock) => {
                     thread::sleep(Duration::from_millis(20));

@@ -11,6 +11,7 @@ use super::{
     digest, merge_snapshots, ConflictChoice, ExpectedRevision, ProgressSyncAdapter, SyncAlias,
     SyncConflictRecord, SyncOutcome, SyncSnapshot, SyncStateSummary, VersionedSnapshot,
 };
+use crate::file_lock::try_lock_exclusive;
 use crate::store::now_utc_iso;
 use crate::{CoreError, ReaderStore};
 
@@ -43,7 +44,7 @@ fn lock_sync(store: &ReaderStore) -> Result<Option<File>, CoreError> {
     // a SQLite transaction during network I/O.
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(format!("{path}.sync.lock"))?;
-    match file.try_lock() {
+    match try_lock_exclusive(&file) {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Err(CoreError::SyncInProgress),
         Err(TryLockError::Error(error)) => Err(error.into()),

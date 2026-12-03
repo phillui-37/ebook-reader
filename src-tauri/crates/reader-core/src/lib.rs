@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod error;
+pub(crate) mod file_lock;
 pub mod local;
 pub mod rules;
 pub mod scripts;
