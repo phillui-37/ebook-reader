@@ -7,8 +7,8 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      use_local_mac:
-        description: "Run macOS verification on local MacBook Pro runner instead of GitHub-hosted macos-15"
+      use_hosted_mac:
+        description: "Fallback to GitHub-hosted macos-15 instead of local MacBook Pro runner"
         type: boolean
         required: false
         default: false
@@ -84,6 +84,7 @@ jobs:
             platforms;android-35
             platforms;android-36
             platforms;android-37.0
+            build-tools;36.0.0
             build-tools;37.0.0
             ndk;30.0.16248370
           ANDROID_USE_KVM: "1"
@@ -117,7 +118,7 @@ jobs:
       - run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
 
   macos-hosted:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.use_local_mac) }}
+    if: ${{ github.event_name == 'pull_request' || github.repository != 'phillui-37/ebook-reader' || (github.event_name == 'workflow_dispatch' && inputs.use_hosted_mac) }}
     runs-on: macos-15
     timeout-minutes: 25
     steps:
@@ -134,7 +135,7 @@ jobs:
       - run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
 
   macos-local-mbp:
-    if: ${{ github.repository == 'phillui-37/ebook-reader' && github.event_name == 'workflow_dispatch' && inputs.use_local_mac }}
+    if: ${{ github.repository == 'phillui-37/ebook-reader' && github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.use_hosted_mac) }}
     runs-on: [self-hosted, macOS, ARM64, mbp, macos-arm64]
     timeout-minutes: 25
     steps:
