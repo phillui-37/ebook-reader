@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "xyz.kgy.yeanreader.externalwebview"
-    compileSdk = 35
+    compileSdk = 37
 
     defaultConfig {
         minSdk = 24

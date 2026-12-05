@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -129,19 +130,82 @@ fn parse_xml_with_dtd(text: &str) -> Result<XmlDocument<'_>, roxmltree::Error> {
     )
 }
 
+fn compiled_regex(slot: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    slot.get_or_init(|| Regex::new(pattern).expect("static regex pattern must be valid"))
+}
+
+fn re_head_tag() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    compiled_regex(&RE, r"(?is)<head\b[^>]*>.*?</head>")
+}
+
+fn re_image_element() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    compiled_regex(&RE, r"(?is)<(?:img|image)\b")
+}
+
+fn re_generic_section_title() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    compiled_regex(&RE, r"^第 \d+ 節$")
+}
+
+fn re_html_title() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    compiled_regex(&RE, r"(?is)<title[^>]*>(.*?)</title>")
+}
+
+fn re_html_body() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    compiled_regex(&RE, r"(?is)<body[^>]*>(.*)</body>")
+}
+
+fn re_chapter_image_src() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    compiled_regex(
+        &RE,
+        r#"(?is)(<(?:img|image)\b[^>]*?\b(?:src|href|xlink:href)\s*=\s*)(["'])([^"']+)["']"#,
+    )
+}
+
+fn re_strip_html_tags() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    compiled_regex(&RE, r"(?s)<[^>]+>")
+}
+
+fn sanitize_regexes() -> &'static [Regex] {
+    static RES: OnceLock<Vec<Regex>> = OnceLock::new();
+    RES.get_or_init(|| {
+        let mut list = Vec::with_capacity(11);
+        for tag in ["script", "iframe", "object", "embed"] {
+            list.push(Regex::new(&format!(r"(?is)<{tag}\b[^>]*>.*?</{tag}>")).unwrap());
+            list.push(Regex::new(&format!(r"(?is)<{tag}\b[^>]*?/?>")).unwrap());
+        }
+        list.push(Regex::new(r"(?is)<link\b[^>]*?/?>").unwrap());
+        list.push(Regex::new(r#"(?is)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap());
+        list
+    })
+}
+
+fn re_style_tag() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    compiled_regex(&RE, r"(?is)<style\b[^>]*>.*?</style>")
+}
+
+fn re_javascript_uri() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    compiled_regex(&RE, r#"(?is)(href|src)\s*=\s*(["'])\s*javascript:[^"']*["']"#)
+}
+
 fn count_html_text_chars(html: &str) -> usize {
-    let without_head = Regex::new(r"(?is)<head\b[^>]*>.*?</head>")
-        .map(|regex| regex.replace_all(html, "").into_owned())
-        .unwrap_or_else(|_| html.to_string());
+    let without_head = re_head_tag().replace_all(html, "");
     strip_html_tags(&without_head)
         .chars()
         .filter(|character| !character.is_whitespace())
         .count()
 }
 
-fn contains_image_element(html: &str) -> bool {
-    Regex::new(r"(?is)<(?:img|image)\b")
-        .is_ok_and(|regex| regex.is_match(html))
+fn count_image_elements(html: &str) -> usize {
+    re_image_element().find_iter(html).count()
 }
 
 fn detect_epub_language(archive: &mut ZipArchive<File>, opf: &ParsedOpf) -> Option<String> {
@@ -404,7 +468,7 @@ pub fn load_epub_manifest(path: &Path) -> Result<EpubManifestPayload, CoreError>
                 .map(|html| {
                     let body = extract_html_body(&html);
                     let count = count_html_text_chars(&body);
-                    (count, count < 20 && contains_image_element(&body))
+                    (count, count < 20 && count_image_elements(&body) == 1)
                 })
                 .unwrap_or((0, false));
             spine.push(EpubSpineItem {
@@ -451,10 +515,11 @@ pub fn load_epub_manifest(path: &Path) -> Result<EpubManifestPayload, CoreError>
         }
     }
 
+    let mut titled_spines = HashSet::new();
     for item in &toc {
         if let Some(s_idx) = item.spine_index {
             if let Some(sp) = spine.get_mut(s_idx) {
-                if !item.title.trim().is_empty() {
+                if !item.title.trim().is_empty() && titled_spines.insert(s_idx) {
                     sp.title = item.title.clone();
                 }
             }
@@ -478,24 +543,31 @@ pub fn load_epub_manifest(path: &Path) -> Result<EpubManifestPayload, CoreError>
 }
 
 pub fn load_epub_chapter(path: &Path, spine_index: usize) -> Result<EpubChapterPayload, CoreError> {
+    let manifest_payload = load_epub_manifest(path)?;
+    load_epub_chapter_with_manifest(path, &manifest_payload, spine_index, None)
+}
+
+pub fn load_epub_chapter_with_manifest(
+    path: &Path,
+    manifest_payload: &EpubManifestPayload,
+    spine_index: usize,
+    image_url_prefix: Option<&str>,
+) -> Result<EpubChapterPayload, CoreError> {
+    let spine_item = manifest_payload.spine.get(spine_index).ok_or_else(|| {
+        CoreError::NotFound(format!("EPUB spine index {spine_index}"))
+    })?;
+
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(file).map_err(|e| CoreError::LocalParse {
         format: "epub",
         detail: e.to_string(),
     })?;
 
-    let manifest_payload = load_epub_manifest(path)?;
-    let spine_item = manifest_payload.spine.get(spine_index).ok_or_else(|| {
-        CoreError::NotFound(format!("EPUB spine index {spine_index}"))
-    })?;
-
     let raw_xhtml = read_zip_string(&mut archive, &spine_item.href)?;
     let chapter_dir = parent_zip_dir(&spine_item.href);
     let chapter_dir_dir = detect_writing_mode_in_text(&raw_xhtml).or(manifest_payload.detected_direction);
 
-    let title = if Regex::new(r"^隨ｬ \d+ 遽$")
-        .is_ok_and(|generic_title| generic_title.is_match(&spine_item.title))
-    {
+    let title = if re_generic_section_title().is_match(&spine_item.title) {
         extract_html_title(&raw_xhtml)
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| spine_item.title.clone())
@@ -503,22 +575,52 @@ pub fn load_epub_chapter(path: &Path, spine_index: usize) -> Result<EpubChapterP
         spine_item.title.clone()
     };
 
+    // Sanitize and count plain text BEFORE rewriting/inlining images so regexes never scan megabytes of Base64.
     let body_html = extract_html_body(&raw_xhtml);
-    let inlined_images = inline_chapter_images(&mut archive, &chapter_dir, &body_html);
-    let sanitized = sanitize_chapter_html(&inlined_images);
-    let plain_text_len = strip_html_tags(&sanitized).chars().filter(|c| !c.is_whitespace()).count();
+    let sanitized = sanitize_chapter_html(&body_html);
+    let plain_text_len = strip_html_tags(&sanitized)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count();
+    let final_html = match image_url_prefix {
+        Some(prefix) => rewrite_chapter_image_urls(&chapter_dir, &sanitized, prefix),
+        None => inline_chapter_images(&mut archive, &chapter_dir, &sanitized),
+    };
 
     Ok(EpubChapterPayload {
         spine_index,
         href: spine_item.href.clone(),
         title,
-        html: sanitized,
+        html: final_html,
         detected_direction: chapter_dir_dir,
         plain_text_len,
         is_image_only: spine_item.is_image_only,
         spread_property: spine_item.spread_property.clone(),
         char_count: spine_item.char_count,
     })
+}
+
+const MAX_EPUB_IMAGE_ASSET_BYTES: usize = 32 * 1024 * 1024;
+
+pub fn read_epub_image_asset(path: &Path, entry_path: &str) -> Result<(Vec<u8>, &'static str), CoreError> {
+    let decoded = percent_decode(entry_path);
+    let normalized = normalize_zip_path_literal(&decoded);
+    if normalized.is_empty() {
+        return Err(CoreError::NotFound("EPUB asset path is empty".to_string()));
+    }
+    let Some(mime) = allowed_image_mime(&normalized) else {
+        return Err(CoreError::UnsupportedFormat {
+            path: normalized,
+            detail: "只允許讀取 EPUB 圖片資源".to_string(),
+        });
+    };
+    let file = File::open(path)?;
+    let mut archive = ZipArchive::new(file).map_err(|e| CoreError::LocalParse {
+        format: "epub",
+        detail: e.to_string(),
+    })?;
+    let bytes = read_zip_bytes_bounded(&mut archive, &normalized, MAX_EPUB_IMAGE_ASSET_BYTES)?;
+    Ok((bytes, mime))
 }
 
 fn load_and_parse_opf(archive: &mut ZipArchive<File>) -> Result<ParsedOpf, CoreError> {
@@ -870,6 +972,67 @@ fn collect_node_text(node: roxmltree::Node<'_, '_>) -> String {
     buf
 }
 
+fn read_entry_bounded(
+    entry: &mut impl Read,
+    max_bytes: usize,
+    name: &str,
+) -> Result<Vec<u8>, CoreError> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    entry.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(CoreError::LocalParse {
+            format: "epub",
+            detail: format!("EPUB asset '{name}' exceeds {max_bytes} bytes limit"),
+        });
+    }
+    Ok(buf)
+}
+
+fn read_zip_bytes_bounded(
+    archive: &mut ZipArchive<File>,
+    target: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CoreError> {
+    let norm = normalize_zip_path_literal(target);
+    if let Ok(mut entry) = archive.by_name(&norm) {
+        return read_entry_bounded(&mut entry, max_bytes, &norm);
+    }
+    let count = archive.len();
+    for idx in 0..count {
+        let name_matches = {
+            let entry = archive.by_index(idx).map_err(|e| CoreError::LocalParse {
+                format: "epub",
+                detail: e.to_string(),
+            })?;
+            entry.name().eq_ignore_ascii_case(&norm)
+        };
+        if name_matches {
+            let mut entry = archive.by_index(idx).map_err(|e| CoreError::LocalParse {
+                format: "epub",
+                detail: e.to_string(),
+            })?;
+            return read_entry_bounded(&mut entry, max_bytes, &norm);
+        }
+    }
+    Err(CoreError::NotFound(format!("EPUB entry '{norm}'")))
+}
+
+fn normalize_zip_path_literal(path: &str) -> String {
+    let normalized_slashes = path.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized_slashes.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
 fn read_zip_bytes(archive: &mut ZipArchive<File>, target: &str) -> Result<Vec<u8>, CoreError> {
     let norm = normalize_zip_path(target);
     if let Ok(mut entry) = archive.by_name(&norm) {
@@ -985,106 +1148,138 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 fn extract_html_title(xhtml: &str) -> Option<String> {
-    let re = Regex::new(r"(?is)<title[^>]*>(.*?)</title>").ok()?;
-    let cap = re.captures(xhtml)?.get(1)?.as_str();
+    let cap = re_html_title().captures(xhtml)?.get(1)?.as_str();
     let clean = strip_html_tags(cap).trim().to_string();
     (!clean.is_empty()).then_some(clean)
 }
 
 fn extract_html_body(xhtml: &str) -> String {
-    if let Ok(re) = Regex::new(r"(?is)<body[^>]*>(.*)</body>") {
-        if let Some(caps) = re.captures(xhtml) {
-            if let Some(m) = caps.get(1) {
-                return m.as_str().to_string();
-            }
+    if let Some(caps) = re_html_body().captures(xhtml) {
+        if let Some(m) = caps.get(1) {
+            return m.as_str().to_string();
         }
     }
     xhtml.to_string()
 }
 
-fn inline_chapter_images(archive: &mut ZipArchive<File>, chapter_dir: &str, html: &str) -> String {
-    let Ok(re) = Regex::new(
-        r#"(?is)(<(?:img|image)\b[^>]*?\b(?:src|href|xlink:href)\s*=\s*)(["'])([^"']+)["']"#,
-    ) else {
-        return html.to_string();
-    };
-    re.replace_all(html, |caps: &regex::Captures<'_>| {
-        let prefix = &caps[1];
-        let quote = &caps[2];
-        let raw_src = caps[3].trim();
-        let lower = raw_src.to_ascii_lowercase();
-        if lower.starts_with("data:")
-            || lower.starts_with("http:")
-            || lower.starts_with("https:")
-            || raw_src.starts_with('#')
-        {
-            return caps[0].to_string();
-        }
-        let zip_path = join_zip_path(chapter_dir, &percent_decode(strip_fragment(raw_src)));
-        if let Ok(bytes) = read_zip_bytes(archive, &zip_path) {
-            let mime = guess_image_mime(&zip_path);
-            let encoded = BASE64_STANDARD.encode(&bytes);
-            format!("{prefix}{quote}data:{mime};base64,{encoded}{quote}")
+fn percent_encode_zip_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.as_bytes() {
+        let b = *byte;
+        let is_unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
+        if is_unreserved {
+            out.push(b as char);
         } else {
-            caps[0].to_string()
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
         }
-    })
-    .into_owned()
-}
-
-fn guess_image_mime(path: &str) -> &'static str {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".png") {
-        "image/png"
-    } else if lower.ends_with(".gif") {
-        "image/gif"
-    } else if lower.ends_with(".webp") {
-        "image/webp"
-    } else if lower.ends_with(".svg") {
-        "image/svg+xml"
-    } else {
-        "image/jpeg"
-    }
-}
-
-fn sanitize_chapter_html(html: &str) -> String {
-    let mut out = html.to_string();
-    for tag in ["script", "iframe", "object", "embed"] {
-        if let Ok(re) = Regex::new(&format!(r"(?is)<{tag}\b[^>]*>.*?</{tag}>")) {
-            out = re.replace_all(&out, "").into_owned();
-        }
-        if let Ok(re) = Regex::new(&format!(r"(?is)<{tag}\b[^>]*?/?>")) {
-            out = re.replace_all(&out, "").into_owned();
-        }
-    }
-    if let Ok(re) = Regex::new(r"(?is)<link\b[^>]*?/?>") {
-        out = re.replace_all(&out, "").into_owned();
-    }
-    if let Ok(re) = Regex::new(r"(?is)<style\b[^>]*>.*?</style>") {
-        out = re
-            .replace_all(&out, |caps: &regex::Captures<'_>| {
-                if caps[0].to_ascii_lowercase().contains("@import") {
-                    String::new()
-                } else {
-                    caps[0].to_string()
-                }
-            })
-            .into_owned();
-    }
-    if let Ok(re) = Regex::new(r#"(?is)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#) {
-        out = re.replace_all(&out, "").into_owned();
-    }
-    if let Ok(re) = Regex::new(r#"(?is)(href|src)\s*=\s*(["'])\s*javascript:[^"']*["']"#) {
-        out = re.replace_all(&out, "$1=$2#$2").into_owned();
     }
     out
 }
 
+fn join_zip_path_literal(base_dir: &str, rel: &str) -> String {
+    let clean_rel = rel.trim();
+    if base_dir.is_empty() || clean_rel.starts_with('/') {
+        return normalize_zip_path_literal(clean_rel.trim_start_matches('/'));
+    }
+    normalize_zip_path_literal(&format!("{base_dir}/{clean_rel}"))
+}
+
+fn rewrite_chapter_image_urls(chapter_dir: &str, html: &str, url_prefix: &str) -> String {
+    let trimmed_prefix = url_prefix.trim_end_matches('/');
+    re_chapter_image_src()
+        .replace_all(html, |caps: &regex::Captures<'_>| {
+            let prefix = &caps[1];
+            let quote = &caps[2];
+            let raw_src = caps[3].trim();
+            let lower = raw_src.to_ascii_lowercase();
+            if lower.starts_with("data:")
+                || lower.starts_with("http:")
+                || lower.starts_with("https:")
+                || lower.starts_with("epub:")
+                || raw_src.starts_with('#')
+            {
+                return caps[0].to_string();
+            }
+            let zip_path = join_zip_path_literal(chapter_dir, &percent_decode(strip_fragment(raw_src)));
+            if allowed_image_mime(&zip_path).is_none() {
+                return caps[0].to_string();
+            }
+            let encoded_path = percent_encode_zip_path(&zip_path);
+            format!("{prefix}{quote}{trimmed_prefix}/{encoded_path}{quote}")
+        })
+        .into_owned()
+}
+
+fn inline_chapter_images(archive: &mut ZipArchive<File>, chapter_dir: &str, html: &str) -> String {
+    re_chapter_image_src()
+        .replace_all(html, |caps: &regex::Captures<'_>| {
+            let prefix = &caps[1];
+            let quote = &caps[2];
+            let raw_src = caps[3].trim();
+            let lower = raw_src.to_ascii_lowercase();
+            if lower.starts_with("data:")
+                || lower.starts_with("http:")
+                || lower.starts_with("https:")
+                || raw_src.starts_with('#')
+            {
+                return caps[0].to_string();
+            }
+            let zip_path = join_zip_path(chapter_dir, &percent_decode(strip_fragment(raw_src)));
+            if let Ok(bytes) = read_zip_bytes(archive, &zip_path) {
+                let mime = guess_image_mime(&zip_path);
+                let encoded = BASE64_STANDARD.encode(&bytes);
+                format!("{prefix}{quote}data:{mime};base64,{encoded}{quote}")
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned()
+}
+
+fn allowed_image_mime(path: &str) -> Option<&'static str> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        Some("image/jpeg")
+    } else if lower.ends_with(".png") {
+        Some("image/png")
+    } else if lower.ends_with(".gif") {
+        Some("image/gif")
+    } else if lower.ends_with(".webp") {
+        Some("image/webp")
+    } else if lower.ends_with(".avif") {
+        Some("image/avif")
+    } else if lower.ends_with(".svg") {
+        Some("image/svg+xml")
+    } else {
+        None
+    }
+}
+
+fn guess_image_mime(path: &str) -> &'static str {
+    allowed_image_mime(path).unwrap_or("image/jpeg")
+}
+
+fn sanitize_chapter_html(html: &str) -> String {
+    let mut out = html.to_string();
+    for re in sanitize_regexes() {
+        out = re.replace_all(&out, "").into_owned();
+    }
+    out = re_style_tag()
+        .replace_all(&out, |caps: &regex::Captures<'_>| {
+            if caps[0].to_ascii_lowercase().contains("@import") {
+                String::new()
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned();
+    out = re_javascript_uri().replace_all(&out, "$1=$2#$2").into_owned();
+    out
+}
+
 fn strip_html_tags(html: &str) -> String {
-    let Ok(re) = Regex::new(r"(?s)<[^>]+>") else {
-        return html.to_string();
-    };
-    re.replace_all(html, "").into_owned()
+    re_strip_html_tags().replace_all(html, "").into_owned()
 }
 
 // -------------------------------------------------------------------------------------------------

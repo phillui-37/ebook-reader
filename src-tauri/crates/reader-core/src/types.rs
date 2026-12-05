@@ -3,6 +3,14 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DavAccountPurpose {
+    #[default]
+    Books,
+    Sync,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DavPreset {
@@ -15,6 +23,8 @@ pub enum DavPreset {
 pub struct DavAccountPublic {
     pub account_id: String,
     pub name: String,
+    #[serde(default)]
+    pub purpose: DavAccountPurpose,
     pub preset: DavPreset,
     pub base_url: String,
     pub book_root_href: String,
@@ -29,9 +39,13 @@ pub struct DavAccountPublic {
 pub struct DavAccountInput {
     pub account_id: String,
     pub name: String,
+    #[serde(default)]
+    pub purpose: DavAccountPurpose,
     pub preset: DavPreset,
     pub base_url: String,
+    #[serde(default)]
     pub book_root_href: String,
+    #[serde(default)]
     pub sync_href: String,
     pub username: String,
     #[serde(default, alias = "password")]
@@ -89,11 +103,22 @@ impl ReaderFontFamily {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PageTurnDirection {
+    #[default]
+    Auto,
+    Rtl,
+    Ltr,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReaderSettings {
     pub font_size: u32,
     pub font_family: ReaderFontFamily,
+    #[serde(default)]
+    pub page_turn_direction: PageTurnDirection,
 }
 
 impl Default for ReaderSettings {
@@ -101,6 +126,7 @@ impl Default for ReaderSettings {
         Self {
             font_size: 19,
             font_family: ReaderFontFamily::Serif,
+            page_turn_direction: PageTurnDirection::Auto,
         }
     }
 }

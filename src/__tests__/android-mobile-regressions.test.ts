@@ -1,0 +1,642 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { checkAndroidReaderInvariants, loadRepoFiles } from "../../scripts/check-android-reader-invariants.mjs";
+import { LocalReaderEngine, normalizeSvgIllustration } from "../reader/localReaderEngine.ts";
+import { resolveEpubHref } from "../reader/epubLinks.ts";
+import {
+  computeAdjacentPrefetchIndices,
+  EpubChapterCache,
+  extractEpubProtocolImageUrls,
+} from "../reader/chapterCache.ts";
+import {
+  classifyPointerGesture,
+  createWheelTurnController,
+  resolveNextPageIndicator,
+  resolvePageTurnAxis,
+  visualSideToDelta,
+} from "../reader/readerGestures.ts";
+import { ipc } from "../ipc.ts";
+import type { LocalBookOpenResult } from "../types.ts";
+
+const repoRoot = process.cwd();
+
+test("android/mobile layout invariants pass on repository sources", () => {
+  const errors = checkAndroidReaderInvariants(loadRepoFiles(repoRoot));
+  assert.deepEqual(errors, []);
+});
+
+test("android/mobile invariant lint catches status bar safe-area regressions", () => {
+  const base = loadRepoFiles(repoRoot);
+
+  const missingAppSafeTop = {
+    ...base,
+    stylesCss: base.stylesCss.replace(
+      /#app\s*\{[^}]*\}/,
+      "#app { max-width: 1100px; margin: 0 auto; padding: 0 16px 24px; }",
+    ),
+  };
+  assert.ok(
+    checkAndroidReaderInvariants(missingAppSafeTop).some((e) => e.includes("#app")),
+    "expected lint failure when #app drops --safe-top padding",
+  );
+
+  const missingHideStatusBars = {
+    ...base,
+    pluginKt: base.pluginKt.replace("controller.hide(WindowInsetsCompat.Type.statusBars())", "// removed"),
+  };
+  assert.ok(
+    checkAndroidReaderInvariants(missingHideStatusBars).some((e) => e.includes("hide Android statusBars()")),
+    "expected lint failure when reading mode stops hiding Android statusBars()",
+  );
+
+  const reversedStatusBars = {
+    ...base,
+    pluginKt: base.pluginKt
+      .replace("controller.hide(WindowInsetsCompat.Type.statusBars())", "__TMP_SHOW__")
+      .replace("controller.show(WindowInsetsCompat.Type.statusBars())", "controller.hide(WindowInsetsCompat.Type.statusBars())")
+      .replace("__TMP_SHOW__", "controller.show(WindowInsetsCompat.Type.statusBars())"),
+  };
+  assert.ok(
+    checkAndroidReaderInvariants(reversedStatusBars).some((e) => e.includes("hide Android statusBars()")),
+    "expected lint failure when reading/non-reading status bar branches are reversed",
+  );
+
+  const missingFocusHook = {
+    ...base,
+    mainActivityKt: base.mainActivityKt.replace(/override fun onWindowFocusChanged[\s\S]*?\n  \}/, ""),
+  };
+  assert.ok(
+    checkAndroidReaderInvariants(missingFocusHook).some((e) => e.includes("onWindowFocusChanged")),
+    "expected lint failure when MainActivity drops onWindowFocusChanged applySystemBars()",
+  );
+});
+
+test("android/mobile invariant lint catches modal height and overflow regressions", () => {
+  const base = loadRepoFiles(repoRoot);
+
+  const unboundedDialog = {
+    ...base,
+    stylesCss: base.stylesCss.replace(
+      /dialog\s*\{[^}]*\}/,
+      "dialog { padding: 0; max-height: 100dvh; }",
+    ),
+  };
+  assert.ok(
+    checkAndroidReaderInvariants(unboundedDialog).some((e) => e.includes("100dvh")),
+    "expected lint failure when dialog reverts to unbounded max-height: 100dvh",
+  );
+
+  const brokenOverlayBody = {
+    ...base,
+    stylesCss: base.stylesCss.replace(
+      /\.overlay-body\s*\{[^}]*\}/,
+      ".overlay-body { padding: 20px 22px; display: grid; gap: 18px; }",
+    ),
+  };
+  const bodyErrors = checkAndroidReaderInvariants(brokenOverlayBody);
+  assert.ok(bodyErrors.some((e) => e.includes("overflow-y: auto")));
+  assert.ok(bodyErrors.some((e) => e.includes("minmax(0, 1fr)")));
+});
+
+test("android/mobile invariant lint catches SVG illustration 0x0 collapse regressions", () => {
+  const base = loadRepoFiles(repoRoot);
+
+  const collapsedSvg = {
+    ...base,
+    stylesCss: base.stylesCss.replace(
+      /\.epub-image-single svg,\s*\.epub-image-pane svg\s*\{[^}]*\}/,
+      ".epub-image-single svg, .epub-image-pane svg { max-width: 100%; max-height: 100%; width: auto; height: auto; }",
+    ),
+  };
+  assert.ok(
+    checkAndroidReaderInvariants(collapsedSvg).some((e) => e.includes("0x0 collapse")),
+    "expected lint failure when SVG illustrations revert to width: auto / height: auto",
+  );
+
+  const missingSpreadSvgRule = {
+    ...base,
+    stylesCss: base.stylesCss.replace(
+      /\.epub-image-single svg,\s*\.epub-image-pane svg/,
+      ".epub-image-single svg",
+    ),
+  };
+  assert.ok(
+    checkAndroidReaderInvariants(missingSpreadSvgRule).some((e) => e.includes(".epub-image-pane svg")),
+    "expected lint failure when spread layout drops .epub-image-pane svg rule alone",
+  );
+
+  const unboundedReaderWrap = {
+    ...base,
+    stylesCss: base.stylesCss.replace(
+      /\.local-reader-wrap\s*\{[^}]*\}/,
+      ".local-reader-wrap { display: grid; grid-template-rows: auto 1fr auto; height: 100dvh; width: 100vw; }",
+    ),
+  };
+  assert.ok(
+    checkAndroidReaderInvariants(unboundedReaderWrap).some((e) => e.includes(".local-reader-wrap")),
+    "expected lint failure when .local-reader-wrap omits grid-template-columns: minmax(0, 1fr)",
+  );
+
+  const collapsedWrapper = {
+    ...base,
+    stylesCss: base.stylesCss.replace(
+      /\.epub-image-single :is\(div, p, figure, section\),\s*\.epub-image-pane :is\(div, p, figure, section\)\s*\{[^}]*\}/,
+      ".epub-image-single :is(div, p, figure, section), .epub-image-pane :is(div, p, figure, section) { height: 100%; display: flex; }",
+    ),
+  };
+  assert.ok(
+    checkAndroidReaderInvariants(collapsedWrapper).some((e) => e.includes("0px flex shrink")),
+    "expected lint failure when SVG wrapper divs omit width: 100%",
+  );
+});
+
+class FakeElement {
+  attrs = new Map<string, string>();
+  children: FakeElement[] = [];
+  tagName: string;
+
+  constructor(tagName: string, attrs: Record<string, string> = {}, children: FakeElement[] = []) {
+    this.tagName = tagName;
+    for (const [k, v] of Object.entries(attrs)) this.attrs.set(k, v);
+    this.children = children;
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attrs.get(name) ?? null;
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attrs.set(name, value);
+  }
+
+  querySelector(selector: string): FakeElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+
+  querySelectorAll(selector: string): FakeElement[] {
+    const out: FakeElement[] = [];
+    const visit = (el: FakeElement) => {
+      for (const child of el.children) {
+        if (child.tagName === selector) out.push(child);
+        visit(child);
+      }
+    };
+    visit(this);
+    return out;
+  }
+}
+
+test("normalizeSvgIllustration preserves 19.epub viewBox, ignores non-px units, and preserves child image x/y origin", () => {
+  const svgWithViewBox = new FakeElement(
+    "svg",
+    { width: "100%", height: "100%", viewBox: "0 0 1441 2048" },
+    [new FakeElement("image", { width: "1441", height: "2048" })],
+  );
+  const svgMissingViewBox = new FakeElement(
+    "svg",
+    { width: "100%", height: "100%" },
+    [new FakeElement("image", { width: "2048", height: "1456" })],
+  );
+  const svgPhysicalUnitsWithOffsetChild = new FakeElement(
+    "svg",
+    { width: "10cm", height: "15cm" },
+    [new FakeElement("image", { x: "100", y: "20", width: "400", height: "600" })],
+  );
+  const svgExplicitRatio = new FakeElement(
+    "svg",
+    { width: "800px", height: "1200px", preserveAspectRatio: "xMinYMid meet" },
+    [],
+  );
+  const root = new FakeElement("div", {}, [
+    svgWithViewBox,
+    svgMissingViewBox,
+    svgPhysicalUnitsWithOffsetChild,
+    svgExplicitRatio,
+  ]);
+
+  normalizeSvgIllustration(root as unknown as ParentNode);
+
+  assert.equal(svgWithViewBox.getAttribute("viewBox"), "0 0 1441 2048");
+  assert.equal(svgWithViewBox.getAttribute("preserveAspectRatio"), "xMidYMid meet");
+
+  assert.equal(svgMissingViewBox.getAttribute("viewBox"), "0 0 2048 1456");
+  assert.equal(svgMissingViewBox.getAttribute("preserveAspectRatio"), "xMidYMid meet");
+
+  assert.equal(svgPhysicalUnitsWithOffsetChild.getAttribute("viewBox"), "100 20 400 600");
+  assert.equal(svgPhysicalUnitsWithOffsetChild.getAttribute("preserveAspectRatio"), "xMidYMid meet");
+
+  assert.equal(svgExplicitRatio.getAttribute("viewBox"), "0 0 800 1200");
+  assert.equal(svgExplicitRatio.getAttribute("preserveAspectRatio"), "xMinYMid meet");
+});
+
+test("resolveNextPageIndicator places '<' on left edge for RTL (vertical-rl) and '>' on right edge for LTR (horizontal-tb)", () => {
+  const rtl = resolveNextPageIndicator("vertical-rl");
+  assert.equal(rtl.side, "left");
+  assert.equal(rtl.glyph, "‹");
+  assert.equal(visualSideToDelta(rtl.side, "vertical-rl"), 1);
+
+  const ltr = resolveNextPageIndicator("horizontal-tb");
+  assert.equal(ltr.side, "right");
+  assert.equal(ltr.glyph, "›");
+  assert.equal(visualSideToDelta(ltr.side, "horizontal-tb"), 1);
+});
+
+test("classifyPointerGesture supports cross-platform touch/pen swipes, edge taps, and protects desktop mouse text selection", () => {
+  const bounds = { left: 0, width: 400 };
+
+  // Touch swipe left->right (dx > 0) pulls left page in -> "left" (RTL next, LTR prev)
+  const swipeRight = classifyPointerGesture(
+    { x: 100, y: 300, time: 0, pointerType: "touch" },
+    { x: 220, y: 310, time: 180, pointerType: "touch" },
+    bounds,
+    false,
+  );
+  assert.equal(swipeRight, "left");
+  assert.equal(visualSideToDelta(swipeRight!, "vertical-rl"), 1);
+  assert.equal(visualSideToDelta(swipeRight!, "horizontal-tb"), -1);
+
+  // Pen swipe right->left (dx < 0) pulls right page in -> "right" (LTR next, RTL prev)
+  const penSwipeLeft = classifyPointerGesture(
+    { x: 300, y: 300, time: 0, pointerType: "pen" },
+    { x: 180, y: 290, time: 160, pointerType: "pen" },
+    bounds,
+    false,
+  );
+  assert.equal(penSwipeLeft, "right");
+  assert.equal(visualSideToDelta(penSwipeLeft!, "horizontal-tb"), 1);
+  assert.equal(visualSideToDelta(penSwipeLeft!, "vertical-rl"), -1);
+
+  // Vertical swipe should not trigger page turn
+  assert.equal(
+    classifyPointerGesture(
+      { x: 200, y: 100, time: 0, pointerType: "touch" },
+      { x: 230, y: 260, time: 150, pointerType: "touch" },
+      bounds,
+      false,
+    ),
+    null,
+  );
+
+  // Mouse drag must NOT trigger swipe (preserves text selection on laptops)
+  assert.equal(
+    classifyPointerGesture(
+      { x: 100, y: 200, time: 0, pointerType: "mouse" },
+      { x: 260, y: 200, time: 200, pointerType: "mouse" },
+      bounds,
+      false,
+    ),
+    null,
+  );
+
+  // Active text selection must block touch/pen swipe (e.g. dragging selection handles)
+  assert.equal(
+    classifyPointerGesture(
+      { x: 100, y: 300, time: 0, pointerType: "touch" },
+      { x: 240, y: 300, time: 180, pointerType: "touch" },
+      bounds,
+      true,
+    ),
+    null,
+  );
+
+  // Edge taps on touch or mouse turn pages; center tap or active selection does not
+  assert.equal(
+    classifyPointerGesture(
+      { x: 40, y: 300, time: 0, pointerType: "touch" },
+      { x: 42, y: 301, time: 90, pointerType: "touch" },
+      bounds,
+      false,
+    ),
+    "left",
+  );
+  assert.equal(
+    classifyPointerGesture(
+      { x: 360, y: 300, time: 0, pointerType: "mouse" },
+      { x: 360, y: 300, time: 80, pointerType: "mouse" },
+      bounds,
+      false,
+    ),
+    "right",
+  );
+  assert.equal(
+    classifyPointerGesture(
+      { x: 200, y: 300, time: 0, pointerType: "touch" },
+      { x: 200, y: 300, time: 80, pointerType: "touch" },
+      bounds,
+      false,
+    ),
+    null,
+  );
+  assert.equal(
+    classifyPointerGesture(
+      { x: 40, y: 300, time: 0, pointerType: "mouse" },
+      { x: 40, y: 300, time: 80, pointerType: "mouse" },
+      bounds,
+      true,
+    ),
+    null,
+  );
+});
+
+test("createWheelTurnController turns discrete pages on trackpad horizontal swipe, continuous inertia tail, and line/page-mode wheel", () => {
+  const wheel = createWheelTurnController({ threshold: 48, cooldownMs: 280, resetIdleMs: 180 });
+  // Trackpad two-finger swipe left->right (deltaX < 0) in RTL -> next page (+1)
+  assert.equal(wheel.consume(-20, 0, 100, "vertical-rl"), null);
+  assert.equal(wheel.consume(-35, 0, 120, "vertical-rl"), 1);
+  // Continuous momentum tail even past 280ms cooldown stays latched until an idle gap
+  for (let t = 160; t <= 600; t += 40) {
+    assert.equal(wheel.consume(-24, 0, t, "vertical-rl"), null);
+  }
+  // After an idle gap (> 180ms), horizontal LTR swipe right->left (deltaX > 0) -> next page (+1)
+  assert.equal(wheel.consume(60, 0, 900, "horizontal-tb"), 1);
+  // Line-mode mouse wheel (deltaMode = 1, 3 lines = 120px) turns on a single notch
+  assert.equal(wheel.consume(0, 3, 1300, "vertical-rl", 1), 1);
+  // Page-mode mouse wheel (deltaMode = 2, -1 page = -400px) turns back cleanly
+  assert.equal(wheel.consume(0, -1, 1700, "horizontal-tb", 2), -1);
+});
+
+test("android/mobile invariant lint catches missing gesture touch-action or directional indicator regressions", () => {
+  const base = loadRepoFiles(repoRoot);
+  const brokenTouchAction = {
+    ...base,
+    stylesCss: base.stylesCss.replace(/\.local-stage\s*\{[^}]*\}/, ".local-stage { position: relative; }"),
+  };
+  assert.ok(checkAndroidReaderInvariants(brokenTouchAction).some((e) => e.includes("touch-action: pan-y")));
+
+  const brokenViewportScroll = {
+    ...base,
+    stylesCss: base.stylesCss.replace(
+      /\.local-viewport\s*\{[^}]*\}/,
+      ".local-viewport { position: relative; overflow-x: auto; overflow-y: hidden; }",
+    ),
+  };
+  assert.ok(checkAndroidReaderInvariants(brokenViewportScroll).some((e) => e.includes(".local-viewport")));
+
+  const brokenIndicator = {
+    ...base,
+    localReaderScreenTsx: base.localReaderScreenTsx!.replace("resolveNextPageIndicator(", "removed("),
+  };
+  assert.ok(checkAndroidReaderInvariants(brokenIndicator).some((e) => e.includes("resolveNextPageIndicator")));
+
+  const clampedTurnRegression = {
+    ...base,
+    localReaderEngineTs: base.localReaderEngineTs!.replace(
+      "const curZero = Math.max(0, Math.min(this.totalPages - 1, this.currentPage - 1));",
+      "const curZero = this.getCurrentZeroBasedPage();",
+    ),
+  };
+  assert.ok(checkAndroidReaderInvariants(clampedTurnRegression).some((e) => e.includes("applyPageTurn()")));
+});
+
+test("resolvePageTurnAxis lets user override RTL/LTR independently of vertical-rl writing mode", () => {
+  assert.equal(resolvePageTurnAxis("auto", "vertical-rl"), "rtl");
+  assert.equal(resolvePageTurnAxis("auto", "horizontal-tb"), "ltr");
+  assert.equal(resolvePageTurnAxis("ltr", "vertical-rl"), "ltr");
+  assert.equal(resolvePageTurnAxis("rtl", "horizontal-tb"), "rtl");
+
+  const verticalLtrInd = resolveNextPageIndicator(resolvePageTurnAxis("ltr", "vertical-rl"));
+  assert.equal(verticalLtrInd.side, "right");
+  assert.equal(verticalLtrInd.glyph, "›");
+  assert.equal(visualSideToDelta("right", "ltr"), 1);
+  assert.equal(visualSideToDelta("left", "ltr"), -1);
+});
+
+test("resolveEpubHref resolves relative TOC links, same-chapter fragments, and rejects external/js schemes", () => {
+  const spine = [
+    { index: 6, href: "OEBPS/Text/p-toc-001.xhtml" },
+    { index: 8, href: "OEBPS/Text/p-002.xhtml" },
+    { index: 9, href: "OEBPS/Text/p-003.xhtml" },
+  ];
+  assert.deepEqual(resolveEpubHref("OEBPS/Text/p-toc-001.xhtml", "p-002.xhtml#id-a002", spine), {
+    kind: "internal",
+    spineIndex: 8,
+    fragment: "id-a002",
+  });
+  assert.deepEqual(resolveEpubHref("OEBPS/Text/p-toc-001.xhtml", "../Text/p-003.xhtml", spine), {
+    kind: "internal",
+    spineIndex: 9,
+    fragment: null,
+  });
+  assert.deepEqual(resolveEpubHref("OEBPS/Text/p-002.xhtml", "#id-a003", spine), {
+    kind: "internal",
+    spineIndex: 8,
+    fragment: "id-a003",
+  });
+  assert.deepEqual(resolveEpubHref("OEBPS/Text/p-toc-001.xhtml", "https://example.com", spine), {
+    kind: "external",
+    href: "https://example.com",
+  });
+  assert.deepEqual(resolveEpubHref("OEBPS/Text/p-toc-001.xhtml", "javascript:alert(1)", spine), {
+    kind: "ignored",
+  });
+});
+
+test("short final vertical-rl page (like 19.epub TOC p8) advances cleanly to next spine chapter (p9)", async () => {
+  const snapshots: Array<{ effectiveDirection: string; effectivePageTurnDirection: string }> = [];
+  const engine = new LocalReaderEngine({ fontSize: 19, fontFamily: "serif", pageTurnDirection: "auto" }, {
+    onSnapshot: (snap) => {
+      snapshots.push(snap);
+    },
+    onWorksUpdated: () => {},
+    onSettingsUpdated: () => {},
+    isToolsDialogOpen: () => false,
+  });
+  const loadedSpines: number[] = [];
+  const origSaveSettings = ipc.saveReaderSettings;
+  try {
+    ipc.saveReaderSettings = async (next) => ({ settings: next }) as unknown as Awaited<ReturnType<typeof origSaveSettings>>;
+    const spine = Array.from({ length: 8 }, (_, index) => ({
+      index,
+      idref: index === 6 ? "toc" : index === 7 ? "p001" : `p${index}`,
+      href: index === 6 ? "OEBPS/Text/p-toc-001.xhtml" : `OEBPS/Text/p-${index}.xhtml`,
+      title: index === 6 ? "目次" : `Spine ${index}`,
+      charCount: index === 6 ? 80 : 120,
+      isImageOnly: index === 7,
+    }));
+    const opened = {
+      format: "epub",
+      source: { sourceId: "s1", title: "19.epub", url: "19.epub" },
+      work: {},
+      epub: {
+        direction: "vertical-rl",
+        spine,
+        toc: [],
+      },
+    } as unknown as LocalBookOpenResult;
+
+    Object.assign(engine, {
+      openResult: opened,
+      spineIndex: 6,
+      pairedSpineIndices: [6],
+      totalPages: 2,
+      currentPage: 2,
+      isPairedNow: false,
+      loadReflowableChapter: async (_pos: unknown, _last: boolean, _cur: unknown, nextSpine: number) => {
+        loadedSpines.push(nextSpine);
+        engine["spineIndex"] = nextSpine;
+        engine["pairedSpineIndices"] = [nextSpine];
+        engine["currentPage"] = 1;
+        engine["totalPages"] = 1;
+      },
+    });
+
+    assert.equal(engine["effectivePageTurnDirection"](), "rtl");
+    await engine.turnPageByVisualButton("left");
+    assert.deepEqual(loadedSpines, [7]);
+    assert.equal(engine["spineIndex"], 7);
+
+    // Override page-turn direction to LTR while keeping vertical-rl writing mode:
+    // visual "left" now moves backward (spine 7 -> spine 6)
+    await engine.setPageTurnDirection("ltr");
+    const lastSnap = snapshots[snapshots.length - 1];
+    assert.equal(lastSnap?.effectiveDirection, "vertical-rl");
+    assert.equal(lastSnap?.effectivePageTurnDirection, "ltr");
+    await engine.turnPageByVisualButton("left");
+    assert.deepEqual(loadedSpines, [7, 6]);
+    assert.equal(engine["spineIndex"], 6);
+  } finally {
+    ipc.saveReaderSettings = origSaveSettings;
+    engine["reflow"].cancel();
+  }
+});
+
+test("multi-fragment TOC items in one spine select the matching/first fragment instead of the last", () => {
+  const snapshots: Array<{ activeTocKey: string; tocItems: unknown[] }> = [];
+  const engine = new LocalReaderEngine({ fontSize: 19, fontFamily: "serif", pageTurnDirection: "auto" }, {
+    onSnapshot: (snap) => snapshots.push(snap),
+    onWorksUpdated: () => {},
+    onSettingsUpdated: () => {},
+    isToolsDialogOpen: () => false,
+  });
+  Object.assign(engine, {
+    openResult: {
+      format: "epub",
+      source: { sourceId: "s1", title: "19.epub", url: "19.epub" },
+      work: {},
+      epub: {
+        direction: "vertical-rl",
+        spine: [
+          { index: 0, idref: "p0", href: "OEBPS/Text/p-001.xhtml", title: "p1", charCount: 10, isImageOnly: false },
+          { index: 1, idref: "p1", href: "OEBPS/Text/p-002.xhtml", title: "p2", charCount: 500, isImageOnly: false },
+        ],
+        toc: [
+          { title: "Cover", href: "OEBPS/Text/p-001.xhtml", spineIndex: 0 },
+          { title: "Intro", href: "OEBPS/Text/p-002.xhtml#intro", spineIndex: 1 },
+          { title: "Notes", href: "OEBPS/Text/p-002.xhtml#notes", spineIndex: 1 },
+        ],
+      },
+    } as unknown as LocalBookOpenResult,
+    spineIndex: 1,
+    activeFragment: null,
+  });
+  engine["emitSnapshot"]();
+  const snap1 = snapshots[snapshots.length - 1];
+  assert.equal(snap1?.activeTocKey, "toc-1");
+
+  engine["activeFragment"] = "notes";
+  engine["emitSnapshot"]();
+  const snap2 = snapshots[snapshots.length - 1];
+  assert.equal(snap2?.activeTocKey, "toc-2");
+  // Stable tocItems reference prevents Solid <For> from recreating <option> elements and resetting <select>
+  assert.strictEqual(snap1?.tocItems, snap2?.tocItems);
+
+  // Also ensure removing vertical-rl minWidth padding is caught by invariant lint
+  const files = loadRepoFiles(repoRoot);
+  const brokenMinWidth = checkAndroidReaderInvariants({
+    ...files,
+    localReaderEngineTs: (files.localReaderEngineTs ?? "").replace(
+      "contentEl.style.minWidth = `${totalSpanPages * this.pageStride}px`;",
+      "// removed",
+    ),
+  });
+  assert.ok(brokenMinWidth.some((e: string) => /minWidth/.test(e)));
+  engine["reflow"].cancel();
+});
+
+test("EpubChapterCache deduplicates in-flight loads, enforces LRU bounds, and computes illustration lookahead", async () => {
+  const urls = extractEpubProtocolImageUrls(
+    '<svg><image xlink:href="http://epub.localhost/s1/abc/OEBPS/Images/01.jpg"/></svg>' +
+      '<img src="epub://localhost/s1/abc/OEBPS/Images/02.png"/>' +
+      '<img src="data:image/png;base64,AAAA"/>' +
+      '<img src="http://epub.localhost/s1/abc/OEBPS/Images/01.jpg"/>',
+  );
+  assert.deepEqual(urls, [
+    "http://epub.localhost/s1/abc/OEBPS/Images/01.jpg",
+    "epub://localhost/s1/abc/OEBPS/Images/02.png",
+  ]);
+
+  // Illustration sequence looks 2 spines ahead + 1 behind
+  assert.deepEqual(
+    computeAdjacentPrefetchIndices([1], 10, (i) => i <= 3),
+    [2, 3, 0],
+  );
+  // Plain text chapter looks 1 spine ahead + 1 behind
+  assert.deepEqual(
+    computeAdjacentPrefetchIndices([6], 10, () => false),
+    [7, 5],
+  );
+
+  const cache = new EpubChapterCache(2, 2);
+  cache.reset("book1:hash1");
+  let calls = 0;
+  const makeChapter = (idx: number) => ({
+    spineIndex: idx,
+    href: `OEBPS/p-${idx}.xhtml`,
+    title: `p${idx}`,
+    html: `<p>${idx}</p>`,
+    isImageOnly: false,
+    plainTextLen: 1,
+    charCount: 1,
+  });
+  const fetcher = async (idx: number) => {
+    calls++;
+    await new Promise((r) => setTimeout(r, 5));
+    return makeChapter(idx);
+  };
+
+  // Concurrent loads of same spine deduplicate to 1 IPC call
+  const [a, b] = await Promise.all([cache.load(1, fetcher), cache.load(1, fetcher)]);
+  assert.equal(calls, 1);
+  assert.strictEqual(a, b);
+
+  await cache.load(2, fetcher);
+  assert.equal(calls, 2);
+  // Touch spine 1 so spine 2 becomes LRU
+  assert.equal(cache.get(1)?.spineIndex, 1);
+  await cache.load(3, fetcher);
+  // Capacity 2 evicted spine 2, kept 1 and 3
+  assert.equal(cache.get(2), undefined);
+  assert.equal(cache.get(1)?.spineIndex, 1);
+  assert.equal(cache.get(3)?.spineIndex, 3);
+
+  // Resetting with a new hash clears stale chapters
+  cache.reset("book1:hash2");
+  assert.equal(cache.get(1), undefined);
+});
+
+test("android/mobile invariant lint guards EPUB/PDF app-picker intent registration and MainActivity onNewIntent", () => {
+  const base = loadRepoFiles(repoRoot);
+  const missingEpubMime = checkAndroidReaderInvariants({
+    ...base,
+    androidManifestXml: (base.androidManifestXml ?? "").replaceAll('android:mimeType="application/epub+zip"', ""),
+  });
+  assert.ok(missingEpubMime.some((e: string) => /application\/epub\+zip/.test(e)));
+
+  const missingPdfMime = checkAndroidReaderInvariants({
+    ...base,
+    androidManifestXml: (base.androidManifestXml ?? "").replaceAll('android:mimeType="application/pdf"', ""),
+  });
+  assert.ok(missingPdfMime.some((e: string) => /application\/pdf/.test(e)));
+
+  const missingOnNewIntent = checkAndroidReaderInvariants({
+    ...base,
+    mainActivityKt: base.mainActivityKt.replaceAll("onNewIntent", "removedHook"),
+  });
+  assert.ok(missingOnNewIntent.some((e: string) => /onNewIntent/.test(e)));
+
+  const wrappedNav = checkAndroidReaderInvariants({
+    ...base,
+    stylesCss: base.stylesCss.replace("#nav { display: flex; gap: 18px; flex-wrap: nowrap;", "#nav { display: flex; gap: 18px; flex-wrap: wrap;"),
+  });
+  assert.ok(wrappedNav.some((e: string) => /flex-wrap: wrap/.test(e)));
+});

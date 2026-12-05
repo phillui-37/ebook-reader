@@ -11,6 +11,7 @@ import type {
   CacheWebDavBookResponse,
   ConflictChoice,
   DavAccountPublic,
+  DavAccountPurpose,
   DavBinding,
   DavConnectionStatus,
   DavDirectoryListing,
@@ -69,6 +70,8 @@ interface CommandMap {
   set_external_reader_visible: { args: { visible: boolean; headerHeightLogical?: number }; result: void };
   external_reader_back: { args: undefined; result: { handled: boolean } };
   finish_system_back: { args: { requestId: number; handled: boolean; accepted?: boolean }; result: void };
+  set_reading_mode: { args: { reading: boolean }; result: void };
+  take_pending_open_file: { args: undefined; result: { path: string; fileName: string } | null };
   close_external_reader: { args: undefined; result: void };
   probe_external_page: { args: { providerId: string }; result: ProbeResult };
   upsert_source_and_position: { args: { input: UpsertSourceInput; davBinding?: DavBinding }; result: WorkSummary[] };
@@ -84,7 +87,7 @@ interface CommandMap {
     args: { fileName: string; bytes: number[] };
     result: LocalInspectionResponse;
   };
-  inspect_local_file: { args: { path: string }; result: LocalInspectionResponse };
+  inspect_local_file: { args: { path: string; displayName?: string | null }; result: LocalInspectionResponse };
   match_local_candidates: {
     args: {
       providerId: string;
@@ -105,7 +108,7 @@ interface CommandMap {
     result: WorkSummary[];
   };
   save_reader_settings: { args: { settings: ReaderSettings }; result: BootstrapState };
-  list_webdav_configs: { args: undefined; result: DavAccountPublic[] };
+  list_webdav_configs: { args: { purpose?: DavAccountPurpose } | undefined; result: DavAccountPublic[] };
   get_webdav_config: { args: { accountId: string }; result: DavAccountPublic | null };
   save_webdav_config: { args: { input: SaveDavAccountInput }; result: DavAccountPublic };
   test_webdav_connection: { args: { accountId: string }; result: DavConnectionStatus };
@@ -162,6 +165,8 @@ export const ipc = {
   externalReaderBack: () => call("external_reader_back", undefined),
   ackBackRequest: (requestId: number) => call("finish_system_back", { requestId, handled: false, accepted: true }),
   allowSystemBack: (requestId: number, handled: boolean) => call("finish_system_back", { requestId, handled }),
+  setReadingMode: (reading: boolean) => call("set_reading_mode", { reading }),
+  takePendingOpenFile: () => call("take_pending_open_file", undefined),
   closeExternalReader: () => call("close_external_reader", undefined),
   probeExternalPage: (providerId: string) => call("probe_external_page", { providerId }),
   upsertSourceAndPosition: (input: UpsertSourceInput, davBinding?: DavBinding) =>
@@ -179,7 +184,8 @@ export const ipc = {
   pickLocalBookFile: () => call("pick_local_book_file", undefined),
   importLocalFileBytes: (fileName: string, buffer: ArrayBuffer) =>
     call("import_local_file_bytes", { fileName, bytes: Array.from(new Uint8Array(buffer)) }),
-  inspectLocalFile: (path: string) => call("inspect_local_file", { path }),
+  inspectLocalFile: (path: string, displayName?: string | null) =>
+    call("inspect_local_file", { path, displayName: displayName ?? null }),
   matchLocalCandidates: (params: {
     providerId: string;
     fileHash?: string | null;
@@ -191,7 +197,8 @@ export const ipc = {
   openLocalBook: (sourceId: string) => call("open_local_book", { sourceId }),
   relinkLocalSourceFile: (sourceId: string, newPath: string, confirmChanged?: boolean, expectedCandidateHash?: string | null, expectedSourceRevision?: string | null) =>
     call("relink_local_source_file", { sourceId, newPath, confirmChanged, expectedCandidateHash, expectedSourceRevision }),
-  listWebdavConfigs: () => call("list_webdav_configs", undefined),
+  listWebdavConfigs: (purpose?: DavAccountPurpose) =>
+    call("list_webdav_configs", purpose ? { purpose } : undefined),
   getWebdavConfig: (accountId: string) => call("get_webdav_config", { accountId }),
   saveWebdavConfig: (input: SaveDavAccountInput) => call("save_webdav_config", { input }),
   testWebdavConnection: (accountId: string) => call("test_webdav_connection", { accountId }),
@@ -251,6 +258,8 @@ export async function onExternalReaderNavigated(
 export interface AppEvents {
   "app-back-requested": { requestId: number };
   "app-lifecycle-state": { state: "paused" | "resumed" | "resized" };
+  "app-safe-area-changed": { top: number; right: number; bottom: number; left: number };
+  "app-open-local-file": { path: string; fileName: string };
 }
 
 export async function onAppEvent<K extends keyof AppEvents>(

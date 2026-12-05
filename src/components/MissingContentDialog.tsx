@@ -20,10 +20,9 @@ export function MissingContentDialog() {
   const [busy, setBusy] = createSignal(false);
   const [davAttempt, setDavAttempt] = createSignal(false);
   const [accountId, setAccountId] = createSignal("");
-  const account = createMemo(() => state.accounts.find((item) => item.accountId === accountId())
-    ?? state.accounts.find((item) => item.accountId === source()?.davAccountId)
-    ?? state.accounts.find((item) => item.accountId === state.syncAccountId)
-    ?? state.accounts[0]);
+  const account = createMemo(() => state.bookAccounts.find((item) => item.accountId === accountId())
+    ?? state.bookAccounts.find((item) => item.accountId === source()?.davAccountId)
+    ?? state.bookAccounts[0]);
   const selectedAccountId = () => account()?.accountId;
   const davRecovery = createOperationScope();
   onCleanup(() => davRecovery.dispose());
@@ -131,52 +130,54 @@ export function MissingContentDialog() {
               </div>
               <button type="button" class="btn quiet" onClick={actions.closeDialog}>關閉</button>
             </header>
-            <p>此來源已同步閱讀位置，請連結同一版本的書檔。</p>
-            <input ref={(element) => { picker = element; }} type="file" accept=".epub,.pdf,.txt" hidden
-              onChange={(event) => {
-                const file = event.currentTarget.files?.[0];
-                const id = sourceId();
-                if (!file || !id) return;
-                void run(async () => {
-                  const inspection = await ipc.importLocalFileBytes(file.name, await file.arrayBuffer());
-                  if (sourceId() === id) await relink(id, inspection.inspection.filePath);
-                });
-              }} />
-            <Show when={item().davHref && state.accounts.length > 1}>
-              <label class="stage3-field">下載帳戶
-                <select value={account()?.accountId ?? ""} disabled={busy()} onChange={(event) => setAccountId(event.currentTarget.value)}>
-                  <For each={state.accounts}>{(option) => <option value={option.accountId}>{option.name}</option>}</For>
-                </select>
-              </label>
-            </Show>
-            <div class="row-actions">
-              <button type="button" class="btn" disabled={busy()} onClick={browseLocal}>選擇本機檔案連結</button>
-              <button type="button" class="btn" disabled={busy()} onClick={() => void fromWebDav()}>從 WebDAV 下載快取</button>
-              <Show when={davAttempt() && error()}>
-                <button type="button" class="btn quiet" disabled={busy()} onClick={() => actions.browseForSource(item().sourceId)}>改從書庫選檔</button>
+            <div class="overlay-body">
+              <p>此來源已同步閱讀位置，請連結同一版本的書檔。</p>
+              <input ref={(element) => { picker = element; }} type="file" accept=".epub,.pdf,.txt" hidden
+                onChange={(event) => {
+                  const file = event.currentTarget.files?.[0];
+                  const id = sourceId();
+                  if (!file || !id) return;
+                  void run(async () => {
+                    const inspection = await ipc.importLocalFileBytes(file.name, await file.arrayBuffer());
+                    if (sourceId() === id) await relink(id, inspection.inspection.filePath);
+                  });
+                }} />
+              <Show when={item().davHref && state.bookAccounts.length > 1}>
+                <label class="stage3-field">下載帳戶
+                  <select value={account()?.accountId ?? ""} disabled={busy()} onChange={(event) => setAccountId(event.currentTarget.value)}>
+                    <For each={state.bookAccounts}>{(option) => <option value={option.accountId}>{option.name}</option>}</For>
+                  </select>
+                </label>
               </Show>
+              <div class="row-actions">
+                <button type="button" class="btn" disabled={busy()} onClick={browseLocal}>選擇本機檔案連結</button>
+                <button type="button" class="btn" disabled={busy()} onClick={() => void fromWebDav()}>從 WebDAV 下載快取</button>
+                <Show when={davAttempt() && error()}>
+                  <button type="button" class="btn quiet" disabled={busy()} onClick={() => actions.browseForSource(item().sourceId)}>改從書庫選檔</button>
+                </Show>
+              </div>
+              <Show when={davAttempt() && state.cacheProgress?.href === item().davHref
+                && state.cacheProgress?.accountId === account()?.accountId}>
+                <BookCacheProgress progress={state.cacheProgress} />
+              </Show>
+              <Show when={preview()}>
+                {(pending) => (
+                  <>
+                    <p class="alert" role="alert">
+                      {pending().mismatchReason === "hash-or-identity" ? "書檔內容雜湊或識別資訊與原版本不同。" : "請確認這是此來源的書檔。"}
+                      連結會保留原有閱讀錨點，內容有差異時，還原位置的精準度可能降低。
+                    </p>
+                    <button type="button" class="btn primary" disabled={busy()}
+                      onClick={() => {
+                        const current = pending();
+                        if ("path" in current) void run(() => relink(item().sourceId, current.path, current));
+                        else void recoverDav(current.input, current);
+                      }}>確認連結並續讀</button>
+                  </>
+                )}
+              </Show>
+              <Show when={error()}><p class="alert" role="alert">{error()}</p></Show>
             </div>
-            <Show when={davAttempt() && state.cacheProgress?.href === item().davHref
-              && state.cacheProgress?.accountId === account()?.accountId}>
-              <BookCacheProgress progress={state.cacheProgress} />
-            </Show>
-            <Show when={preview()}>
-              {(pending) => (
-                <>
-                  <p class="alert" role="alert">
-                    {pending().mismatchReason === "hash-or-identity" ? "書檔內容雜湊或識別資訊與原版本不同。" : "請確認這是此來源的書檔。"}
-                    連結會保留原有閱讀錨點，內容有差異時，還原位置的精準度可能降低。
-                  </p>
-                  <button type="button" class="btn primary" disabled={busy()}
-                    onClick={() => {
-                      const current = pending();
-                      if ("path" in current) void run(() => relink(item().sourceId, current.path, current));
-                      else void recoverDav(current.input, current);
-                    }}>確認連結並續讀</button>
-                </>
-              )}
-            </Show>
-            <Show when={error()}><p class="alert" role="alert">{error()}</p></Show>
           </>
         )}
       </Show>
