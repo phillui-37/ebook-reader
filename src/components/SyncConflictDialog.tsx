@@ -34,24 +34,26 @@ export function SyncConflictDialog(props: {
         </div>
         <button type="button" class="btn quiet" onClick={props.onClose}>關閉</button>
       </header>
-      <Show when={props.message}><p class="alert" role="alert">{props.message}</p></Show>
-      <Show when={comparison()}>
-        <div class="conflict-columns">
-          <For each={columns()}>
-            {(column) => (
-              <section class="conflict-column">
-                <h3 class="serif">{column.title}</h3>
-                <p>{column.value}</p>
-              </section>
-            )}
-          </For>
-        </div>
-        <p class="meta">採用所選的值。選擇較早的閱讀位置時，會保留該次回跳。</p>
-        <div class="row-actions">
-          <button type="button" class="btn" disabled={props.busy} onClick={() => choose("local")}>採用本機</button>
-          <button type="button" class="btn" disabled={props.busy} onClick={() => choose("remote")}>採用遠端</button>
-        </div>
-      </Show>
+      <div class="overlay-body">
+        <Show when={props.message}><p class="alert" role="alert">{props.message}</p></Show>
+        <Show when={comparison()}>
+          <div class="conflict-columns">
+            <For each={columns()}>
+              {(column) => (
+                <section class="conflict-column">
+                  <h3 class="serif">{column.title}</h3>
+                  <p>{column.value}</p>
+                </section>
+              )}
+            </For>
+          </div>
+          <p class="meta">採用所選的值。選擇較早的閱讀位置時，會保留該次回跳。</p>
+          <div class="row-actions">
+            <button type="button" class="btn" disabled={props.busy} onClick={() => choose("local")}>採用本機</button>
+            <button type="button" class="btn" disabled={props.busy} onClick={() => choose("remote")}>採用遠端</button>
+          </div>
+        </Show>
+      </div>
     </ModalDialog>
   );
 }

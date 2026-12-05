@@ -2,9 +2,13 @@ package xyz.kgy.yeanreader.externalwebview
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -14,6 +18,10 @@ import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -21,6 +29,10 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 import java.lang.ref.WeakReference
 
@@ -49,17 +61,270 @@ class BackResultArgs {
     var accepted: Boolean = false
 }
 
+@InvokeArg
+class SetReadingModeArgs {
+    var reading: Boolean = false
+}
+
 @TauriPlugin
 class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
     companion object {
+        private const val MAX_INCOMING_BOOK_BYTES = 512L * 1024L * 1024L
+
+        private val intentLock = Any()
         private var active: WeakReference<ExternalWebViewPlugin>? = null
+        private var jsListenerReady = false
+        private var pendingOpenFile: Pair<String, String>? = null
 
         fun forActivity(activity: Activity): ExternalWebViewPlugin? =
             active?.get()?.takeIf { it.activity === activity }
+
+        fun handleIncomingIntent(activity: Activity, intent: Intent?) {
+            if (intent == null) return
+            val uri: Uri = when (intent.action) {
+                Intent.ACTION_VIEW -> intent.data ?: return
+                Intent.ACTION_SEND -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                    } ?: return
+                }
+                else -> return
+            }
+            val scheme = uri.scheme?.lowercase(Locale.ROOT)
+            if (scheme != "content" && scheme != "file") return
+
+            val appCtx = activity.applicationContext
+            val explicitMime = intent.type?.lowercase(Locale.ROOT)
+            Thread {
+                try {
+                    val resolver = appCtx.contentResolver
+                    val resolvedMime = (explicitMime?.takeIf { it != "*/*" && it != "application/octet-stream" }
+                        ?: resolver.getType(uri)?.lowercase(Locale.ROOT))
+                    val displayName = queryDisplayName(resolver, uri)
+                    val ext = detectBookExtension(displayName, resolvedMime, uri) ?: return@Thread
+                    val safeFileName = buildSafeDisplayName(displayName, ext)
+
+                    val importDir = File(appCtx.dataDir, "imported-books")
+                    if (!importDir.exists()) importDir.mkdirs()
+                    val tmpFile = File(importDir, "incoming-${UUID.randomUUID()}.$ext.part")
+
+                    val shaHex = try {
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        var totalBytes = 0L
+                        resolver.openInputStream(uri)?.use { input ->
+                            FileOutputStream(tmpFile).use { output ->
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    totalBytes += n
+                                    if (totalBytes > MAX_INCOMING_BOOK_BYTES) {
+                                        throw IllegalStateException("Incoming book exceeds 512 MiB limit")
+                                    }
+                                    digest.update(buf, 0, n)
+                                    output.write(buf, 0, n)
+                                }
+                            }
+                        } ?: return@Thread
+                        if (totalBytes == 0L) {
+                            tmpFile.delete()
+                            return@Thread
+                        }
+                        digest.digest().joinToString("") { "%02x".format(it) }
+                    } catch (err: Exception) {
+                        tmpFile.delete()
+                        throw err
+                    }
+
+                    val destFile = File(importDir, "$shaHex.$ext")
+                    if (destFile.exists()) {
+                        tmpFile.delete()
+                    } else if (!tmpFile.renameTo(destFile)) {
+                        tmpFile.copyTo(destFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+
+                    val pluginToNotify: ExternalWebViewPlugin? = synchronized(intentLock) {
+                        val current = active?.get()
+                        if (jsListenerReady && current != null) {
+                            current
+                        } else {
+                            pendingOpenFile = Pair(destFile.absolutePath, safeFileName)
+                            null
+                        }
+                    }
+                    pluginToNotify?.emitIncomingOpenFile(destFile.absolutePath, safeFileName)
+                } catch (_: Exception) {
+                    // Ignore unreadable or unsupported external URIs safely.
+                }
+            }.start()
+        }
+
+        private fun queryDisplayName(resolver: android.content.ContentResolver, uri: Uri): String? {
+            if (uri.scheme.equals("content", ignoreCase = true)) {
+                try {
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0) {
+                                val name = cursor.getString(idx)?.trim()
+                                if (!name.isNullOrEmpty()) return name
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Fall back to URI lastPathSegment below.
+                }
+            }
+            return uri.lastPathSegment?.substringAfterLast('/')?.trim()?.takeIf { it.isNotEmpty() }
+        }
+
+        private fun detectBookExtension(displayName: String?, mime: String?, uri: Uri): String? {
+            val nameExt = displayName?.substringAfterLast('.', "")?.lowercase(Locale.ROOT)
+            if (nameExt == "epub" || nameExt == "pdf") return nameExt
+            val segExt = uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase(Locale.ROOT)
+            if (segExt == "epub" || segExt == "pdf") return segExt
+            return when (mime) {
+                "application/epub+zip" -> "epub"
+                "application/pdf" -> "pdf"
+                else -> null
+            }
+        }
+
+        private fun buildSafeDisplayName(rawName: String?, ext: String): String {
+            val cleaned = rawName
+                ?.replace('/', '_')
+                ?.replace('\\', '_')
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: "book.$ext"
+            return if (cleaned.lowercase(Locale.ROOT).endsWith(".$ext")) cleaned else "$cleaned.$ext"
+        }
     }
 
+    private var mainWebView: WebView? = null
+    private var readingMode = false
+    private var safeTopPx = 0
+    private var safeRightPx = 0
+    private var safeBottomPx = 0
+    private var safeLeftPx = 0
+
     override fun load(webView: WebView) {
-        active = WeakReference(this)
+        synchronized(intentLock) {
+            active = WeakReference(this)
+            jsListenerReady = false
+        }
+        mainWebView = webView
+        activity.runOnUiThread {
+            val content = activity.findViewById<View>(android.R.id.content)
+            if (content != null) {
+                ViewCompat.setOnApplyWindowInsetsListener(content) { _, insets ->
+                    pushSafeAreaInsets(insets)
+                    insets
+                }
+            }
+            applySystemBars()
+        }
+    }
+
+    private fun emitIncomingOpenFile(path: String, fileName: String) {
+        activity.runOnUiThread {
+            trigger("app-open-local-file", JSObject().apply {
+                put("path", path)
+                put("fileName", fileName)
+            })
+        }
+    }
+
+    @Command
+    fun takePendingOpenFile(invoke: Invoke) {
+        val pending = synchronized(intentLock) {
+            jsListenerReady = true
+            val item = pendingOpenFile
+            pendingOpenFile = null
+            item
+        }
+        val ret = JSObject()
+        if (pending != null) {
+            ret.put("path", pending.first)
+            ret.put("fileName", pending.second)
+        }
+        invoke.resolve(ret)
+    }
+
+    private fun pushSafeAreaInsets(insets: WindowInsetsCompat) {
+        val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+        val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+        val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+        val topPx = if (readingMode) cutout.top else sys.top
+        val rightPx = maxOf(sys.right, cutout.right)
+        val bottomPx = maxOf(nav.bottom, cutout.bottom)
+        val leftPx = maxOf(sys.left, cutout.left)
+
+        safeTopPx = topPx
+        safeRightPx = rightPx
+        safeBottomPx = bottomPx
+        safeLeftPx = leftPx
+
+        val density = activity.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+        val topDp = topPx / density
+        val rightDp = rightPx / density
+        val bottomDp = bottomPx / density
+        val leftDp = leftPx / density
+        val topCss = String.format(Locale.US, "%.2fpx", topDp)
+        val rightCss = String.format(Locale.US, "%.2fpx", rightDp)
+        val bottomCss = String.format(Locale.US, "%.2fpx", bottomDp)
+        val leftCss = String.format(Locale.US, "%.2fpx", leftDp)
+
+        val script = """
+            (() => {
+              const root = document.documentElement;
+              if (!root) return;
+              root.style.setProperty('--safe-top', '$topCss');
+              root.style.setProperty('--safe-right', '$rightCss');
+              root.style.setProperty('--safe-bottom', '$bottomCss');
+              root.style.setProperty('--safe-left', '$leftCss');
+              root.dataset.nativeSafeArea = 'true';
+            })();
+        """.trimIndent()
+        mainWebView?.evaluateJavascript(script, null)
+        trigger("app-safe-area-changed", JSObject().apply {
+            put("top", topDp.toDouble())
+            put("right", rightDp.toDouble())
+            put("bottom", bottomDp.toDouble())
+            put("left", leftDp.toDouble())
+        })
+        webView?.let { attach(it) }
+    }
+
+    fun applySystemBars() {
+        activity.runOnUiThread {
+            val window = activity.window
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (readingMode) {
+                controller.hide(WindowInsetsCompat.Type.statusBars())
+            } else {
+                controller.show(WindowInsetsCompat.Type.statusBars())
+            }
+            val content = activity.findViewById<View>(android.R.id.content) ?: window.decorView
+            ViewCompat.requestApplyInsets(content)
+            ViewCompat.getRootWindowInsets(content)?.let { pushSafeAreaInsets(it) }
+        }
+    }
+
+    @Command
+    fun setReadingMode(invoke: Invoke) {
+        val args = invoke.parseArgs(SetReadingModeArgs::class.java)
+        activity.runOnUiThread {
+            readingMode = args.reading
+            applySystemBars()
+            invoke.resolve(JSObject())
+        }
     }
 
     private var nextBackId = 0
@@ -225,7 +490,12 @@ class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
         val params = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
-        ).apply { topMargin = dpToPx(headerHeight) }
+        ).apply {
+            topMargin = safeTopPx + dpToPx(headerHeight)
+            rightMargin = safeRightPx
+            bottomMargin = safeBottomPx
+            leftMargin = safeLeftPx
+        }
         if (view.parent === parent) {
             view.layoutParams = params
         } else {

@@ -2,7 +2,12 @@
 
 export type WorkStatus = "unread" | "reading" | "read";
 export type ReaderFontFamily = "serif" | "sans";
-export interface ReaderSettings { fontSize: number; fontFamily: ReaderFontFamily }
+export type PageTurnDirection = "auto" | "rtl" | "ltr";
+export interface ReaderSettings {
+  fontSize: number;
+  fontFamily: ReaderFontFamily;
+  pageTurnDirection?: PageTurnDirection;
+}
 export type ReadingDirection = "auto" | "vertical-rl" | "horizontal-tb";
 export type SpreadMode = "paired" | "single" | "unknown";
 export type CheckStatus = "untested" | "pass" | "partial" | "fail";
@@ -335,6 +340,7 @@ export interface ExternalReaderNavigatedPayload {
 }
 
 export type DavPreset = "nextcloud" | "custom";
+export type DavAccountPurpose = "books" | "sync";
 
 interface DavAccountFields {
   accountId: string;
@@ -347,11 +353,13 @@ interface DavAccountFields {
 }
 
 export interface SaveDavAccountInput extends DavAccountFields {
+  purpose?: DavAccountPurpose;
   secret?: string;
   clearSecret?: boolean;
 }
 
 export interface DavAccountPublic extends DavAccountFields {
+  purpose: DavAccountPurpose;
   hasCredential: boolean;
   updatedAt: string;
 }

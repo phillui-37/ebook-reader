@@ -78,7 +78,8 @@ export interface AppStoreState {
   localOpenResult: LocalBookOpenResult | null;
   localContentChanged: boolean;
   bindSourceId: string | null;
-  accounts: DavAccountPublic[];
+  bookAccounts: DavAccountPublic[];
+  syncAccounts: DavAccountPublic[];
   cacheProgress: BookCacheProgress | null;
   syncBackend: SyncNowInput["backend"];
   syncAccountId: string;
@@ -137,6 +138,7 @@ export interface AppStoreActions {
     silentNotice?: boolean,
   ) => Promise<void>;
   triggerLocalImport: (presetPath?: string) => Promise<void>;
+  handleIncomingLocalFile: (path: string, fileName?: string | null) => Promise<void>;
   completeLocalImport: (works: WorkSummary[], source: SourceRecord | null, fallbackTitle: string) => Promise<void>;
   updateWorks: (works: WorkSummary[]) => void;
   updateSettings: (settings: ReaderSettings) => void;
@@ -181,7 +183,8 @@ export function createAppStore(): AppStoreValue {
     localOpenResult: null,
     localContentChanged: false,
     bindSourceId: null,
-    accounts: [],
+    bookAccounts: [],
+    syncAccounts: [],
     cacheProgress: null,
     syncBackend: globalThis.localStorage?.getItem("yean-sync-backend") === "directory" ? "directory" : "webdav",
     syncAccountId: globalThis.localStorage?.getItem("yean-sync-account") ?? "",
@@ -191,11 +194,14 @@ export function createAppStore(): AppStoreValue {
     dialog: { kind: "none" },
   });
 
-  // Sync body[data-mode] with active screen
+  // Sync body[data-mode] and native Android system bars with active screen
   createEffect(
     () => state.screen === "external-reader" || state.screen === "local-reader",
     (isReader) => {
       document.body.dataset.mode = isReader ? "reader" : "standard";
+      void ipc.setReadingMode(isReader).catch((err) => {
+        console.error("setReadingMode error:", err);
+      });
     },
   );
 
@@ -225,6 +231,7 @@ export function createAppStore(): AppStoreValue {
   );
 
   let syncRequest = 0;
+  let accountsRequest = 0;
   let downloadActive = false;
 
   function applySyncState(targetId: string, summary: SyncStateSummary, works?: WorkSummary[]) {
@@ -337,12 +344,31 @@ export function createAppStore(): AppStoreValue {
 
   const actions: AppStoreActions = {
     async reloadDavAccounts() {
-      const accounts = await ipc.listWebdavConfigs();
+      const request = ++accountsRequest;
+      const [bookAccounts, syncAccounts] = await Promise.all([
+        ipc.listWebdavConfigs("books"),
+        ipc.listWebdavConfigs("sync"),
+      ]);
+      if (request !== accountsRequest) return;
+      const currentSyncId = state.syncAccountId;
+      let nextSyncAccountId = currentSyncId;
+      if (!currentSyncId) {
+        nextSyncAccountId = syncAccounts[0]?.accountId ?? "";
+      } else if (!syncAccounts.some((account) => account.accountId === currentSyncId)) {
+        const prefix = `${currentSyncId}::sync-`;
+        const migrated = syncAccounts.filter((account) =>
+          account.accountId === `${currentSyncId}::sync`
+          || (account.accountId.startsWith(prefix) && /^\d+$/u.test(account.accountId.slice(prefix.length))),
+        );
+        nextSyncAccountId = migrated.length === 1 ? migrated[0].accountId : "";
+      }
+      if (nextSyncAccountId !== currentSyncId) {
+        globalThis.localStorage?.setItem("yean-sync-account", nextSyncAccountId);
+      }
       setState((draft) => {
-        draft.accounts = accounts;
-        if (!accounts.some((account) => account.accountId === draft.syncAccountId)) {
-          draft.syncAccountId = accounts[0]?.accountId ?? "";
-        }
+        draft.bookAccounts = bookAccounts;
+        draft.syncAccounts = syncAccounts;
+        draft.syncAccountId = nextSyncAccountId;
       });
     },
 
@@ -402,7 +428,7 @@ export function createAppStore(): AppStoreValue {
 
     syncTargetId() {
       if (state.syncBackend === "directory") return `directory:${state.syncDirectory.trim()}`;
-      const account = state.accounts.find((item) => item.accountId === state.syncAccountId);
+      const account = state.syncAccounts.find((item) => item.accountId === state.syncAccountId);
       if (!account) return "webdav";
       const url = new URL(account.baseUrl || DEFAULT_NEXTCLOUD_URL);
       return JSON.stringify(["webdav", account.accountId, account.preset, url.href, account.username, account.syncHref]);
@@ -853,6 +879,50 @@ export function createAppStore(): AppStoreValue {
         fileInput.click();
       } catch (err) {
         actions.setNotice(`讀取檔案失敗：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+
+    async handleIncomingLocalFile(path: string, fileName?: string | null) {
+      const cleanPath = path.trim();
+      if (!cleanPath) return;
+      try {
+        if (state.boot.works.length === 0) {
+          await actions.reloadState();
+        }
+        const label = fileName?.trim() || cleanPath.split(/[\\/]/).pop() || "書檔";
+        actions.setNotice(`正在開啟「${label}」...`);
+        const resp = await ipc.inspectLocalFile(cleanPath, fileName ?? null);
+        const exact = resp.candidates.find((c) => c.kind === "exact-source-hash" && c.sourceId);
+        if (exact?.sourceId) {
+          let existingSource: SourceRecord | null = null;
+          for (const work of state.boot.works) {
+            for (const edition of work.editions) {
+              const found = edition.sources.find((s) => s.sourceId === exact.sourceId);
+              if (found) {
+                existingSource = found;
+                break;
+              }
+            }
+            if (existingSource) break;
+          }
+          if (existingSource) {
+            setState((draft) => {
+              draft.notice = "";
+              draft.dialog = { kind: "none" };
+            });
+            await actions.openLocalReaderForSource(existingSource);
+            return;
+          }
+        }
+        if (state.screen !== "library") {
+          await actions.switchScreen("library");
+        }
+        setState((draft) => {
+          draft.notice = "";
+          draft.dialog = { kind: "local-import", response: resp };
+        });
+      } catch (err) {
+        actions.setNotice(`無法開啟外部檔案：${err instanceof Error ? err.message : String(err)}`);
       }
     },
 

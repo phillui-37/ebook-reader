@@ -10,7 +10,7 @@ use dav_server::{client, DavServer};
 use lopdf::{dictionary, Document, Object};
 use reader_core::cache::BookCache;
 use reader_core::local::{inspect_local_file, load_epub_chapter, load_txt_document, sha256_bytes};
-use reader_core::types::{DavAccountInput, DavPreset};
+use reader_core::types::{DavAccountInput, DavAccountPurpose, DavPreset};
 use reader_core::webdav::{collection_url, WebDavConfig};
 use reader_core::{CoreError, ReaderStore};
 use tempfile::tempdir;
@@ -215,9 +215,10 @@ fn migration_preserves_stage2_database_and_account_updates_keep_secret() {
     }
     let store = ReaderStore::open(&path, None).unwrap();
     let input = |secret: &str, clear_secret| DavAccountInput {
-        account_id: "account".into(), name: "Nextcloud".into(), preset: DavPreset::Nextcloud,
-        base_url: String::new(), book_root_href: String::new(), sync_href: "progress-v1.json".into(),
-        username: "name+字@domain".into(), secret: secret.into(), clear_secret,
+        account_id: "account".into(), name: "Nextcloud".into(), purpose: DavAccountPurpose::Books,
+        preset: DavPreset::Nextcloud, base_url: String::new(), book_root_href: String::new(),
+        sync_href: "progress-v1.json".into(), username: "name+字@domain".into(),
+        secret: secret.into(), clear_secret,
     };
     assert!(store.save_dav_account(input("password", false)).unwrap().has_credential);
     assert!(store.save_dav_account(input("", false)).unwrap().has_credential);
@@ -241,8 +242,8 @@ fn never_follows_redirects_with_credentials() {
 
 fn account(base_url: &str) -> DavAccountInput {
     DavAccountInput {
-        account_id: "a".into(), name: "Test DAV".into(), preset: DavPreset::Custom,
-        base_url: base_url.into(), book_root_href: "books".into(),
+        account_id: "a".into(), name: "Test DAV".into(), purpose: DavAccountPurpose::Books,
+        preset: DavPreset::Custom, base_url: base_url.into(), book_root_href: "books".into(),
         sync_href: "progress-v1.json".into(), username: "reader".into(),
         secret: String::new(), clear_secret: false,
     }
@@ -518,4 +519,153 @@ fn directory_cache_metadata_defers_blob_hashing_until_open() {
 
     fs::remove_file(&cached.path).unwrap();
     assert!(cache.list_cached_metadata(&store, "owner").unwrap().is_empty());
+}
+
+#[test]
+fn book_store_and_sync_webdav_configs_are_isolated_and_legacy_db_migrates() {
+    use reader_core::webdav::WebDavClient;
+
+    let tmp = tempdir().unwrap();
+    let server = DavServer::new();
+    let base = format!("{}dav/", server.origin);
+
+    // 1. Fresh DB: books and sync accounts are strictly separated by purpose.
+    let store = ReaderStore::open(&tmp.path().join("isolated.db"), None).unwrap();
+    let cache = BookCache::new(tmp.path()).unwrap();
+    let mut book_input = account(&base);
+    book_input.account_id = "books-1".into();
+    book_input.name = "Books Server".into();
+    book_input.purpose = DavAccountPurpose::Books;
+    book_input.sync_href = String::new();
+    store.save_dav_account(book_input).unwrap();
+
+    // Sync config must require a file path for sync_href.
+    for bad_sync_href in ["", "/", "folder/"] {
+        let bad = DavAccountInput {
+            account_id: "sync-bad".into(),
+            name: "Bad Sync".into(),
+            purpose: DavAccountPurpose::Sync,
+            preset: DavPreset::Custom,
+            base_url: base.clone(),
+            book_root_href: String::new(),
+            sync_href: bad_sync_href.into(),
+            username: "sync-user".into(),
+            secret: "sync-pass".into(),
+            clear_secret: false,
+        };
+        assert!(matches!(store.save_dav_account(bad), Err(CoreError::InvalidDavPath)));
+    }
+
+    let sync_input = DavAccountInput {
+        account_id: "sync-1".into(),
+        name: "Sync Server".into(),
+        purpose: DavAccountPurpose::Sync,
+        preset: DavPreset::Custom,
+        base_url: base.clone(),
+        book_root_href: "nonexistent-book-root".into(),
+        sync_href: ".yean-reader/progress-v1.json".into(),
+        username: "sync-user".into(),
+        secret: "sync-pass".into(),
+        clear_secret: false,
+    };
+    let saved_sync = store.save_dav_account(sync_input).unwrap();
+    assert_eq!(saved_sync.purpose, DavAccountPurpose::Sync);
+    assert!(saved_sync.has_credential);
+
+    // Purpose-filtered listing isolates book store vs sync accounts.
+    let books = store.list_dav_accounts_by_purpose(Some(DavAccountPurpose::Books)).unwrap();
+    let syncs = store.list_dav_accounts_by_purpose(Some(DavAccountPurpose::Sync)).unwrap();
+    assert_eq!(books.len(), 1);
+    assert_eq!(books[0].account_id, "books-1");
+    assert_eq!(syncs.len(), 1);
+    assert_eq!(syncs[0].account_id, "sync-1");
+
+    // Mutating an account's purpose in place is rejected.
+    let cross_overwrite = DavAccountInput {
+        account_id: "books-1".into(),
+        name: "Hijack".into(),
+        purpose: DavAccountPurpose::Sync,
+        preset: DavPreset::Custom,
+        base_url: base.clone(),
+        book_root_href: String::new(),
+        sync_href: "progress.json".into(),
+        username: "reader".into(),
+        secret: String::new(),
+        clear_secret: false,
+    };
+    assert!(matches!(store.save_dav_account(cross_overwrite), Err(CoreError::PreconditionFailed)));
+
+    // Sync connection test probes collection root even when book_root_href does not exist.
+    let sync_client = WebDavClient::new(store.dav_config("sync-1").unwrap().unwrap()).unwrap();
+    assert_eq!(sync_client.test_sync_connection().unwrap().status, 207);
+
+    // Updating sync account never invalidates cached books for the book store account.
+    server.state.lock().unwrap().files.insert("/dav/books/novel.txt".into(), b"chapter 1".to_vec());
+    let book_client = WebDavClient::new(store.dav_config("books-1").unwrap().unwrap()).unwrap();
+    cache.ensure_cached(&store, &book_client, "books-1", "novel.txt", None, None, None, false, |_, _| {}).unwrap();
+    store.save_dav_account(DavAccountInput {
+        account_id: "sync-1".into(),
+        name: "Sync Server Updated".into(),
+        purpose: DavAccountPurpose::Sync,
+        preset: DavPreset::Custom,
+        base_url: base.clone(),
+        book_root_href: String::new(),
+        sync_href: "sync/v2.json".into(),
+        username: "sync-user".into(),
+        secret: String::new(),
+        clear_secret: false,
+    }).unwrap();
+    assert!(cache.resolve_cached_path(&store, "books-1", "novel.txt").unwrap().is_some());
+    assert_eq!(store.dav_config("sync-1").unwrap().unwrap().secret, "sync-pass");
+
+    // 2. Legacy DB without `purpose` column migrates shared accounts into independent book + sync records.
+    let legacy_path = tmp.path().join("legacy-shared.db");
+    ReaderStore::open(&legacy_path, None).unwrap();
+    let conn = rusqlite::Connection::open(&legacy_path).unwrap();
+    let legacy_target = r#"["webdav","legacy-1","custom","https://dav.example/","lee","/.yean-reader/progress-v1.json"]"#;
+    conn.execute_batch(r#"
+        DROP TABLE dav_accounts;
+        CREATE TABLE dav_accounts (
+            account_id TEXT PRIMARY KEY, name TEXT NOT NULL, preset TEXT NOT NULL,
+            base_url TEXT NOT NULL, book_root_href TEXT NOT NULL, sync_href TEXT NOT NULL,
+            username TEXT NOT NULL, secret TEXT NOT NULL, updated_at TEXT NOT NULL,
+            collection_generation INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT INTO dav_accounts(account_id,name,preset,base_url,book_root_href,sync_href,username,secret,updated_at)
+          VALUES('legacy-1','My Cloud','custom','https://dav.example/','books/','/.yean-reader/progress-v1.json','lee','legacy-secret','ts');
+    "#).unwrap();
+    conn.execute(
+        "INSERT INTO sync_baselines(target_id,revision,snapshot_json,synced_at) VALUES(?1,'rev-1','{}','ts')",
+        [legacy_target],
+    ).unwrap();
+    drop(conn);
+
+    // Open twice to confirm idempotency.
+    for _ in 0..2 {
+        let migrated = ReaderStore::open(&legacy_path, None).unwrap();
+        let migrated_books = migrated.list_dav_accounts_by_purpose(Some(DavAccountPurpose::Books)).unwrap();
+        let migrated_syncs = migrated.list_dav_accounts_by_purpose(Some(DavAccountPurpose::Sync)).unwrap();
+        assert_eq!(migrated_books.len(), 1);
+        assert_eq!(migrated_books[0].account_id, "legacy-1");
+        assert_eq!(migrated_books[0].book_root_href, "books/");
+        assert_eq!(migrated_books[0].sync_href, "");
+        assert!(migrated_books[0].has_credential);
+        assert_eq!(migrated.dav_config("legacy-1").unwrap().unwrap().secret, "legacy-secret");
+
+        assert_eq!(migrated_syncs.len(), 1);
+        assert_eq!(migrated_syncs[0].account_id, "legacy-1::sync");
+        assert_eq!(migrated_syncs[0].book_root_href, "");
+        assert_eq!(migrated_syncs[0].sync_href, "/.yean-reader/progress-v1.json");
+        assert!(migrated_syncs[0].has_credential);
+        assert_eq!(migrated.dav_config("legacy-1::sync").unwrap().unwrap().secret, "legacy-secret");
+    }
+
+    let verify_conn = rusqlite::Connection::open(&legacy_path).unwrap();
+    let rewritten_target: String = verify_conn
+        .query_row("SELECT target_id FROM sync_baselines", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        rewritten_target,
+        r#"["webdav","legacy-1::sync","custom","https://dav.example/","lee","/.yean-reader/progress-v1.json"]"#
+    );
 }

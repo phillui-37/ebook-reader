@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import { ipc, onBookCacheProgress } from "../ipc.ts";
 import { createMockStage3 } from "../mock-stage3.ts";
@@ -124,7 +126,7 @@ test("mock progress emits unknown-size downloads and preserves a verified stale 
 
 test("offline sync preserves pending work and retries to convergence on both storage backends", async () => {
   const accountId = "sync-account";
-  await ipc.saveWebdavConfig({ ...CONFIG, accountId });
+  await ipc.saveWebdavConfig({ ...CONFIG, accountId, purpose: "sync" });
   for (const config of [
     { targetId: "directory-convergence", backend: "directory", directoryPath: "test-folder" },
     { targetId: "webdav-convergence", backend: "webdav", accountId },
@@ -371,4 +373,71 @@ test("WebDAV rechecks the bytes at the same href and uses identity when both has
   assert.equal(confirmed.confirmationRequired, false);
   assert.equal(source.fileHash, hash);
   assert.deepEqual(source.position, original.position);
+});
+
+test("WebDAV book store and sync configs are strictly isolated by purpose", async () => {
+  const bookAccount = await ipc.saveWebdavConfig({
+    ...CONFIG,
+    accountId: "isolated-books",
+    name: "Book Server",
+    purpose: "books",
+    bookRootHref: "/books",
+    syncHref: "",
+  });
+  const syncAccount = await ipc.saveWebdavConfig({
+    ...CONFIG,
+    accountId: "isolated-sync",
+    name: "Sync Server",
+    purpose: "sync",
+    baseUrl: "https://sync.example/dav/",
+    preset: "custom",
+    bookRootHref: "",
+    syncHref: "/conf/progress.json",
+  });
+  assert.equal(bookAccount.purpose, "books");
+  assert.equal(syncAccount.purpose, "sync");
+
+  const books = await ipc.listWebdavConfigs("books");
+  const syncs = await ipc.listWebdavConfigs("sync");
+  assert.ok(books.some((item) => item.accountId === "isolated-books"));
+  assert.ok(!books.some((item) => item.accountId === "isolated-sync"));
+  assert.ok(syncs.some((item) => item.accountId === "isolated-sync"));
+  assert.ok(!syncs.some((item) => item.accountId === "isolated-books"));
+
+  // Cross-purpose operations and in-place purpose mutation must be rejected.
+  await assert.rejects(
+    ipc.listWebdavDirectory("isolated-sync", ""),
+    /\[preconditionFailed\]/u,
+  );
+  await assert.rejects(
+    ipc.syncNow({ targetId: "bad-purpose", backend: "webdav", accountId: "isolated-books" }),
+    /\[preconditionFailed\]/u,
+  );
+  await assert.rejects(
+    ipc.saveWebdavConfig({ ...CONFIG, accountId: "isolated-books", purpose: "sync" }),
+    /\[preconditionFailed\]/u,
+  );
+  await assert.rejects(
+    ipc.saveWebdavConfig({ ...CONFIG, accountId: "bad-sync-path", purpose: "sync", syncHref: "/folder/" }),
+    /\[invalidDavPath\]/u,
+  );
+});
+
+test("WebDavScreen, SyncScreen, and MissingContentDialog keep book store and sync configs separated", () => {
+  const root = process.cwd();
+  const webdavScreen = fs.readFileSync(path.join(root, "src/screens/WebDavScreen.tsx"), "utf8");
+  const syncScreen = fs.readFileSync(path.join(root, "src/screens/SyncScreen.tsx"), "utf8");
+  const missingDialog = fs.readFileSync(path.join(root, "src/components/MissingContentDialog.tsx"), "utf8");
+
+  assert.match(webdavScreen, /state\.bookAccounts/);
+  assert.doesNotMatch(webdavScreen, /state\.syncAccounts|進度同步路徑/);
+  assert.match(webdavScreen, /purpose:\s*"books"/);
+
+  assert.match(syncScreen, /state\.syncAccounts/);
+  assert.match(syncScreen, /purpose:\s*"sync"/);
+  assert.match(syncScreen, /進度同步路徑/);
+  assert.doesNotMatch(syncScreen, /switchScreen\("webdav"\)|書庫根路徑/);
+
+  assert.match(missingDialog, /state\.bookAccounts/);
+  assert.doesNotMatch(missingDialog, /syncAccountId|syncAccounts/);
 });

@@ -1,7 +1,7 @@
 import { buildNextcloudDavUrl, validateCustomDavUrl } from "./stage3-helpers.ts";
 import type {
   BookCacheProgress, CachedBookEntry, CacheWebDavBookInput, CacheWebDavBookResponse,
-  ConflictChoice, DavAccountPublic, DavDirectoryEntry, DavDirectoryListing, LocalInspectionResponse,
+  ConflictChoice, DavAccountPublic, DavAccountPurpose, DavDirectoryEntry, DavDirectoryListing, LocalInspectionResponse,
   SaveDavAccountInput, SourcePosition, SourceRecord, RecoveryConfirmation, RecoveryPreview, SyncConflictRecord, SyncNowInput, SyncStateSummary, WorkSummary,
 } from "./types.ts";
 
@@ -77,9 +77,12 @@ export function createMockStage3(
   let offline = false;
   let revision = 0;
 
-  function account(id: string): DavAccountPublic {
+  function account(id: string, expectedPurpose?: DavAccountPurpose): DavAccountPublic {
     const config = accounts.get(id);
     if (!config) throw error("notFound", "找不到 WebDAV 帳戶。");
+    if (expectedPurpose && config.purpose !== expectedPurpose) {
+      throw error("preconditionFailed", "WebDAV 帳戶用途不符。");
+    }
     return config;
   }
 
@@ -151,7 +154,7 @@ export function createMockStage3(
 
   function sync(input: SyncNowInput) {
     requireOnline();
-    if (input.backend === "webdav") account(input.accountId ?? "");
+    if (input.backend === "webdav") account(input.accountId ?? "", "sync");
     const t = target(input.targetId);
     const local = capture();
     const merged = new Map(t.remote);
@@ -195,24 +198,37 @@ export function createMockStage3(
   }
 
   return {
-    listAccounts: () => copy([...accounts.values()].sort((a, b) => a.name.localeCompare(b.name) || a.accountId.localeCompare(b.accountId))),
+    listAccounts: (purpose?: DavAccountPurpose) => copy(
+      [...accounts.values()]
+        .filter((entry) => !purpose || entry.purpose === purpose)
+        .sort((a, b) => a.name.localeCompare(b.name) || a.accountId.localeCompare(b.accountId)),
+    ),
     getAccount: (id: string) => copy(accounts.get(id) ?? null),
     saveAccount(input: SaveDavAccountInput): DavAccountPublic {
       const { secret, clearSecret, accountId, name, preset, baseUrl, bookRootHref, syncHref, username } = input;
+      const purpose: DavAccountPurpose = input.purpose ?? "books";
+      const old = accounts.get(accountId);
+      if (old && old.purpose !== purpose) {
+        throw error("preconditionFailed", "無法變更既有 WebDAV 設定的用途。");
+      }
       const url = validateCustomDavUrl(baseUrl || (preset === "nextcloud" ? buildNextcloudDavUrl("", username) : ""), Boolean(username || secret));
       const endpoint = preset === "nextcloud" ? buildNextcloudDavUrl(baseUrl, username) : url.href;
       safeHref(bookRootHref);
       safeHref(syncHref);
-      const old = accounts.get(accountId);
+      if (purpose === "sync" && (!syncHref.replace(/^\/+|\/+$/gu, "") || syncHref.endsWith("/"))) {
+        throw error("invalidDavPath", "進度同步路徑必須指向檔案。");
+      }
       const oldEndpoint = old && (old.preset === "nextcloud" ? buildNextcloudDavUrl(old.baseUrl, old.username) : new URL(old.baseUrl).href);
       const hasCredential = !clearSecret && (Boolean(secret) || Boolean(
         old?.hasCredential && old.username === username && oldEndpoint && new URL(oldEndpoint).origin === url.origin,
       ));
       validateCustomDavUrl(url.href, Boolean(username || hasCredential));
-      if (old && (oldEndpoint !== endpoint || old.bookRootHref !== bookRootHref || old.username !== username || old.preset !== preset)) {
+      if (purpose === "books" && old && (oldEndpoint !== endpoint || old.bookRootHref !== bookRootHref || old.username !== username || old.preset !== preset)) {
         for (const [key, { entry }] of cache) if (entry.accountId === accountId) cache.delete(key);
       }
-      const next = { accountId, name, preset, baseUrl, bookRootHref, syncHref, username, hasCredential, updatedAt: TICK };
+      const next: DavAccountPublic = {
+        accountId, name, purpose, preset, baseUrl, bookRootHref, syncHref, username, hasCredential, updatedAt: TICK,
+      };
       accounts.set(accountId, next);
       return copy(next);
     },
@@ -223,7 +239,7 @@ export function createMockStage3(
     },
     listDirectory(accountId: string, href: string): DavDirectoryListing {
       requireOnline();
-      account(accountId);
+      account(accountId, "books");
       const dir = safeHref(href);
       if (dir && !BOOKS.some((book) => book.isCollection && book.href === dir + "/")) {
         throw error("notFound", "找不到 WebDAV 資料夾。");
@@ -254,7 +270,7 @@ export function createMockStage3(
       };
       emit("queued");
       try {
-        const configured = account(accountId);
+        const configured = account(accountId, "books");
         const book = BOOKS.find((item) => !item.isCollection && item.href === safeHref(href));
         if (!book) throw error("notFound", "找不到 WebDAV 書籍。");
         const key = JSON.stringify([accountId, book.href]);
@@ -293,7 +309,7 @@ export function createMockStage3(
           }
         }
         if (!cached) throw error(refreshError ?? "notFound", "無法取得 WebDAV 書籍。");
-        if (account(accountId) !== configured) throw error("preconditionFailed", "WebDAV 帳戶已變更。");
+        if (account(accountId, "books") !== configured) throw error("preconditionFailed", "WebDAV 帳戶已變更。");
         const { inspected } = cached;
         const info = inspected.inspection;
         const entry = { ...cached.entry, stale: Boolean(refreshError) };

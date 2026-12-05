@@ -197,11 +197,10 @@ export function RelationDialog() {
                   </select>
                 </label>
               </div>
+            </form>
 
-              <div
-                class="row-actions"
-                style={{ "justify-content": "flex-end", "margin-top": "8px" }}
-              >
+            <div class="overlay-foot" style={{ "justify-content": "flex-end" }}>
+              <div class="row-actions">
                 <button
                   type="button"
                   class="btn"
@@ -210,11 +209,11 @@ export function RelationDialog() {
                 >
                   取消
                 </button>
-                <button type="submit" class="btn primary">
+                <button type="submit" form="form-relation" class="btn primary">
                   確認加入書架
                 </button>
               </div>
-            </form>
+            </div>
           </>
         )}
       </Show>

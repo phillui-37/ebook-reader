@@ -24,10 +24,72 @@ fn find_seed_profiles_dir(app: &tauri::App, exe_dir: Option<&std::path::Path>) -
     candidates.into_iter().find(|p| p.join("bilinovel.json").exists())
 }
 
+fn epub_error_response(status: u16, msg: &str) -> tauri::http::Response<Vec<u8>> {
+    tauri::http::Response::builder()
+        .status(status)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(msg.as_bytes().to_vec())
+        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_external_webview::init())
+        .register_asynchronous_uri_scheme_protocol("epub", |ctx, req, responder| {
+            // Only the trusted main reader webview may access local EPUB image assets.
+            if ctx.webview_label() != "main" {
+                responder.respond(epub_error_response(403, "Forbidden"));
+                return;
+            }
+            if req.method() != tauri::http::Method::GET {
+                responder.respond(epub_error_response(405, "Method Not Allowed"));
+                return;
+            }
+            let raw_path = req.uri().path().trim_start_matches('/').to_string();
+            let mut parts = raw_path.splitn(3, '/');
+            let (Some(source_id), Some(cache_tag), Some(entry_path)) = (
+                parts.next().map(str::to_string),
+                parts.next().map(str::to_string),
+                parts.next().map(str::to_string),
+            ) else {
+                responder.respond(epub_error_response(400, "Invalid EPUB asset URL"));
+                return;
+            };
+            let app_handle = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let adapter = app_handle.state::<BackendAdapter>();
+                let path = match adapter.resolve_epub_source_for_protocol(&source_id, &cache_tag) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let status = if e.contains("只允許") { 403 } else { 404 };
+                        responder.respond(epub_error_response(status, &e));
+                        return;
+                    }
+                };
+                match reader_core::local::read_epub_image_asset(&path, &entry_path) {
+                    Ok((bytes, mime)) => {
+                        let resp = tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", mime)
+                            .header("Cache-Control", "private, max-age=3600, immutable")
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("X-Content-Type-Options", "nosniff")
+                            .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+                            .body(bytes)
+                            .unwrap_or_else(|_| epub_error_response(500, "Failed to build response"));
+                        responder.respond(resp);
+                    }
+                    Err(reader_core::CoreError::UnsupportedFormat { detail, .. }) => {
+                        responder.respond(epub_error_response(403, &detail));
+                    }
+                    Err(e) => {
+                        responder.respond(epub_error_response(404, &e.to_string()));
+                    }
+                }
+            });
+        })
         .setup(|app| {
             let win_cfg = app
                 .config()
@@ -117,6 +179,8 @@ pub fn run() {
             backend_adapter::close_external_reader,
             backend_adapter::external_reader_back,
             backend_adapter::finish_system_back,
+            backend_adapter::set_reading_mode,
+            backend_adapter::take_pending_open_file,
             backend_adapter::probe_external_page,
             backend_adapter::upsert_source_and_position,
             backend_adapter::restore_external_position,

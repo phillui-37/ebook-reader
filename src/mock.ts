@@ -528,7 +528,7 @@ function mockPdfBytes(): ArrayBuffer {
 export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
   await new Promise((r) => setTimeout(r, 60));
   switch (cmd) {
-    case "list_webdav_configs": return stage3.listAccounts();
+    case "list_webdav_configs": return stage3.listAccounts(args?.purpose);
     case "get_webdav_config": return stage3.getAccount(args.accountId);
     case "save_webdav_config": return stage3.saveAccount(args.input);
     case "test_webdav_connection": return stage3.testConnection(args.accountId);
@@ -590,6 +590,10 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
       return { handled: mockBackHistory.shift() ?? false };
     case "finish_system_back":
       return;
+    case "set_reading_mode":
+      return;
+    case "take_pending_open_file":
+      return null;
     case "close_external_reader":
       currentUrl = "";
       return undefined;
@@ -636,7 +640,7 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
       return null;
     case "import_local_file_bytes":
     case "inspect_local_file": {
-      const fileName = String(args.fileName || args.path || "sample.txt").split(/[\\/]/).pop() || "sample.txt";
+      const fileName = String(args.displayName || args.fileName || args.path || "sample.txt").split(/[\\/]/).pop() || "sample.txt";
       const ext = fileName.split(".").pop()?.toLowerCase() || "txt";
       if (ext !== "epub" && ext !== "pdf" && ext !== "txt") {
         throw new Error("[unsupportedFormat] 請選擇 EPUB、PDF 或 TXT。");

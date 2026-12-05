@@ -3,8 +3,8 @@ use reader_core::cache::CacheResult;
 use reader_core::sync::{self, ConflictChoice, DirectorySyncAdapter, SyncOutcome, SyncStateSummary, WebDavSyncAdapter};
 use reader_core::webdav::WebDavClient;
 use reader_core::{
-    local, CoreError, DavAccountInput, DavAccountPublic, DavConnectionStatus, DavEntry,
-    LocalInspectionResponse, ReaderStore, WorkSummary,
+    local, CoreError, DavAccountInput, DavAccountPublic, DavAccountPurpose, DavConnectionStatus,
+    DavEntry, LocalInspectionResponse, ReaderStore, WorkSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -28,8 +28,18 @@ pub(super) async fn run<T: Send + 'static>(
     .map_err(|err| ipc_error(CoreError::Io(std::io::Error::other(err))))?
 }
 
-fn client(store: &ReaderStore, id: &str) -> Result<WebDavClient, CoreError> {
-    WebDavClient::new(store.dav_config(id)?.ok_or_else(|| CoreError::NotFound("WebDAV account".into()))?)
+fn client_for_purpose(
+    store: &ReaderStore,
+    id: &str,
+    expected: DavAccountPurpose,
+) -> Result<WebDavClient, CoreError> {
+    let (config, purpose) = store
+        .dav_config_with_purpose(id)?
+        .ok_or_else(|| CoreError::NotFound("WebDAV account".into()))?;
+    if purpose != expected {
+        return Err(CoreError::PreconditionFailed);
+    }
+    WebDavClient::new(config)
 }
 
 fn check_online(store: &ReaderStore) -> Result<(), CoreError> {
@@ -47,8 +57,11 @@ pub(crate) struct DavBinding {
 }
 
 #[tauri::command]
-pub async fn list_webdav_configs(adapter: State<'_, BackendAdapter>) -> Result<Vec<DavAccountPublic>, String> {
-    run(&adapter, |store, _| store.list_dav_accounts().map_err(ipc_error)).await
+pub async fn list_webdav_configs(
+    purpose: Option<DavAccountPurpose>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<Vec<DavAccountPublic>, String> {
+    run(&adapter, move |store, _| store.list_dav_accounts_by_purpose(purpose).map_err(ipc_error)).await
 }
 
 #[tauri::command]
@@ -67,7 +80,16 @@ pub async fn save_webdav_config(input: DavAccountInput, adapter: State<'_, Backe
 pub async fn test_webdav_connection(account_id: String, adapter: State<'_, BackendAdapter>) -> Result<DavConnectionStatus, String> {
     run(&adapter, move |store, _| {
         check_online(&store).map_err(ipc_error)?;
-        client(&store, &account_id).and_then(|dav| dav.test_connection()).map_err(ipc_error)
+        let (config, purpose) = store
+            .dav_config_with_purpose(&account_id)
+            .map_err(ipc_error)?
+            .ok_or_else(|| ipc_error(CoreError::NotFound("WebDAV account".into())))?;
+        let dav = WebDavClient::new(config).map_err(ipc_error)?;
+        match purpose {
+            DavAccountPurpose::Books => dav.test_connection(),
+            DavAccountPurpose::Sync => dav.test_sync_connection(),
+        }
+        .map_err(ipc_error)
     }).await
 }
 
@@ -97,7 +119,7 @@ pub async fn list_webdav_directory(
     let cache = adapter.book_cache.clone();
     run(&adapter, move |store, _| {
         check_online(&store).map_err(ipc_error)?;
-        let dav = client(&store, &account_id).map_err(ipc_error)?;
+        let dav = client_for_purpose(&store, &account_id, DavAccountPurpose::Books).map_err(ipc_error)?;
         let metadata = cache.list_cached_metadata(&store, &account_id).map_err(ipc_error)?;
         let entries = dav.list_depth_one(&href).map_err(ipc_error)?.into_iter().map(|remote| {
             let local = metadata.get(remote.href.trim_start_matches('/')).filter(|_| !remote.is_collection);
@@ -160,7 +182,7 @@ pub async fn cache_webdav_book(
         (app.clone(), request_id.clone(), account_id.clone(), href.clone());
     let cache = adapter.book_cache.clone();
     let result = run(&adapter, move |mut store, _| {
-        let dav = client(&store, &worker_account).map_err(ipc_error)?;
+        let dav = client_for_purpose(&store, &worker_account, DavAccountPurpose::Books).map_err(ipc_error)?;
         let emit = |state, received_bytes, total_bytes| {
             let _ = worker_app.emit("book-cache-progress", CacheProgress {
                 request_id: &worker_request, account_id: &worker_account, href: &worker_href,
@@ -263,7 +285,37 @@ pub async fn sync_now(
         let outcome = match backend {
             SyncBackend::Webdav => {
                 let id = account_id.as_deref().ok_or_else(|| ipc_error(CoreError::NotFound("WebDAV account".into())))?;
-                let dav = client(&store, id).map_err(ipc_error)?;
+                let (config, purpose) = store
+                    .dav_config_with_purpose(id)
+                    .map_err(ipc_error)?
+                    .ok_or_else(|| ipc_error(CoreError::NotFound("WebDAV account".into())))?;
+                if purpose != DavAccountPurpose::Sync {
+                    return Err(ipc_error(CoreError::PreconditionFailed));
+                }
+                if let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(&target_id) {
+                    if parsed.first().and_then(|v| v.as_str()) == Some("webdav") {
+                        let preset_str = match config.preset {
+                            reader_core::DavPreset::Nextcloud => "nextcloud",
+                            reader_core::DavPreset::Custom => "custom",
+                        };
+                        let expected_base = if config.base_url.is_empty() {
+                            reader_core::webdav::DEFAULT_NEXTCLOUD_ORIGIN
+                        } else {
+                            config.base_url.as_str()
+                        };
+                        let matches = parsed.len() == 6
+                            && parsed[1].as_str() == Some(id)
+                            && parsed[2].as_str() == Some(preset_str)
+                            && parsed[3].as_str().and_then(|u| url::Url::parse(u).ok())
+                                == url::Url::parse(expected_base).ok()
+                            && parsed[4].as_str() == Some(config.username.as_str())
+                            && parsed[5].as_str() == Some(config.sync_href.as_str());
+                        if !matches {
+                            return Err(ipc_error(CoreError::PreconditionFailed));
+                        }
+                    }
+                }
+                let dav = WebDavClient::new(config).map_err(ipc_error)?;
                 sync::sync_with_adapter(&store, &WebDavSyncAdapter::new(&target_id, dav), &device_id)
             }
             SyncBackend::Directory => {
