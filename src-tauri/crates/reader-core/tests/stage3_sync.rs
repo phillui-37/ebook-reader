@@ -7,7 +7,7 @@ use reader_core::sync::{
     ExpectedRevision, ProgressSyncAdapter, SyncRevision, SyncSnapshot, VersionedSnapshot,
     WebDavSyncAdapter,
 };
-use reader_core::types::{DavAccountInput, DavPreset};
+use reader_core::types::{DavAccountInput, DavAccountPurpose, DavPreset};
 use reader_core::{
     CoreError, PositionPrecision, ReaderStore, ReadingDirection, SourcePosition, SourceRelation,
     SpreadMode, UpsertSourceInput, WorkStatus,
@@ -62,7 +62,8 @@ fn scenario(adapter: &dyn ProgressSyncAdapter) {
     a.bind_dav_source("shared", "dav-private-identifier", "shelf/book.pdf").unwrap();
     a.save_local_position("shared", position(10), None).unwrap();
     let public = a.save_dav_account(DavAccountInput {
-        account_id: "dav-private-identifier".into(), name: "Private".into(), preset: DavPreset::Custom,
+        account_id: "dav-private-identifier".into(), name: "Private".into(),
+        purpose: DavAccountPurpose::Books, preset: DavPreset::Custom,
         base_url: "https://dav-private-host.example/dav/".into(), book_root_href: "shelf".into(),
         sync_href: "progress-v1.json".into(), username: "private-user".into(),
         secret: "private-password".into(), clear_secret: false,

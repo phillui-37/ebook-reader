@@ -1,8 +1,32 @@
-import { createMemo, createSignal, For, Show, useContext } from "solid-js";
+import { createEffect, createMemo, createSignal, createStore, flush, For, onCleanup, Show, useContext } from "solid-js";
 import { SyncConflictDialog } from "../components/SyncConflictDialog";
+import { ipc, type DavAccountPublic, type DavPreset, type SaveDavAccountInput } from "../ipc";
 import type { ConflictChoice, SyncConflictRecord, SyncNowInput } from "../types";
-import { formatSyncConflict, parseIpcErrorCode } from "../stage3-helpers";
+import {
+  buildNextcloudDavUrl,
+  createOperationScope,
+  DEFAULT_NEXTCLOUD_URL,
+  DEFAULT_SYNC_HREF,
+  formatSyncConflict,
+  parseIpcErrorCode,
+  validateCustomDavUrl,
+} from "../stage3-helpers";
 import { AppStoreContext } from "../state/appStore";
+
+function syncAccountFields(account?: DavAccountPublic): SaveDavAccountInput {
+  return {
+    accountId: account?.accountId ?? "",
+    name: account?.name ?? "WebDAV 同步",
+    purpose: "sync",
+    preset: account?.preset ?? "nextcloud",
+    baseUrl: account?.baseUrl ?? DEFAULT_NEXTCLOUD_URL,
+    bookRootHref: "",
+    syncHref: account?.syncHref || DEFAULT_SYNC_HREF,
+    username: account?.username ?? "",
+    secret: "",
+    clearSecret: false,
+  };
+}
 
 export function SyncScreen() {
   const [state, actions] = useContext(AppStoreContext);
@@ -12,13 +36,140 @@ export function SyncScreen() {
   const [notice, setNotice] = createSignal("");
   const [selected, setSelected] = createSignal<string | null>(null);
   const [comparisonMessage, setComparisonMessage] = createSignal("");
+  const [creatingNew, setCreatingNew] = createSignal(false);
+  const [form, setForm] = createStore(syncAccountFields());
+  const [configBusy, setConfigBusy] = createSignal(false);
+  const [testingConnection, setTestingConnection] = createSignal(false);
+  const [configMessage, setConfigMessage] = createSignal("");
+  const [configError, setConfigError] = createSignal("");
+  const configOperation = createOperationScope();
+  const connectionTest = createOperationScope();
+  onCleanup(() => {
+    configOperation.dispose();
+    connectionTest.dispose();
+  });
+
   const conflict = createMemo(() => state.syncState?.conflicts.find((item) => item.conflictId === selected()));
+  const activeSyncAccount = createMemo(() => state.syncAccounts.find((item) => item.accountId === state.syncAccountId));
+  const selectedSyncAccount = createMemo(() => creatingNew()
+    ? undefined
+    : activeSyncAccount() ?? state.syncAccounts[0]);
+
+  const syncPreview = createMemo(() => {
+    try {
+      const base = form.preset === "nextcloud"
+        ? buildNextcloudDavUrl(form.baseUrl.trim(), form.username)
+        : (() => {
+            const url = validateCustomDavUrl(form.baseUrl.trim(), Boolean(form.username || form.secret));
+            if (!url.pathname.endsWith("/")) url.pathname += "/";
+            return url.href;
+          })();
+      const path = (form.syncHref.trim() || DEFAULT_SYNC_HREF).replace(/^\/+/u, "");
+      if (!path || path.endsWith("/") || /[?#\\]/u.test(path)) return "";
+      const baseUrl = new URL(base);
+      const resolved = new URL(path, baseUrl);
+      if (resolved.origin !== baseUrl.origin || !resolved.pathname.startsWith(baseUrl.pathname)) return "";
+      return resolved.href;
+    } catch {
+      return "";
+    }
+  });
+
+  createEffect(
+    () => ({ account: selectedSyncAccount(), creating: creatingNew() }),
+    (selection) => {
+      connectionTest.begin();
+      setTestingConnection(false);
+      setConfigMessage("");
+      setConfigError("");
+      setForm((draft) => { Object.assign(draft, syncAccountFields(selection.account)); });
+    },
+  );
 
   function settings(backend: SyncNowInput["backend"], accountId: string, path = state.syncDirectory) {
     setSelected(null);
     setError("");
     setNotice("");
     actions.setSyncSettings(backend, accountId, path);
+  }
+
+  function changePreset(preset: DavPreset) {
+    setForm((draft) => {
+      if (draft.preset === preset) return;
+      draft.preset = preset;
+      if (preset === "custom" && draft.baseUrl === DEFAULT_NEXTCLOUD_URL) draft.baseUrl = "";
+      if (preset === "nextcloud" && !draft.baseUrl) draft.baseUrl = DEFAULT_NEXTCLOUD_URL;
+    });
+  }
+
+  function copyFromBookAccount() {
+    const book = state.bookAccounts[0];
+    if (!book) return;
+    setForm((draft) => {
+      draft.preset = book.preset;
+      draft.baseUrl = book.baseUrl;
+      draft.username = book.username;
+      draft.secret = "";
+      draft.clearSecret = false;
+    });
+    setConfigError("");
+    setConfigMessage("已帶入書庫的伺服器與使用者名稱（不會共用帳戶或密碼），請填入密碼並確認同步路徑後儲存。");
+  }
+
+  async function saveSyncConfig(event: SubmitEvent) {
+    event.preventDefault();
+    const isCurrent = configOperation.begin();
+    setConfigBusy(true);
+    setConfigError("");
+    setConfigMessage("");
+    try {
+      const baseUrl = form.baseUrl.trim();
+      if (form.preset === "nextcloud") buildNextcloudDavUrl(baseUrl, form.username);
+      else validateCustomDavUrl(baseUrl, Boolean(form.username || form.secret));
+      const syncHref = form.syncHref.trim() || DEFAULT_SYNC_HREF;
+      if (!syncHref.replace(/^\/+/u, "") || syncHref.endsWith("/")) {
+        throw new Error("[invalidDavPath] 請輸入有效的進度同步檔案路徑（不可為資料夾）。");
+      }
+      const saved = await ipc.saveWebdavConfig({
+        ...form,
+        purpose: "sync",
+        baseUrl,
+        name: form.name.trim() || "WebDAV 同步",
+        accountId: form.accountId || crypto.randomUUID(),
+        bookRootHref: "",
+        syncHref,
+      });
+      if (!isCurrent()) return;
+      await actions.reloadDavAccounts();
+      if (!isCurrent()) return;
+      setCreatingNew(false);
+      settings("webdav", saved.accountId);
+      setForm((draft) => { Object.assign(draft, syncAccountFields(saved)); });
+      flush();
+      setConfigMessage("已儲存 WebDAV 同步設定。");
+    } catch (err) {
+      if (isCurrent()) setConfigError(String(err));
+    } finally {
+      if (isCurrent()) setConfigBusy(false);
+    }
+  }
+
+  async function testSyncConnection() {
+    const accountId = selectedSyncAccount()?.accountId;
+    if (!accountId) return;
+    const stillHere = connectionTest.begin(() => selectedSyncAccount()?.accountId === accountId);
+    setTestingConnection(true);
+    setConfigError("");
+    setConfigMessage("");
+    try {
+      const result = await ipc.testWebdavConnection(accountId);
+      if (!stillHere()) return;
+      setConfigMessage(`連線成功（HTTP ${result.status}）。`);
+    } catch (err) {
+      if (stillHere()) setConfigError(String(err));
+    } finally {
+      if (stillHere()) setTestingConnection(false);
+    }
   }
 
   async function run(operation: "sync" | "offline", offline?: boolean) {
@@ -64,7 +215,7 @@ export function SyncScreen() {
       <section class="panel" aria-label="進度同步設定">
         <div class="stage3-fields">
           <label>同步方式
-            <select value={state.syncBackend} disabled={busy()}
+            <select value={state.syncBackend} disabled={busy() || configBusy()}
               onChange={(event) => settings(event.currentTarget.value as SyncNowInput["backend"], state.syncAccountId)}>
               <option value="webdav">WebDAV 進度同步</option>
               <option value="directory">本機資料夾（測試／共享目錄）</option>
@@ -81,11 +232,14 @@ export function SyncScreen() {
               <button type="submit" class="btn" disabled={busy() || directory().trim() === state.syncDirectory}>套用路徑</button>
             </form>
           }>
-            <label>WebDAV 帳戶
-              <select value={state.syncAccountId} disabled={busy() || !state.accounts.length}
-                onChange={(event) => settings("webdav", event.currentTarget.value)}>
-                <Show when={!state.accounts.length}><option value="">尚未設定帳戶</option></Show>
-                <For each={state.accounts}>{(account) => <option value={account.accountId}>{account.name}</option>}</For>
+            <label>同步用 WebDAV 設定
+              <select value={state.syncAccountId} disabled={busy() || configBusy() || !state.syncAccounts.length}
+                onChange={(event) => {
+                  setCreatingNew(false);
+                  settings("webdav", event.currentTarget.value);
+                }}>
+                <Show when={!state.syncAccounts.length}><option value="">尚未設定同步帳戶（請於下方新增）</option></Show>
+                <For each={state.syncAccounts}>{(account) => <option value={account.accountId}>{account.name}</option>}</For>
               </select>
             </label>
           </Show>
@@ -96,16 +250,79 @@ export function SyncScreen() {
               onChange={(event) => void run("offline", event.currentTarget.checked)} />
             離線模式
           </label>
-          <button type="button" class="btn primary" disabled={busy() || (state.syncBackend === "webdav" && !state.syncAccountId)
+          <button type="button" class="btn primary" disabled={busy() || configBusy() || (state.syncBackend === "webdav" && !activeSyncAccount())
             || (state.syncBackend === "directory" && directory().trim() !== state.syncDirectory)}
             onClick={() => void run("sync")}>立即同步</button>
-          <Show when={state.syncBackend === "webdav" && !state.accounts.length}>
-            <button type="button" class="btn quiet" onClick={() => void actions.switchScreen("webdav")}>設定 WebDAV 帳戶</button>
-          </Show>
         </div>
         <Show when={error()}><p class="alert" role="alert">{error()}</p></Show>
         <Show when={busy() || notice()}><p role="status">{busy() ? "正在處理同步…" : notice()}</p></Show>
       </section>
+
+      <Show when={state.syncBackend === "webdav"}>
+        <section class="panel" aria-label="WebDAV 同步設定">
+          <div class="heading">
+            <h2 class="serif">{creatingNew() ? "新增 WebDAV 同步設定" : "WebDAV 同步設定"}</h2>
+            <div class="row-actions stage3-head-actions">
+              <Show when={state.bookAccounts.length}>
+                <button type="button" class="btn quiet" disabled={configBusy() || busy()} onClick={copyFromBookAccount}>帶入書庫伺服器</button>
+              </Show>
+              <Show when={state.syncAccounts.length}>
+                <Show when={!creatingNew()} fallback={
+                  <button type="button" class="btn quiet" disabled={configBusy() || busy()} onClick={() => setCreatingNew(false)}>返回編輯已存設定</button>
+                }>
+                  <button type="button" class="btn quiet" disabled={configBusy() || busy()} onClick={() => setCreatingNew(true)}>新增同步設定</button>
+                </Show>
+              </Show>
+            </div>
+          </div>
+          <p class="meta">獨立於「WebDAV 書庫」設定，可指向不同伺服器、帳號與同步檔案路徑。</p>
+          <form onSubmit={(event) => void saveSyncConfig(event)}>
+            <fieldset disabled={configBusy() || testingConnection() || busy()}>
+              <div class="stage3-fields">
+                <label>預設
+                  <select value={form.preset} onChange={(event) => changePreset(event.currentTarget.value as DavPreset)}>
+                    <option value="nextcloud">Nextcloud</option>
+                    <option value="custom">自訂 WebDAV</option>
+                  </select>
+                </label>
+                <label>設定名稱
+                  <input value={form.name} onInput={(event) => setForm((draft) => { draft.name = event.currentTarget.value; })} />
+                </label>
+                <label>伺服器網址
+                  <input type="url" value={form.baseUrl} placeholder={form.preset === "nextcloud" ? DEFAULT_NEXTCLOUD_URL : "https://host/dav/"} required={form.preset === "custom"}
+                    onInput={(event) => setForm((draft) => { draft.baseUrl = event.currentTarget.value; })} />
+                </label>
+                <label>使用者名稱
+                  <input autocomplete="username" value={form.username} required={form.preset === "nextcloud"}
+                    onInput={(event) => setForm((draft) => { draft.username = event.currentTarget.value; })} />
+                </label>
+                <label>進度同步路徑
+                  <input value={form.syncHref} placeholder={DEFAULT_SYNC_HREF} required
+                    onInput={(event) => setForm((draft) => { draft.syncHref = event.currentTarget.value; })} />
+                </label>
+                <label>密碼
+                  <input type="password" autocomplete="off" value={form.secret ?? ""} disabled={form.clearSecret}
+                    placeholder={selectedSyncAccount()?.hasCredential ? "已儲存密碼，留空保留" : ""}
+                    onInput={(event) => setForm((draft) => { draft.secret = event.currentTarget.value; })} />
+                </label>
+                <Show when={selectedSyncAccount()?.hasCredential}>
+                  <label class="stage3-check">
+                    <input type="checkbox" checked={form.clearSecret ?? false} onChange={(event) => setForm((draft) => { draft.clearSecret = event.currentTarget.checked; })} />
+                    清除已存密碼
+                  </label>
+                </Show>
+              </div>
+              <Show when={syncPreview()}><p class="meta">同步目標網址　<code>{syncPreview()}</code></p></Show>
+              <div class="row-actions">
+                <button type="submit" class="btn primary">儲存同步設定</button>
+                <button type="button" class="btn" disabled={!selectedSyncAccount()} onClick={() => void testSyncConnection()}>測試已儲存的連線</button>
+              </div>
+            </fieldset>
+          </form>
+          <Show when={configMessage()}><p role="status">{configMessage()}</p></Show>
+          <Show when={configError()}><p class="alert" role="alert">{configError()}</p></Show>
+        </section>
+      </Show>
 
       <Show when={state.syncState}>
         {(summary) => (

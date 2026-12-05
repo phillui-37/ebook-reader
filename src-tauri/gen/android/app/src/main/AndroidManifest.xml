@@ -22,6 +22,44 @@
                 <!-- AndroidTV support -->
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
+
+            <!-- Register as an EPUB and PDF viewer in Android's "Open with" app picker -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/epub+zip" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+
+            <!-- Fallback for file managers that dispatch .epub / .pdf with generic MIME types -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\.epub" />
+                <data android:pathPattern=".*\..*\.epub" />
+                <data android:pathPattern=".*\..*\..*\.epub" />
+                <data android:pathPattern=".*\.EPUB" />
+                <data android:pathPattern=".*\.pdf" />
+                <data android:pathPattern=".*\..*\.pdf" />
+                <data android:pathPattern=".*\..*\..*\.pdf" />
+                <data android:pathPattern=".*\.PDF" />
+            </intent-filter>
+
+            <!-- Also support "Share to" for EPUB and PDF files -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/epub+zip" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
         </activity>
 
         <provider

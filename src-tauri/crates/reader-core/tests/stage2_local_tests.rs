@@ -6,11 +6,12 @@ use encoding_rs::{BIG5, SHIFT_JIS};
 use lopdf::{dictionary, Document as PdfDocument, Object, Stream};
 use reader_core::local::{
     detect_language_from_text, extract_epub_cover, extract_series_and_volume, inspect_local_file,
-    load_epub_chapter, load_epub_manifest, load_txt_document, normalize_language_tag, validate_isbn,
+    load_epub_chapter, load_epub_chapter_with_manifest, load_epub_manifest, load_txt_document,
+    normalize_language_tag, read_epub_image_asset, validate_isbn,
 };
 use reader_core::{
-    CandidateMatchKind, IdentifierQuality, PositionPrecision, ReaderStore, ReadingDirection,
-    ReaderFontFamily, ReaderSettings, SourcePosition, SourceRelation, SpreadMode,
+    CandidateMatchKind, IdentifierQuality, PageTurnDirection, PositionPrecision, ReaderStore,
+    ReadingDirection, ReaderFontFamily, ReaderSettings, SourcePosition, SourceRelation, SpreadMode,
     UpsertSourceInput, WorkStatus,
 };
 use rusqlite::Connection;
@@ -240,6 +241,110 @@ fn stage2_image_only_epub_chapter_is_marked() {
 }
 
 #[test]
+fn stage2_svg_wrapped_illustration_pages_inline_xlink_and_mark_image_only() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("svg-illustrations.epub");
+    let file = File::create(&path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default();
+
+    zip.start_file("mimetype", opts).unwrap();
+    zip.write_all(b"application/epub+zip").unwrap();
+
+    zip.start_file("META-INF/container.xml", opts).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#,
+    )
+    .unwrap();
+
+    zip.start_file("OEBPS/content.opf", opts).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="utf-8"?>
+<package version="3.0" unique-identifier="ASIN" xmlns="http://www.idpf.org/2007/opf">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>SVG Illustration Fixture</dc:title>
+    <dc:language>zh-CN</dc:language>
+    <dc:identifier id="ASIN">B07S2TVM4F</dc:identifier>
+  </metadata>
+  <manifest>
+    <item href="Text/p-cover.xhtml" id="p-cover" media-type="application/xhtml+xml" properties="svg" />
+    <item href="Text/p-fmatter-001.xhtml" id="p-fmatter-001" media-type="application/xhtml+xml" properties="svg" />
+    <item href="Text/p-fmatter-002.xhtml" id="p-fmatter-002" media-type="application/xhtml+xml" properties="svg" />
+    <item href="Text/p-fmatter-003.xhtml" id="p-fmatter-003" media-type="application/xhtml+xml" properties="svg" />
+    <item href="Text/p-gallery.xhtml" id="p-gallery" media-type="application/xhtml+xml" />
+    <item href="Images/embed0000_HD.jpg" id="img0" media-type="image/jpeg" />
+    <item href="Images/embed0001_HD.jpg" id="img1" media-type="image/jpeg" />
+  </manifest>
+  <spine>
+    <itemref linear="yes" idref="p-cover" properties="rendition:layout-pre-paginated rendition:spread-none rendition:page-spread-center" />
+    <itemref linear="yes" idref="p-fmatter-001" properties="rendition:layout-pre-paginated rendition:spread-none rendition:page-spread-center" />
+    <itemref linear="yes" idref="p-fmatter-002" properties="rendition:layout-pre-paginated rendition:spread-none rendition:page-spread-center" />
+    <itemref linear="yes" idref="p-fmatter-003" properties="rendition:layout-pre-paginated rendition:spread-none rendition:page-spread-center" />
+    <itemref linear="yes" idref="p-gallery" />
+  </spine>
+</package>"#,
+    )
+    .unwrap();
+
+    for img_name in ["OEBPS/Images/embed0000_HD.jpg", "OEBPS/Images/embed0001_HD.jpg"] {
+        zip.start_file(img_name, opts).unwrap();
+        zip.write_all(&[0xFF, 0xD8, 0xFF, 0xD9]).unwrap();
+    }
+
+    let svg_pages = [
+        ("OEBPS/Text/p-cover.xhtml", "1441", "2048", "../Images/embed0000_HD.jpg"),
+        ("OEBPS/Text/p-fmatter-001.xhtml", "1441", "2048", "../Images/embed0000_HD.jpg"),
+        ("OEBPS/Text/p-fmatter-002.xhtml", "2048", "1456", "../Images/embed0001_HD.jpg"),
+        ("OEBPS/Text/p-fmatter-003.xhtml", "1441", "2048", "../Images/embed0000_HD.jpg"),
+    ];
+    for (name, w, h, href) in svg_pages {
+        zip.start_file(name, opts).unwrap();
+        let xhtml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<body>
+  <div class="main">
+    <svg xmlns="http://www.w3.org/2000/svg" version="1.1" xmlns:xlink="http://www.w3.org/1999/xlink" width="100%" height="100%" viewBox="0 0 {w} {h}">
+      <image width="{w}" height="{h}" xlink:href="{href}" />
+    </svg>
+  </div>
+</body>
+</html>"#
+        );
+        zip.write_all(xhtml.as_bytes()).unwrap();
+    }
+
+    zip.start_file("OEBPS/Text/p-gallery.xhtml", opts).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><body><div class="main">
+<p><img src="../Images/embed0000_HD.jpg" alt="" /></p>
+<p><img src="../Images/embed0001_HD.jpg" alt="" /></p>
+</div></body></html>"#,
+    )
+    .unwrap();
+    zip.finish().unwrap();
+
+    let manifest = load_epub_manifest(&path).unwrap();
+    assert_eq!(manifest.spine.len(), 5);
+    for idx in 0..4 {
+        assert!(manifest.spine[idx].is_image_only, "spine {idx} should be image-only");
+        assert_eq!(manifest.spine[idx].char_count, 0);
+        let ch = load_epub_chapter(&path, idx).unwrap();
+        assert!(ch.is_image_only);
+        assert!(ch.html.contains("viewBox="), "spine {idx} lost SVG viewBox");
+        assert!(ch.html.contains("data:image/jpeg;base64,"), "spine {idx} failed to inline xlink:href image");
+    }
+    assert!(!manifest.spine[4].is_image_only, "multi-image gallery should not collapse into single image-only stage");
+    let gallery = load_epub_chapter(&path, 4).unwrap();
+    assert_eq!(gallery.html.matches("data:image/jpeg;base64,").count(), 2);
+}
+
+#[test]
 fn stage2_settings_and_cover_persist_across_reopen() {
     let tmp = tempdir().unwrap();
     let db_path = tmp.path().join("settings.db");
@@ -247,10 +352,18 @@ fn stage2_settings_and_cover_persist_across_reopen() {
     let work_id;
     {
         let mut store = ReaderStore::open(&db_path, None).unwrap();
-        let mut settings = ReaderSettings { font_size: 42, font_family: ReaderFontFamily::Sans };
+        let mut settings = ReaderSettings {
+            font_size: 42,
+            font_family: ReaderFontFamily::Sans,
+            page_turn_direction: PageTurnDirection::Ltr,
+        };
         settings.clamp();
         assert_eq!(settings.font_size, 28);
-        store.save_reader_settings(ReaderSettings { font_size: 23, font_family: ReaderFontFamily::Sans }).unwrap();
+        store.save_reader_settings(ReaderSettings {
+            font_size: 23,
+            font_family: ReaderFontFamily::Sans,
+            page_turn_direction: PageTurnDirection::Ltr,
+        }).unwrap();
         let works = store.upsert_source_and_position(UpsertSourceInput {
             source_id: None,
             target_work_id: None,
@@ -278,7 +391,14 @@ fn stage2_settings_and_cover_persist_across_reopen() {
         assert_eq!(updated[0].volume_number.as_deref(), Some("2"));
     }
     let store = ReaderStore::open(&db_path, None).unwrap();
-    assert_eq!(store.get_reader_settings().unwrap(), ReaderSettings { font_size: 23, font_family: ReaderFontFamily::Sans });
+    assert_eq!(
+        store.get_reader_settings().unwrap(),
+        ReaderSettings {
+            font_size: 23,
+            font_family: ReaderFontFamily::Sans,
+            page_turn_direction: PageTurnDirection::Ltr,
+        }
+    );
     let work = store.get_work(&work_id).unwrap().unwrap();
     assert_eq!(work.cover_data_url.as_deref(), Some(cover));
 }
@@ -315,6 +435,27 @@ fn test_isbn_and_epub_inspection_and_sanitization() {
     assert!(ch.html.contains("data:image/png;base64,"));
     assert!(!ch.html.contains("<script"));
     assert!(!ch.html.contains("onload="));
+
+    // Verify fast cached-manifest path with custom protocol URL prefix (no Base64 bloat) + raw asset reader
+    let ch_proto = load_epub_chapter_with_manifest(
+        &epub_isbn,
+        &manifest,
+        0,
+        Some("http://epub.localhost/src1/deadbeef"),
+    )
+    .unwrap();
+    assert!(!ch_proto.html.contains("data:image/"));
+    assert!(ch_proto.html.contains("http://epub.localhost/src1/deadbeef/OEBPS/images/dot.png"));
+    assert!(!ch_proto.html.contains("<script"));
+    assert!(!ch_proto.html.contains("onload="));
+    assert_eq!(ch_proto.plain_text_len, ch.plain_text_len);
+
+    let (asset_bytes, asset_mime) = read_epub_image_asset(&epub_isbn, "OEBPS/images/dot.png").unwrap();
+    assert_eq!(asset_mime, "image/png");
+    assert!(!asset_bytes.is_empty());
+    // Non-image entries must be rejected by read_epub_image_asset
+    assert!(read_epub_image_asset(&epub_isbn, "OEBPS/text/ch1.xhtml").is_err());
+    assert!(read_epub_image_asset(&epub_isbn, "META-INF/container.xml").is_err());
 
     // 2. Placeholder ID rejection + CSS vertical-rl detection without spine attribute
     let epub_placeholder = tmp.path().join("placeholder.epub");

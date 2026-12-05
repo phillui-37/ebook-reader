@@ -2,17 +2,18 @@ import type { CacheWebDavBookInput, RecoveryPreview } from "../types";
 import { createEffect, createMemo, createSignal, createStore, flush, For, onCleanup, Show, useContext } from "solid-js";
 import { BookCacheProgress } from "../components/BookCacheProgress";
 import { ipc, type DavAccountPublic, type DavDirectoryEntry, type DavPreset, type SaveDavAccountInput } from "../ipc";
-import { applyDavCacheResult, buildNextcloudDavUrl, confirmRecovery, createOperationScope, davReadOptions, DEFAULT_NEXTCLOUD_URL, DEFAULT_SYNC_HREF, OFFLINE_BOOK_NOTICE, validateCustomDavUrl } from "../stage3-helpers";
+import { applyDavCacheResult, buildNextcloudDavUrl, confirmRecovery, createOperationScope, davReadOptions, DEFAULT_NEXTCLOUD_URL, OFFLINE_BOOK_NOTICE, validateCustomDavUrl } from "../stage3-helpers";
 import { AppStoreContext } from "../state/appStore";
 
 function accountFields(account?: DavAccountPublic): SaveDavAccountInput {
   return {
     accountId: account?.accountId ?? "",
-    name: account?.name ?? "WebDAV",
+    name: account?.name ?? "WebDAV 書庫",
+    purpose: "books",
     preset: account?.preset ?? "nextcloud",
     baseUrl: account?.baseUrl ?? DEFAULT_NEXTCLOUD_URL,
     bookRootHref: account?.bookRootHref ?? "/",
-    syncHref: account?.syncHref ?? DEFAULT_SYNC_HREF,
+    syncHref: "",
     username: account?.username ?? "",
     secret: "",
     clearSecret: false,
@@ -32,8 +33,8 @@ export function WebDavScreen() {
     .find((source) => source.sourceId === state.bindSourceId));
   const [selected, setSelected] = createSignal<string | null>(null);
   const selectedAccount = createMemo(() => selected() === "" ? undefined
-    : state.accounts.find((item) => item.accountId === (selected() ?? binding()?.davAccountId))
-      ?? state.accounts[0]);
+    : state.bookAccounts.find((item) => item.accountId === (selected() ?? binding()?.davAccountId))
+      ?? state.bookAccounts[0]);
   const [form, setForm] = createStore(accountFields());
   const [href, setHref] = createSignal("");
   const [entries, setEntries] = createSignal<DavDirectoryEntry[]>([]);
@@ -140,9 +141,9 @@ export function WebDavScreen() {
       if (form.preset === "nextcloud") buildNextcloudDavUrl(baseUrl, form.username);
       else validateCustomDavUrl(baseUrl, Boolean(form.username || form.secret));
       const saved = await ipc.saveWebdavConfig({
-        ...form, baseUrl, name: form.name.trim() || "WebDAV",
+        ...form, purpose: "books", baseUrl, name: form.name.trim() || "WebDAV 書庫",
         accountId: form.accountId || crypto.randomUUID(),
-        bookRootHref: form.bookRootHref.trim(), syncHref: form.syncHref.trim() || DEFAULT_SYNC_HREF,
+        bookRootHref: form.bookRootHref.trim(), syncHref: "",
       });
       if (!isCurrent()) return;
       await actions.reloadDavAccounts();
@@ -150,7 +151,7 @@ export function WebDavScreen() {
       setSelected(saved.accountId);
       setForm((draft) => { Object.assign(draft, accountFields(saved)); });
       flush();
-      setAccountMessage("已儲存 WebDAV 設定。");
+      setAccountMessage("已儲存 WebDAV 書庫設定。");
     } catch (error) {
       if (isCurrent()) setAccountError(String(error));
     } finally {
@@ -301,19 +302,20 @@ export function WebDavScreen() {
           </div>
         )}
       </Show>
-      <section class="panel" aria-label="WebDAV 帳戶">
+      <section class="panel" aria-label="WebDAV 書庫帳戶">
         <div class="heading">
-          <h2 class="serif">帳戶設定</h2>
-          <Show when={state.accounts.length}>
-            <button type="button" class="btn quiet" disabled={accountBusy() || downloadBusy()} onClick={() => setSelected("")}>新增帳戶</button>
+          <h2 class="serif">書庫帳戶設定</h2>
+          <Show when={state.bookAccounts.length}>
+            <button type="button" class="btn quiet" disabled={accountBusy() || downloadBusy()} onClick={() => setSelected("")}>新增書庫</button>
           </Show>
         </div>
-        <Show when={state.accounts.length}>
+        <p class="meta">僅用於瀏覽與下載書檔，與「同步」頁面的進度／設定同步完全分開。</p>
+        <Show when={state.bookAccounts.length}>
           <label class="stage3-field">
-            帳戶
+            書庫帳戶
             <select value={selectedAccount()?.accountId ?? ""} disabled={accountBusy() || downloadBusy()} onChange={(event) => setSelected(event.currentTarget.value)}>
-              <option value="">新帳戶</option>
-              <For each={state.accounts}>{(item) => <option value={item.accountId}>{item.name}</option>}</For>
+              <option value="">新書庫帳戶</option>
+              <For each={state.bookAccounts}>{(item) => <option value={item.accountId}>{item.name}</option>}</For>
             </select>
           </label>
         </Show>
@@ -326,7 +328,7 @@ export function WebDavScreen() {
                   <option value="custom">自訂 WebDAV</option>
                 </select>
               </label>
-              <label>帳戶名稱
+              <label>書庫名稱
                 <input value={form.name} onInput={(event) => setForm((draft) => { draft.name = event.currentTarget.value; })} />
               </label>
               <label>伺服器網址
@@ -340,9 +342,6 @@ export function WebDavScreen() {
               <label>書庫根路徑
                 <input value={form.bookRootHref} onInput={(event) => setForm((draft) => { draft.bookRootHref = event.currentTarget.value; })} />
               </label>
-              <label>進度同步路徑
-                <input value={form.syncHref} placeholder={DEFAULT_SYNC_HREF} onInput={(event) => setForm((draft) => { draft.syncHref = event.currentTarget.value; })} />
-              </label>
               <label>密碼
                 <input type="password" autocomplete="off" value={form.secret ?? ""} disabled={form.clearSecret}
                   placeholder={selectedAccount()?.hasCredential ? "已儲存密碼，留空保留" : ""}
@@ -355,9 +354,9 @@ export function WebDavScreen() {
                 </label>
               </Show>
             </div>
-            <Show when={preview()}><p class="meta">DAV 網址　<code>{preview()}</code></p></Show>
+            <Show when={preview()}><p class="meta">書庫 DAV 網址　<code>{preview()}</code></p></Show>
             <div class="row-actions">
-              <button type="submit" class="btn primary">儲存設定</button>
+              <button type="submit" class="btn primary">儲存書庫設定</button>
               <button type="button" class="btn" disabled={!selectedAccount()} onClick={() => void testConnection()}>測試已儲存的連線</button>
             </div>
           </fieldset>

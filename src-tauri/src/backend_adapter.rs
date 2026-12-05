@@ -3,21 +3,98 @@ pub(crate) mod stage3;
 use crate::external_webview;
 use reader_core::{
     cache::BookCache, local, rules, scripts, BootstrapState, CandidateMatch, CheckStatus, EpubChapterPayload,
-    ExportedSiteProfile, ProfileValidationResult, ProviderSpreadAcceptance, SpreadMode,
+    EpubManifestPayload, ExportedSiteProfile, ProfileValidationResult, ProviderSpreadAcceptance, SpreadMode,
     LocalBookOpenResult, LocalFormat, LocalInspectionResponse, ProbeResult, ReaderStore,
     ReaderSettings, ReadingDirection, RestoreMethod, RestoreOutcome, SiteProfileSummary, SourcePosition,
     Stage1Capability, Stage1CheckRecord, UpsertSourceInput, WorkStatus, WorkSummary,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 use tauri::{AppHandle, State};
+
+#[derive(Clone)]
+pub struct CachedEpubEntry {
+    pub path: PathBuf,
+    pub file_len: u64,
+    pub mtime_nanos: u128,
+    pub cache_tag: String,
+    pub manifest: Arc<EpubManifestPayload>,
+}
+
+fn file_fingerprint(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime_nanos))
+}
+
+fn make_cache_tag(file_hash: Option<&str>, file_len: u64, mtime_nanos: u128) -> String {
+    let hash_part = file_hash
+        .map(|h| h.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>())
+        .filter(|s| !s.is_empty());
+    match hash_part {
+        Some(h) => format!("{h}-{file_len:x}-{mtime_nanos:x}"),
+        None => format!("{file_len:x}-{mtime_nanos:x}"),
+    }
+}
+
+pub fn epub_asset_url_prefix(source_id: &str, cache_tag: &str) -> String {
+    #[cfg(any(target_os = "windows", target_os = "android"))]
+    {
+        format!("http://epub.localhost/{source_id}/{cache_tag}")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
+    {
+        format!("epub://localhost/{source_id}/{cache_tag}")
+    }
+}
+
+#[derive(Default)]
+pub struct EpubRuntimeCache {
+    pub entries: HashMap<String, CachedEpubEntry>,
+    pub generations: HashMap<String, u64>,
+}
+
+impl EpubRuntimeCache {
+    pub fn current_generation(&self, source_id: &str) -> u64 {
+        self.generations.get(source_id).copied().unwrap_or(0)
+    }
+
+    pub fn invalidate(&mut self, source_id: &str) {
+        self.entries.remove(source_id);
+        let gen = self.generations.entry(source_id.to_string()).or_insert(0);
+        *gen = gen.wrapping_add(1);
+    }
+
+    pub fn insert_if_generation(
+        &mut self,
+        source_id: String,
+        expected_gen: u64,
+        entry: CachedEpubEntry,
+    ) -> bool {
+        if self.current_generation(&source_id) != expected_gen {
+            return false;
+        }
+        if self.entries.len() >= 4 && !self.entries.contains_key(&source_id) {
+            self.entries.clear();
+        }
+        self.entries.insert(source_id, entry);
+        true
+    }
+}
 
 pub struct BackendAdapter {
     pub store: Mutex<ReaderStore>,
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub book_cache: Arc<BookCache>,
+    pub epub_cache: Arc<Mutex<EpubRuntimeCache>>,
     pub portable: bool,
 }
 
@@ -30,8 +107,77 @@ impl BackendAdapter {
             data_dir,
             db_path,
             book_cache: Arc::new(book_cache),
+            epub_cache: Arc::new(Mutex::new(EpubRuntimeCache::default())),
             portable,
         }
+    }
+
+    pub fn cache_epub_manifest(
+        &self,
+        source_id: &str,
+        path: &Path,
+        file_hash: Option<&str>,
+        manifest: EpubManifestPayload,
+    ) {
+        let Some((file_len, mtime_nanos)) = file_fingerprint(path) else {
+            return;
+        };
+        let cache_tag = make_cache_tag(file_hash, file_len, mtime_nanos);
+        if let Ok(mut guard) = self.epub_cache.lock() {
+            guard.invalidate(source_id);
+            let gen = guard.current_generation(source_id);
+            guard.insert_if_generation(
+                source_id.to_string(),
+                gen,
+                CachedEpubEntry {
+                    path: path.to_path_buf(),
+                    file_len,
+                    mtime_nanos,
+                    cache_tag,
+                    manifest: Arc::new(manifest),
+                },
+            );
+        }
+    }
+
+    pub fn invalidate_epub_cache(&self, source_id: &str) {
+        if let Ok(mut guard) = self.epub_cache.lock() {
+            guard.invalidate(source_id);
+        }
+    }
+
+    pub fn resolve_epub_source_for_protocol(
+        &self,
+        source_id: &str,
+        requested_tag: &str,
+    ) -> Result<PathBuf, String> {
+        if let Ok(guard) = self.epub_cache.lock() {
+            if let Some(entry) = guard.entries.get(source_id) {
+                if entry.cache_tag == requested_tag
+                    && file_fingerprint(&entry.path) == Some((entry.file_len, entry.mtime_nanos))
+                {
+                    return Ok(entry.path.clone());
+                }
+            }
+        }
+        let store = self.store.lock().map_err(|e| e.to_string())?;
+        let source = store
+            .get_source(source_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Source '{source_id}' not found"))?;
+        if !source.provider_id.starts_with("local-") {
+            return Err("只允許存取本機電子書資源".to_string());
+        }
+        let path = PathBuf::from(&source.url);
+        let Some((file_len, mtime_nanos)) = file_fingerprint(&path) else {
+            return Err("EPUB 檔案不存在".to_string());
+        };
+        let expected_tag = make_cache_tag(source.file_hash.as_deref(), file_len, mtime_nanos);
+        let fallback_tag = make_cache_tag(None, file_len, mtime_nanos);
+        if requested_tag != expected_tag && requested_tag != fallback_tag {
+            return Err("EPUB 資源版本已過期".to_string());
+        }
+        Ok(path)
     }
 }
 
@@ -279,6 +425,7 @@ pub fn detach_source(
     source_id: String,
     adapter: State<'_, BackendAdapter>,
 ) -> Result<Vec<WorkSummary>, String> {
+    adapter.invalidate_epub_cache(&source_id);
     let mut store = adapter.store.lock().map_err(|e| e.to_string())?;
     store.detach_source(&source_id).map_err(|e| e.to_string())
 }
@@ -340,19 +487,39 @@ pub fn import_local_file_bytes(
         std::fs::rename(&tmp_path, &dest_path).map_err(|e| e.to_string())?;
     }
 
-    inspect_local_file_inner(&dest_path, &adapter)
+    let mut resp = inspect_local_file_inner(&dest_path, &adapter)?;
+    if let Some(display_name) = Path::new(&file_name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        resp.inspection.file_name = display_name.to_string();
+    }
+    Ok(resp)
 }
 
 #[tauri::command]
 pub fn inspect_local_file(
     path: String,
+    display_name: Option<String>,
     adapter: State<'_, BackendAdapter>,
 ) -> Result<LocalInspectionResponse, String> {
     let target = Path::new(path.trim());
     if !target.exists() {
         return Err(format!("找不到檔案：{}", target.display()));
     }
-    inspect_local_file_inner(target, &adapter)
+    let mut resp = inspect_local_file_inner(target, &adapter)?;
+    if let Some(clean_name) = display_name
+        .as_deref()
+        .and_then(|n| Path::new(n).file_name())
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        resp.inspection.file_name = clean_name.to_string();
+    }
+    Ok(resp)
 }
 
 fn inspect_local_file_inner(
@@ -409,7 +576,17 @@ pub fn open_local_book(
     adapter: State<'_, BackendAdapter>,
 ) -> Result<LocalBookOpenResult, String> {
     let mut store = adapter.store.lock().map_err(|e| e.to_string())?;
-    open_local_book_inner(&mut store, &source_id, None)
+    let res = open_local_book_inner(&mut store, &source_id, None)?;
+    drop(store);
+    if let Some(manifest) = res.epub.clone() {
+        adapter.cache_epub_manifest(
+            &res.source.source_id,
+            Path::new(&res.source.url),
+            res.current_hash.as_deref().or(res.source.file_hash.as_deref()),
+            manifest,
+        );
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -421,14 +598,26 @@ pub async fn relink_local_source_file(
     expected_source_revision: Option<String>,
     adapter: State<'_, BackendAdapter>,
 ) -> Result<LocalBookOpenResult, String> {
-    stage3::run(&adapter, move |mut store, _| {
+    let sid_for_cache = source_id.clone();
+    let res = stage3::run(&adapter, move |mut store, _| {
         let confirmation = RecoveryConfirmation {
             confirmed: confirm_changed.unwrap_or(false),
             candidate_hash: expected_candidate_hash.as_deref(),
             source_revision: expected_source_revision.as_deref(),
         };
         relink_local_source(&mut store, &source_id, &new_path, confirmation)
-    }).await
+    })
+    .await?;
+    adapter.invalidate_epub_cache(&sid_for_cache);
+    if let Some(manifest) = res.epub.clone() {
+        adapter.cache_epub_manifest(
+            &res.source.source_id,
+            Path::new(&res.source.url),
+            res.current_hash.as_deref().or(res.source.file_hash.as_deref()),
+            manifest,
+        );
+    }
+    Ok(res)
 }
 
 struct RecoveryConfirmation<'a> {
@@ -660,17 +849,77 @@ fn open_local_book_inner(
 }
 
 #[tauri::command]
-pub fn load_epub_chapter(
+pub async fn load_epub_chapter(
     source_id: String,
     spine_index: usize,
     adapter: State<'_, BackendAdapter>,
 ) -> Result<EpubChapterPayload, String> {
-    let store = adapter.store.lock().map_err(|e| e.to_string())?;
-    let source = store
-        .get_source(&source_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Source '{source_id}' not found"))?;
-    local::load_epub_chapter(Path::new(&source.url), spine_index).map_err(|e| e.to_string())
+    // Capture per-source generation + optional cached entry under one lock so in-flight loads
+    // can never restore an invalidated cache entry after relink or detach.
+    let (captured_gen, cached) = {
+        let guard = adapter.epub_cache.lock().map_err(|e| e.to_string())?;
+        (
+            guard.current_generation(&source_id),
+            guard.entries.get(&source_id).cloned(),
+        )
+    };
+
+    let (path, file_hash, pre_cached, insert_gen) = if let Some(entry) = cached {
+        if file_fingerprint(&entry.path) == Some((entry.file_len, entry.mtime_nanos)) {
+            (entry.path.clone(), None, Some(entry), captured_gen)
+        } else {
+            let next_gen = {
+                let mut guard = adapter.epub_cache.lock().map_err(|e| e.to_string())?;
+                guard.invalidate(&source_id);
+                guard.current_generation(&source_id)
+            };
+            let store = adapter.store.lock().map_err(|e| e.to_string())?;
+            let source = store
+                .get_source(&source_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Source '{source_id}' not found"))?;
+            // Do not reuse stale SQLite file_hash when the file fingerprint changed on disk.
+            (PathBuf::from(source.url), None, None, next_gen)
+        }
+    } else {
+        let store = adapter.store.lock().map_err(|e| e.to_string())?;
+        let source = store
+            .get_source(&source_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Source '{source_id}' not found"))?;
+        (PathBuf::from(source.url), source.file_hash, None, captured_gen)
+    };
+
+    let epub_cache = Arc::clone(&adapter.epub_cache);
+    tokio::task::spawn_blocking(move || {
+        let (manifest, cache_tag) = if let Some(entry) = pre_cached {
+            (entry.manifest, entry.cache_tag)
+        } else {
+            let (file_len, mtime_nanos) = file_fingerprint(&path)
+                .ok_or_else(|| format!("EPUB 檔案不存在：{}", path.display()))?;
+            let manifest = Arc::new(local::load_epub_manifest(&path).map_err(|e| e.to_string())?);
+            let cache_tag = make_cache_tag(file_hash.as_deref(), file_len, mtime_nanos);
+            if let Ok(mut guard) = epub_cache.lock() {
+                guard.insert_if_generation(
+                    source_id.clone(),
+                    insert_gen,
+                    CachedEpubEntry {
+                        path: path.clone(),
+                        file_len,
+                        mtime_nanos,
+                        cache_tag: cache_tag.clone(),
+                        manifest: Arc::clone(&manifest),
+                    },
+                );
+            }
+            (manifest, cache_tag)
+        };
+        let url_prefix = epub_asset_url_prefix(&source_id, &cache_tag);
+        local::load_epub_chapter_with_manifest(&path, &manifest, spine_index, Some(&url_prefix))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("EPUB 章節載入執行緒失敗：{e}"))?
 }
 
 #[tauri::command]
@@ -721,5 +970,29 @@ pub async fn finish_system_back(
     {
         let _ = (app, request_id, handled, accepted);
         Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn set_reading_mode(app: AppHandle, reading: bool) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    return tauri_plugin_external_webview::set_reading_mode(&app, reading).await;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, reading);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn take_pending_open_file(
+    app: AppHandle,
+) -> Result<Option<tauri_plugin_external_webview::PendingOpenFile>, String> {
+    #[cfg(target_os = "android")]
+    return tauri_plugin_external_webview::take_pending_open_file(&app).await;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(None)
     }
 }

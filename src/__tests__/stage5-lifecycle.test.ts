@@ -413,7 +413,8 @@ for (const [format, operation] of [
         await jump;
         await replay;
         assert.equal(replayCount, 1);
-        assert.deepEqual(chapterLoads, [0, 1, 1, 2]);
+        // Spine 1 is reused from EpubChapterCache on paired unfold; only spine 2 needs a fresh load.
+        assert.deepEqual(chapterLoads, [0, 1, 2]);
         assert.deepEqual(engine["pairedSpineIndices"], [1, 2]);
         assert.deepEqual(content.children[0].children.map((pane) => pane.children[0].textContent), ["B", "C"]);
         engine.destroy();
