@@ -215,6 +215,11 @@ impl WebDavClient {
         Ok(DavConnectionStatus { status: response.status().as_u16() })
     }
 
+    pub fn test_sync_connection(&self) -> Result<DavConnectionStatus, CoreError> {
+        let response = self.propfind(self.collection.clone(), "0")?;
+        Ok(DavConnectionStatus { status: response.status().as_u16() })
+    }
+
     pub fn list_depth_one(&self, href: &str) -> Result<Vec<DavEntry>, CoreError> {
         let mut requested = join(&self.book_root, href)?;
         if !requested.path().ends_with('/') {

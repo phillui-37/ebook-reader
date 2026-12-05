@@ -40,9 +40,20 @@ mod desktop {
         Ok(())
     }
 
+    #[tauri::command]
+    async fn set_reading_mode(reading: bool) -> Result<(), String> {
+        let _ = reading;
+        Ok(())
+    }
+
+    #[tauri::command]
+    async fn take_pending_open_file() -> Result<Option<super::PendingOpenFile>, String> {
+        Ok(None)
+    }
+
     pub fn init<R: Runtime>() -> TauriPlugin<R> {
         Builder::new("external-webview")
-            .invoke_handler(tauri::generate_handler![open, set_visible, close, eval_js, go_back, notify_back_unhandled])
+            .invoke_handler(tauri::generate_handler![open, set_visible, close, eval_js, go_back, notify_back_unhandled, set_reading_mode, take_pending_open_file])
             .build()
     }
 }
@@ -140,9 +151,14 @@ mod android {
         super::notify_back_unhandled(&app, request_id, handled, accepted.unwrap_or_default()).await
     }
 
+    #[tauri::command]
+    async fn set_reading_mode<R: Runtime>(app: AppHandle<R>, reading: bool) -> Result<(), String> {
+        super::set_reading_mode(&app, reading).await
+    }
+
     pub fn init<R: Runtime>() -> TauriPlugin<R> {
         tauri::plugin::Builder::new("external-webview")
-            .invoke_handler(tauri::generate_handler![open, set_visible, close, eval_js, go_back, notify_back_unhandled])
+            .invoke_handler(tauri::generate_handler![open, set_visible, close, eval_js, go_back, notify_back_unhandled, set_reading_mode])
             .setup(|app, api| {
                 let handle = api.register_android_plugin(
                     "xyz.kgy.yeanreader.externalwebview",
@@ -175,6 +191,21 @@ pub struct BackResult {
     pub handled: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingOpenFile {
+    pub path: String,
+    pub file_name: String,
+}
+
+#[cfg(target_os = "android")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPendingOpenFile {
+    path: Option<String>,
+    file_name: Option<String>,
+}
+
 #[cfg(target_os = "android")]
 pub async fn go_back<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<BackResult, String> {
     use tauri::Manager as _;
@@ -191,4 +222,34 @@ pub async fn notify_back_unhandled<R: Runtime>(
         "notifyBackUnhandled", serde_json::json!({ "requestId": request_id, "handled": handled, "accepted": accepted }),
     ).await.map_err(|error| error.to_string())?;
     Ok(())
+}
+
+#[cfg(target_os = "android")]
+pub async fn set_reading_mode<R: Runtime>(
+    app: &tauri::AppHandle<R>, reading: bool,
+) -> Result<(), String> {
+    use tauri::Manager as _;
+    let _: serde_json::Value = app.state::<AndroidPlugin<R>>().0.run_mobile_plugin_async(
+        "setReadingMode", serde_json::json!({ "reading": reading }),
+    ).await.map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+pub async fn take_pending_open_file<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<Option<PendingOpenFile>, String> {
+    use tauri::Manager as _;
+    let raw: RawPendingOpenFile = app
+        .state::<AndroidPlugin<R>>()
+        .0
+        .run_mobile_plugin_async("takePendingOpenFile", ())
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(match (raw.path, raw.file_name) {
+        (Some(path), Some(file_name)) if !path.trim().is_empty() => {
+            Some(PendingOpenFile { path, file_name })
+        }
+        _ => None,
+    })
 }

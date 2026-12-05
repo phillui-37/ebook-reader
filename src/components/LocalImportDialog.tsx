@@ -541,36 +541,33 @@ export function LocalImportDialog() {
                     </small>
                   </Show>
                 </div>
-
-                <div
-                  class="row-actions"
-                  style={{ "justify-content": "space-between", "margin-top": "4px" }}
-                >
-                  <Show when={isTxt()} fallback={<span />}>
-                    <button
-                      type="button"
-                      class="btn quiet"
-                      id="btn-check-txt-dup"
-                      onClick={() => void refreshCandidates()}
-                    >
-                      檢查既有重複
-                    </button>
-                  </Show>
-                  <div class="row-actions">
-                    <button
-                      type="button"
-                      class="btn"
-                      id="btn-cancel-local-import"
-                      onClick={() => actions.closeDialog()}
-                    >
-                      取消
-                    </button>
-                    <button type="submit" class="btn primary">
-                      加入書架並閱讀
-                    </button>
-                  </div>
-                </div>
               </form>
+
+              <div class="overlay-foot">
+                <Show when={isTxt()} fallback={<span />}>
+                  <button
+                    type="button"
+                    class="btn quiet"
+                    id="btn-check-txt-dup"
+                    onClick={() => void refreshCandidates()}
+                  >
+                    檢查既有重複
+                  </button>
+                </Show>
+                <div class="row-actions">
+                  <button
+                    type="button"
+                    class="btn"
+                    id="btn-cancel-local-import"
+                    onClick={() => actions.closeDialog()}
+                  >
+                    取消
+                  </button>
+                  <button type="submit" form="form-local-import" class="btn primary">
+                    加入書架並閱讀
+                  </button>
+                </div>
+              </div>
             </>
           );
         }}

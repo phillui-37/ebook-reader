@@ -23,6 +23,7 @@ declare module "node:fs" {
     realpathSync(path: string): string;
     readdirSync(path: string): string[];
     mkdtempSync(prefix: string): string;
+    readFileSync(file: string, encoding: string): string;
     writeFileSync(file: string, data: string, encoding?: string): void;
     rmSync(target: string, options?: { recursive?: boolean; force?: boolean }): void;
   };

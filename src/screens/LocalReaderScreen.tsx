@@ -1,12 +1,13 @@
-import { createEffect, createSignal, For, onSettled, Show, useContext } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onSettled, Show, useContext } from "solid-js";
 import { ModalDialog } from "../components/ModalDialog";
-import { ipc, isTauri, type ReadingDirection, type WorkStatus } from "../ipc";
+import { ipc, isTauri, type PageTurnDirection, type ReadingDirection, type WorkStatus } from "../ipc";
 import { DIRECTION_LABELS, WORK_STATUS_LABELS } from "../presets";
 import {
   LocalReaderEngine,
   type LocalReaderSnapshot,
   type SpreadPref,
 } from "../reader/localReaderEngine";
+import { resolveNextPageIndicator } from "../reader/readerGestures";
 import { AppStoreContext } from "../state/appStore";
 
 const WORK_STATUSES: WorkStatus[] = ["unread", "reading", "read"];
@@ -21,6 +22,8 @@ const INITIAL_SNAPSHOT: LocalReaderSnapshot = {
   recoveryBanner: null,
   directionPref: "vertical-rl",
   effectiveDirection: "vertical-rl",
+  pageTurnPref: "auto",
+  effectivePageTurnDirection: "rtl",
   spreadPref: "auto",
   isPairedNow: false,
   fontSize: 19,
@@ -30,12 +33,16 @@ const INITIAL_SNAPSHOT: LocalReaderSnapshot = {
   tocItems: [],
   tocCountLabel: "0 節",
   activeTocIndex: 0,
+  activeTocKey: "0",
   currentPosition: null,
+  canTurnPrev: false,
+  canTurnNext: false,
 };
 
 export function LocalReaderScreen() {
   const [state, actions] = useContext(AppStoreContext);
   const [snap, setSnap] = createSignal<LocalReaderSnapshot>(INITIAL_SNAPSHOT);
+  const nextIndicator = createMemo(() => resolveNextPageIndicator(snap().effectivePageTurnDirection));
   const [toolsOpen, setToolsOpen] = createSignal(false);
   const [relinkPath, setRelinkPath] = createSignal("");
   const [pdfJumpInput, setPdfJumpInput] = createSignal("1");
@@ -44,7 +51,19 @@ export function LocalReaderScreen() {
   let viewportEl: HTMLDivElement | undefined;
   let contentEl: HTMLDivElement | undefined;
   let spineLineEl: HTMLDivElement | undefined;
+  let edgeNextBtnEl: HTMLButtonElement | undefined;
+  let bottomLeftBtnEl: HTMLButtonElement | undefined;
   let engine: LocalReaderEngine | null = null;
+
+  // Preserve keyboard focus if the edge next button hides upon reaching the last page
+  createEffect(
+    () => snap().canTurnNext,
+    (canTurn) => {
+      if (!canTurn && edgeNextBtnEl && document.activeElement === edgeNextBtnEl) {
+        bottomLeftBtnEl?.focus();
+      }
+    },
+  );
 
   // Keep relink input synced when missing-file view appears
   createEffect(
@@ -74,6 +93,9 @@ export function LocalReaderScreen() {
     const instance = new LocalReaderEngine(state.boot.settings, {
       onSnapshot: (next) => setSnap(next),
       onWorksUpdated: (works) => actions.updateWorks(works),
+      onWorkUpdated: (work) => {
+        actions.updateWorks(state.boot.works.map((w) => (w.workId === work.workId ? work : w)));
+      },
       onSettingsUpdated: (settings) => actions.updateSettings(settings),
       isToolsDialogOpen: () => toolsOpen(),
     });
@@ -194,6 +216,23 @@ export function LocalReaderScreen() {
               }}
             />
           </div>
+          <Show when={snap().phase === "ready" && snap().canTurnNext}>
+            <button
+              type="button"
+              class="local-next-indicator"
+              id="btn-edge-next"
+              data-side={nextIndicator().side}
+              data-dir={snap().effectivePageTurnDirection}
+              aria-label={nextIndicator().ariaLabel}
+              title={nextIndicator().ariaLabel}
+              ref={(el) => {
+                edgeNextBtnEl = el;
+              }}
+              onClick={() => void engine?.turnPageByVisualButton(nextIndicator().side)}
+            >
+              <span aria-hidden="true">{nextIndicator().glyph}</span>
+            </button>
+          </Show>
         </div>
 
         <footer class="local-zen-bottom" data-reader-chrome>
@@ -202,6 +241,9 @@ export function LocalReaderScreen() {
             class="btn quiet"
             id="btn-page-left"
             aria-label="向左翻頁"
+            ref={(el) => {
+              bottomLeftBtnEl = el;
+            }}
             onClick={() => void engine?.turnPageByVisualButton("left")}
           >
             ‹
@@ -368,16 +410,21 @@ export function LocalReaderScreen() {
                       <h3>章節目錄 ({snap().tocCountLabel})</h3>
                       <select
                         id="sel-local-toc"
-                        value={String(snap().activeTocIndex)}
+                        value={snap().activeTocKey}
                         onChange={(e) => {
-                          const idx = Number.parseInt(e.currentTarget.value, 10);
-                          if (!Number.isFinite(idx)) return;
+                          const key = e.currentTarget.value;
+                          const item = snap().tocItems.find((entry) => entry.tocKey === key);
+                          if (!item) return;
                           setToolsOpen(false);
-                          void engine?.jumpToTocIndex(idx);
+                          void engine?.jumpToTocItem(item);
                         }}
                       >
                         <For each={snap().tocItems}>
-                          {(item) => <option value={String(item.index)}>{item.title}</option>}
+                          {(item) => (
+                            <option value={item.tocKey} selected={item.tocKey === snap().activeTocKey}>
+                              {item.title}
+                            </option>
+                          )}
                         </For>
                       </select>
                     </section>
@@ -414,7 +461,7 @@ export function LocalReaderScreen() {
                 </Show>
 
                 <section class="overlay-section">
-                  <h3>文字與翻頁方向</h3>
+                  <h3>文字排版與翻頁方向</h3>
                   <div class="seg" id="seg-local-dir">
                     <Show when={opened().detectedDirection}>
                       {(detDir) => (
@@ -449,8 +496,27 @@ export function LocalReaderScreen() {
                       {DIRECTION_LABELS["horizontal-tb"]}
                     </button>
                   </div>
+                  <div class="seg" id="seg-local-turn-dir">
+                    {(
+                      [
+                        ["auto", "翻頁：跟隨排版"],
+                        ["rtl", "翻頁：右翻左 RTL (‹)"],
+                        ["ltr", "翻頁：左翻右 LTR (›)"],
+                      ] as const
+                    ).map(([mode, label]) => (
+                      <button
+                        type="button"
+                        class={["btn", { primary: snap().pageTurnPref === mode }]}
+                        onClick={() => void engine?.setPageTurnDirection(mode as PageTurnDirection)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                   <small class="meta">
-                    目前生效：<code>{snap().effectiveDirection}</code>
+                    目前排版：<code>{snap().effectiveDirection}</code> · 翻頁：
+                    <code>{snap().effectivePageTurnDirection.toUpperCase()}</code>
+                    {snap().effectivePageTurnDirection === "rtl" ? "（下一頁在左 ‹）" : "（下一頁在右 ›）"}
                   </small>
                 </section>
 
