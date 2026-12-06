@@ -236,6 +236,17 @@ pub async fn set_reading_mode<R: Runtime>(
 }
 
 #[cfg(target_os = "android")]
+pub async fn open_external_url<R: Runtime>(
+    app: &tauri::AppHandle<R>, url: &str,
+) -> Result<(), String> {
+    use tauri::Manager as _;
+    let _: serde_json::Value = app.state::<AndroidPlugin<R>>().0.run_mobile_plugin_async(
+        "openExternalUrl", serde_json::json!({ "url": url }),
+    ).await.map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
 pub async fn take_pending_open_file<R: Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<Option<PendingOpenFile>, String> {

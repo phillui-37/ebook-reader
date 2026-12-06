@@ -189,6 +189,9 @@ body:not([data-mode="reader"])::before {
 .notice:empty { display: none; }
 .runtime { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: baseline; justify-content: space-between; margin-top: 40px; padding: 14px 0 0; border-top: 1px solid var(--rule); color: var(--dim); font-size: 13px; }
 .runtime code { font-size: 12px; }
+.runtime-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.runtime-update-btn { min-height: 32px; padding: 4px 10px; font-size: 12px; display: inline-flex; align-items: center; gap: 6px; }
+.update-notes { margin: 8px 0 0; padding: 10px 12px; background: var(--paper); border: 1px solid var(--rule); border-radius: var(--radius); font-family: inherit; font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14rem; overflow-y: auto; }
 
 .heading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin: 36px 0 16px; }
 .stack { display: grid; gap: 14px; }

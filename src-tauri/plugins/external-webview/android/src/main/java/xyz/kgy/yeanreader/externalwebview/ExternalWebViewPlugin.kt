@@ -66,6 +66,11 @@ class SetReadingModeArgs {
     var reading: Boolean = false
 }
 
+@InvokeArg
+class OpenExternalUrlArgs {
+    var url: String = ""
+}
+
 @TauriPlugin
 class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
     companion object {
@@ -324,6 +329,28 @@ class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
             readingMode = args.reading
             applySystemBars()
             invoke.resolve(JSObject())
+        }
+    }
+
+    @Command
+    fun openExternalUrl(invoke: Invoke) {
+        val args = invoke.parseArgs(OpenExternalUrlArgs::class.java)
+        val trimmed = args.url.trim()
+        if (!trimmed.startsWith("https://", ignoreCase = true)) {
+            invoke.reject("Only HTTPS URLs may be opened externally")
+            return
+        }
+        activity.runOnUiThread {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                activity.startActivity(intent)
+                invoke.resolve(JSObject())
+            } catch (err: Exception) {
+                invoke.reject(err.message ?: "Failed to open external URL")
+            }
         }
     }
 

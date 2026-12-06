@@ -7,6 +7,7 @@ pub mod scripts;
 pub mod store;
 pub mod sync;
 pub mod types;
+pub mod update;
 pub mod webdav;
 
 pub use error::CoreError;
@@ -24,4 +25,8 @@ pub use types::{
 pub use types::{
     DavAccountInput, DavAccountPublic, DavAccountPurpose, DavConnectionStatus, DavDownloadMeta,
     DavEntry, DavPreset,
+};
+pub use update::{
+    check_for_update, validate_github_release_url, ReleaseAsset, ReleaseAssetMatch,
+    UpdateCheckResult, UpdateCheckStatus,
 };

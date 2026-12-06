@@ -99,6 +99,37 @@ pub fn run() {
                 .cloned()
                 .ok_or_else(|| std::io::Error::other("Missing main window config"))?;
 
+            // Register managed state before creating the main webview so startup IPC
+            // commands and epub:// protocol handlers never race app.manage().
+            let fallback_data_dir = app.path().app_data_dir()?;
+            let exe_path = std::env::current_exe().unwrap_or_default();
+            let (data_dir, portable) = resolve_data_dir(&exe_path, &fallback_data_dir);
+            std::fs::create_dir_all(&data_dir)?;
+
+            let book_cache = BookCache::new(&data_dir)?;
+            let seed_dir = find_seed_profiles_dir(app, exe_path.parent());
+            let db_path = data_dir.join("reader.db");
+            let store = ReaderStore::open(&db_path, seed_dir.as_deref())
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            if store
+                .list_profiles()
+                .map(|list| list.is_empty())
+                .unwrap_or(false)
+            {
+                for raw in [
+                    include_str!("../../site-profiles/bilinovel.json"),
+                    include_str!("../../site-profiles/kindle-jp.json"),
+                ] {
+                    let _ = store.save_site_profile(raw);
+                }
+            }
+
+            app.manage(BackendAdapter::new(store, data_dir.clone(), db_path, book_cache, portable));
+            #[cfg(desktop)]
+            app.manage(external_webview::ExternalWebviewState::new(
+                data_dir.join("webview-profile"),
+            ));
+
             #[cfg(desktop)]
             {
                 let window = tauri::window::WindowBuilder::from_config(app, &win_cfg)?.build()?;
@@ -134,34 +165,6 @@ pub fn run() {
                 tauri::WebviewWindowBuilder::from_config(app, &win_cfg)?.build()?;
             }
 
-            let fallback_data_dir = app.path().app_data_dir()?;
-            let exe_path = std::env::current_exe().unwrap_or_default();
-            let (data_dir, portable) = resolve_data_dir(&exe_path, &fallback_data_dir);
-            std::fs::create_dir_all(&data_dir)?;
-
-            let book_cache = BookCache::new(&data_dir)?;
-            let seed_dir = find_seed_profiles_dir(app, exe_path.parent());
-            let db_path = data_dir.join("reader.db");
-            let store = ReaderStore::open(&db_path, seed_dir.as_deref())
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            if store
-                .list_profiles()
-                .map(|list| list.is_empty())
-                .unwrap_or(false)
-            {
-                for raw in [
-                    include_str!("../../site-profiles/bilinovel.json"),
-                    include_str!("../../site-profiles/kindle-jp.json"),
-                ] {
-                    let _ = store.save_site_profile(raw);
-                }
-            }
-
-            app.manage(BackendAdapter::new(store, data_dir.clone(), db_path, book_cache, portable));
-            #[cfg(desktop)]
-            app.manage(external_webview::ExternalWebviewState::new(
-                data_dir.join("webview-profile"),
-            ));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -181,6 +184,8 @@ pub fn run() {
             backend_adapter::finish_system_back,
             backend_adapter::set_reading_mode,
             backend_adapter::take_pending_open_file,
+            backend_adapter::check_for_update,
+            backend_adapter::open_external_url,
             backend_adapter::probe_external_page,
             backend_adapter::upsert_source_and_position,
             backend_adapter::restore_external_position,
