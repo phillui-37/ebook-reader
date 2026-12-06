@@ -588,6 +588,8 @@ pub struct Stage1CheckRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapState {
+    #[serde(default)]
+    pub app_version: String,
     pub platform: String,
     pub arch: String,
     pub portable: bool,

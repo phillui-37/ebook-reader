@@ -6,7 +6,7 @@ use reader_core::{
     EpubManifestPayload, ExportedSiteProfile, ProfileValidationResult, ProviderSpreadAcceptance, SpreadMode,
     LocalBookOpenResult, LocalFormat, LocalInspectionResponse, ProbeResult, ReaderStore,
     ReaderSettings, ReadingDirection, RestoreMethod, RestoreOutcome, SiteProfileSummary, SourcePosition,
-    Stage1Capability, Stage1CheckRecord, UpsertSourceInput, WorkStatus, WorkSummary,
+    Stage1Capability, Stage1CheckRecord, UpdateCheckResult, UpsertSourceInput, WorkStatus, WorkSummary,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -184,14 +184,16 @@ impl BackendAdapter {
 #[tauri::command]
 pub fn get_bootstrap_state(adapter: State<'_, BackendAdapter>) -> Result<BootstrapState, String> {
     let store = adapter.store.lock().map_err(|e| e.to_string())?;
-    store
+    let mut state = store
         .get_bootstrap_state(
             std::env::consts::OS,
             std::env::consts::ARCH,
             adapter.portable,
             &adapter.data_dir,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    state.app_version = env!("CARGO_PKG_VERSION").to_string();
+    Ok(state)
 }
 
 #[tauri::command]
@@ -201,12 +203,14 @@ pub fn save_reader_settings(
 ) -> Result<BootstrapState, String> {
     let store = adapter.store.lock().map_err(|e| e.to_string())?;
     store.save_reader_settings(settings).map_err(|e| e.to_string())?;
-    store.get_bootstrap_state(
+    let mut state = store.get_bootstrap_state(
         std::env::consts::OS,
         std::env::consts::ARCH,
         adapter.portable,
         &adapter.data_dir,
-    ).map_err(|e| e.to_string())
+    ).map_err(|e| e.to_string())?;
+    state.app_version = env!("CARGO_PKG_VERSION").to_string();
+    Ok(state)
 }
 
 #[tauri::command]
@@ -994,5 +998,62 @@ pub async fn take_pending_open_file(
     {
         let _ = app;
         Ok(None)
+    }
+}
+
+#[tauri::command]
+pub async fn check_for_update(
+    force: Option<bool>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<UpdateCheckResult, String> {
+    let portable = adapter.portable;
+    let force_check = force.unwrap_or(false);
+    stage3::run(&adapter, move |store, _| {
+        reader_core::check_for_update(
+            &store,
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            portable,
+            force_check,
+        )
+        .map_err(stage3::ipc_error)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    let safe_url = reader_core::validate_github_release_url(&url).map_err(stage3::ipc_error)?;
+    #[cfg(target_os = "android")]
+    {
+        return tauri_plugin_external_webview::open_external_url(&app, &safe_url).await;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app;
+        std::process::Command::new("explorer.exe")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("無法開啟瀏覽器：{e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        std::process::Command::new("open")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("無法開啟瀏覽器：{e}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+    {
+        let _ = app;
+        std::process::Command::new("xdg-open")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("無法開啟瀏覽器：{e}"))?;
+        Ok(())
     }
 }

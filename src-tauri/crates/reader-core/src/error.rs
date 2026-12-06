@@ -95,6 +95,8 @@ pub enum CoreError {
     DavStatus(u16),
     #[error("Invalid progress snapshot")]
     InvalidSnapshot,
+    #[error("Update check failed: {0}")]
+    UpdateCheck(String),
 }
 
 impl CoreError {
@@ -129,6 +131,7 @@ impl CoreError {
             Self::InvalidDavResponse => "invalidDavResponse",
             Self::DavStatus(_) => "davStatus",
             Self::InvalidSnapshot => "invalidSnapshot",
+            Self::UpdateCheck(_) => "updateCheck",
         }
     }
 }

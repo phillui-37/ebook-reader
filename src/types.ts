@@ -105,6 +105,7 @@ export interface Stage1CheckRecord {
 }
 
 export interface BootstrapState {
+  appVersion: string;
   platform: string;
   arch: string;
   portable: boolean;
@@ -470,6 +471,32 @@ export interface ResolveConflictResponse {
   state: SyncStateSummary;
   works: WorkSummary[];
   refreshed: boolean;
+}
+
+export type UpdateCheckStatus =
+  | "updateAvailable"
+  | "upToDate"
+  | "noRelease"
+  | "offline"
+  | "rateLimited";
+
+export interface ReleaseAssetMatch {
+  name: string;
+  downloadUrl: string;
+  size: number;
+}
+
+export interface UpdateCheckResult {
+  status: UpdateCheckStatus;
+  currentVersion: string;
+  latestVersion?: string | null;
+  releaseName?: string | null;
+  releaseUrl: string;
+  publishedAt?: string | null;
+  notes?: string | null;
+  matchedAsset?: ReleaseAssetMatch | null;
+  checkedAt: string;
+  fromCache: boolean;
 }
 
 export const STAGE1_PLATFORMS = ["windows", "macos", "linux", "android"] as const;
