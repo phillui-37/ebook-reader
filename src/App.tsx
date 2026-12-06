@@ -4,6 +4,7 @@ import { dispatchSystemBackRequest } from "./stage5-lifecycle";
 import { ExternalToolsDialog } from "./components/ExternalToolsDialog";
 import { LocalImportDialog } from "./components/LocalImportDialog";
 import { MissingContentDialog } from "./components/MissingContentDialog";
+import { UpdateDialog } from "./components/UpdateDialog";
 import { SyncScreen } from "./screens/SyncScreen";
 import { WebDavScreen } from "./screens/WebDavScreen";
 import { RelationDialog } from "./components/RelationDialog";
@@ -242,8 +243,23 @@ function Shell() {
                 資料目錄：<code>{state.boot.dataDir || "預設路徑"}</code>
               </span>
             </div>
-            <div>
-              <small>頁岸閱讀器 · Wabi-sabi 侘寂排印</small>
+            <div class="runtime-actions">
+              <small>
+                頁岸閱讀器 v{state.boot.appVersion || "0.1.0"} · Wabi-sabi 侘寂排印
+              </small>
+              <button
+                type="button"
+                class="btn quiet runtime-update-btn"
+                id="btn-check-update"
+                onClick={actions.openUpdateDialog}
+              >
+                檢查更新
+                <Show when={state.updateInfo?.status === "updateAvailable"}>
+                  <span class="badge accent">
+                    v{state.updateInfo?.latestVersion}
+                  </span>
+                </Show>
+              </button>
             </div>
           </Show>
         </footer>
@@ -253,6 +269,7 @@ function Shell() {
       <RelationDialog />
       <LocalImportDialog />
       <MissingContentDialog />
+      <UpdateDialog />
     </>
   );
 }

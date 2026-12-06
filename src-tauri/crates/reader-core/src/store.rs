@@ -215,6 +215,7 @@ impl ReaderStore {
         data_dir: &Path,
     ) -> Result<BootstrapState, CoreError> {
         Ok(BootstrapState {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             platform: platform.to_string(),
             arch: arch.to_string(),
             portable,
@@ -225,6 +226,24 @@ impl ReaderStore {
             stage1_checks: self.list_stage1_checks()?,
             spread_acceptances: self.list_provider_spread_acceptances()?,
         })
+    }
+
+    pub fn get_app_setting(&self, key: &str) -> Result<Option<String>, CoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM app_settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_app_setting(&self, key: &str, value: &str) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now_utc_iso()],
+        )?;
+        Ok(())
     }
 
     pub fn get_reader_settings(&self) -> Result<ReaderSettings, CoreError> {
