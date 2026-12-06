@@ -184,6 +184,8 @@ pub fn run() {
             backend_adapter::finish_system_back,
             backend_adapter::set_reading_mode,
             backend_adapter::take_pending_open_file,
+            backend_adapter::check_for_update,
+            backend_adapter::open_external_url,
             backend_adapter::probe_external_page,
             backend_adapter::upsert_source_and_position,
             backend_adapter::restore_external_position,

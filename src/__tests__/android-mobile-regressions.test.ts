@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { checkAndroidReaderInvariants, loadRepoFiles } from "../../scripts/check-android-reader-invariants.mjs";
+import { checkReleaseVersionConsistency, loadRepoVersions } from "../../scripts/check-release-version.mjs";
 import { LocalReaderEngine, normalizeSvgIllustration } from "../reader/localReaderEngine.ts";
 import { resolveEpubHref } from "../reader/epubLinks.ts";
 import {
@@ -654,4 +655,21 @@ test("android/mobile invariant lint catches BackendAdapter managed after webview
   });
   assert.ok(errors.some((e: string) => /WebviewWindowBuilder::from_config/.test(e)));
   assert.ok(errors.some((e: string) => /WindowBuilder::from_config/.test(e)));
+});
+
+test("release version check passes on repo and rejects manifest/tag drift", () => {
+  const versions = loadRepoVersions(repoRoot);
+  assert.deepEqual(checkReleaseVersionConsistency(versions), []);
+  assert.deepEqual(checkReleaseVersionConsistency(versions, `v${versions["package.json"]}`), []);
+
+  const drifted = { ...versions, "src-tauri/tauri.conf.json": "9.9.9" };
+  assert.ok(checkReleaseVersionConsistency(drifted).some((e) => /mismatch/i.test(e)));
+  assert.ok(checkReleaseVersionConsistency(versions, "v9.9.9").some((e) => /does not match/i.test(e)));
+});
+
+test("mock check_for_update returns noRelease and open_external_url enforces https", async () => {
+  const result = await ipc.checkForUpdate(true);
+  assert.equal(result.status, "noRelease");
+  assert.ok(result.releaseUrl.startsWith("https://github.com/phillui-37/ebook-reader/releases"));
+  await assert.rejects(ipc.openExternalUrl("http://github.com/phillui-37/ebook-reader/releases"), /HTTPS/);
 });

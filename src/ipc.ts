@@ -39,6 +39,7 @@ import type {
   SourcePosition,
   Stage1Capability,
   Stage1CheckRecord,
+  UpdateCheckResult,
   UpsertSourceInput,
   WorkStatus,
   WorkSummary,
@@ -72,6 +73,8 @@ interface CommandMap {
   finish_system_back: { args: { requestId: number; handled: boolean; accepted?: boolean }; result: void };
   set_reading_mode: { args: { reading: boolean }; result: void };
   take_pending_open_file: { args: undefined; result: { path: string; fileName: string } | null };
+  check_for_update: { args: { force?: boolean }; result: UpdateCheckResult };
+  open_external_url: { args: { url: string }; result: void };
   close_external_reader: { args: undefined; result: void };
   probe_external_page: { args: { providerId: string }; result: ProbeResult };
   upsert_source_and_position: { args: { input: UpsertSourceInput; davBinding?: DavBinding }; result: WorkSummary[] };
@@ -167,6 +170,8 @@ export const ipc = {
   allowSystemBack: (requestId: number, handled: boolean) => call("finish_system_back", { requestId, handled }),
   setReadingMode: (reading: boolean) => call("set_reading_mode", { reading }),
   takePendingOpenFile: () => call("take_pending_open_file", undefined),
+  checkForUpdate: (force = false) => call("check_for_update", { force }),
+  openExternalUrl: (url: string) => call("open_external_url", { url }),
   closeExternalReader: () => call("close_external_reader", undefined),
   probeExternalPage: (providerId: string) => call("probe_external_page", { providerId }),
   upsertSourceAndPosition: (input: UpsertSourceInput, davBinding?: DavBinding) =>

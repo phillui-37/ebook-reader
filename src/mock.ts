@@ -24,6 +24,7 @@ import type {
   SourceRecord,
   Stage1CheckRecord,
   TxtDocumentPayload,
+  UpdateCheckResult,
   UpsertSourceInput,
   WorkStatus,
   WorkSummary,
@@ -51,6 +52,7 @@ const samplePosition = (over: Partial<SourcePosition>): SourcePosition => ({
 });
 
 const state: BootstrapState = {
+  appVersion: "0.1.0",
   platform: "browser-preview",
   arch: globalThis.navigator?.userAgent.includes("arm") ? "arm64" : "unknown",
   portable: false,
@@ -821,6 +823,29 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
         w.lastReadAt = src.position?.updatedAt ?? now();
       }
       return clone(state.works);
+    }
+    case "check_for_update": {
+      const res: UpdateCheckResult = {
+        status: "noRelease",
+        currentVersion: state.appVersion,
+        latestVersion: null,
+        releaseName: null,
+        releaseUrl: "https://github.com/phillui-37/ebook-reader/releases",
+        publishedAt: null,
+        notes: null,
+        matchedAsset: null,
+        checkedAt: now(),
+        fromCache: false,
+      };
+      return res;
+    }
+    case "open_external_url": {
+      const url = String(args?.url ?? "");
+      if (!url.startsWith("https://")) throw new Error("[updateCheck] 只允許開啟 HTTPS 連結");
+      if (typeof window !== "undefined") {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+      return undefined;
     }
     default:
       throw new Error(`[mock] 未知指令 ${cmd}`);

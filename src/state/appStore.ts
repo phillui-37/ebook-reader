@@ -25,6 +25,7 @@ import {
   type SourceRelation,
   type SpreadMode,
   type Stage1Capability,
+  type UpdateCheckResult,
   type WorkStatus,
   type WorkSummary,
 } from "../ipc";
@@ -68,7 +69,8 @@ export type ActiveDialog =
   | { kind: "external-tools" }
   | { kind: "relation"; probe: ProbeResult | null }
   | { kind: "local-import"; response: LocalInspectionResponse; davBinding?: DavBinding }
-  | { kind: "missing-content"; sourceId: string };
+  | { kind: "missing-content"; sourceId: string }
+  | { kind: "update" };
 
 export interface AppStoreState {
   boot: BootstrapState;
@@ -87,6 +89,9 @@ export interface AppStoreState {
   syncState: SyncStateSummary | null;
   notice: string;
   dialog: ActiveDialog;
+  updateInfo: UpdateCheckResult | null;
+  updateChecking: boolean;
+  updateError: string;
 }
 
 export interface AppStoreActions {
@@ -144,6 +149,9 @@ export interface AppStoreActions {
   updateSettings: (settings: ReaderSettings) => void;
   openExternalTools: () => void;
   openRelationDialog: (probe?: ProbeResult | null) => void;
+  openUpdateDialog: () => void;
+  checkForUpdate: (force?: boolean) => Promise<void>;
+  openExternalUrl: (url: string) => Promise<void>;
   closeDialog: () => void;
 }
 
@@ -167,6 +175,7 @@ function ensureHiddenFileInput(): HTMLInputElement {
 export function createAppStore(): AppStoreValue {
   const [state, setState] = createStore<AppStoreState>({
     boot: {
+      appVersion: "",
       platform: "unknown",
       arch: "unknown",
       portable: false,
@@ -192,6 +201,9 @@ export function createAppStore(): AppStoreValue {
     syncState: null,
     notice: "",
     dialog: { kind: "none" },
+    updateInfo: null,
+    updateChecking: false,
+    updateError: "",
   });
 
   // Sync body[data-mode] and native Android system bars with active screen
@@ -232,6 +244,7 @@ export function createAppStore(): AppStoreValue {
 
   let syncRequest = 0;
   let accountsRequest = 0;
+  let updateRequest = 0;
   let downloadActive = false;
 
   function applySyncState(targetId: string, summary: SyncStateSummary, works?: WorkSummary[]) {
@@ -965,6 +978,52 @@ export function createAppStore(): AppStoreValue {
       });
     },
 
+    openUpdateDialog() {
+      setState((draft) => {
+        draft.dialog = { kind: "update" };
+      });
+      if (!state.updateInfo && !state.updateChecking) {
+        void actions.checkForUpdate(true);
+      }
+    },
+
+    async checkForUpdate(force = false) {
+      const request = ++updateRequest;
+      setState((draft) => {
+        draft.updateChecking = true;
+        if (force) draft.updateError = "";
+      });
+      try {
+        const result = await ipc.checkForUpdate(force);
+        if (request !== updateRequest) return;
+        setState((draft) => {
+          draft.updateInfo = result;
+          draft.updateError = "";
+        });
+      } catch (err) {
+        if (request !== updateRequest) return;
+        if (force) {
+          setState((draft) => {
+            draft.updateError = err instanceof Error ? err.message : String(err);
+          });
+        }
+      } finally {
+        if (request === updateRequest) {
+          setState((draft) => {
+            draft.updateChecking = false;
+          });
+        }
+      }
+    },
+
+    async openExternalUrl(url: string) {
+      try {
+        await ipc.openExternalUrl(url);
+      } catch (err) {
+        actions.setNotice(`開啟外部連結失敗：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+
     closeDialog() {
       setState((draft) => {
         draft.dialog = { kind: "none" };
@@ -1049,6 +1108,7 @@ export function createAppStore(): AppStoreValue {
   onSettled(() => {
     void actions.reloadState();
     void actions.reloadDavAccounts().catch((error) => actions.setNotice(String(error)));
+    void actions.checkForUpdate(false);
 
     let disposed = false;
     let unlistenProgress: (() => void) | null = null;
