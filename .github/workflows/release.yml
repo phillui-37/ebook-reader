@@ -142,73 +142,10 @@ jobs:
           path: |
             src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
 
-  android:
-    if: github.repository == 'phillui-37/ebook-reader'
-    runs-on: [self-hosted, Linux, X64, xps, android-kvm]
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        abi: [arm64, x86_64]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build Android APK (${{ matrix.abi }}) via XPS on-demand SDK
-        env:
-          ANDROID_IMAGE: localhost/ci-tauri-linux-android:latest
-          ANDROID_PACKAGES: >-
-            platform-tools
-            platforms;android-35
-            platforms;android-36
-            platforms;android-37.0
-            build-tools;36.0.0
-            build-tools;37.0.0
-            ndk;30.0.16248370
-          ANDROID_USE_KVM: "1"
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          BUILD_ABI: ${{ matrix.abi }}
-        run: |
-          cleanup_signing() {
-            rm -f "$GITHUB_WORKSPACE/.ci-release.jks" "$GITHUB_WORKSPACE/.ci-signing.env"
-          }
-          trap cleanup_signing EXIT
-          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
-            umask 077
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$GITHUB_WORKSPACE/.ci-release.jks"
-            {
-              printf 'export ANDROID_KEYSTORE_PATH=%q\n' "/workspace/.ci-release.jks"
-              printf 'export ANDROID_KEYSTORE_PASSWORD=%q\n' "$ANDROID_KEYSTORE_PASSWORD"
-              printf 'export ANDROID_KEY_ALIAS=%q\n' "$ANDROID_KEY_ALIAS"
-              printf 'export ANDROID_KEY_PASSWORD=%q\n' "$ANDROID_KEY_PASSWORD"
-            } > "$GITHUB_WORKSPACE/.ci-signing.env"
-          elif [[ -n "$ANDROID_KEYSTORE_PASSWORD$ANDROID_KEY_ALIAS$ANDROID_KEY_PASSWORD" ]]; then
-            echo "Android signing requires ANDROID_KEYSTORE_BASE64 and all three signing credentials." >&2
-            exit 1
-          fi
-          /srv/ai-infra/ci-tools/android-run.sh "$GITHUB_WORKSPACE" -- \
-            bash -lc '
-              set -euo pipefail
-              export CARGO_HOME=/gradle-cache/cargo-home
-              export npm_config_cache=/gradle-cache/npm-cache
-              export NDK_HOME=/sdk/ndk/30.0.16248370
-              mkdir -p "$CARGO_HOME" "$npm_config_cache"
-              npm ci
-              if [[ -f /workspace/.ci-signing.env ]]; then
-                # shellcheck disable=SC1091
-                source /workspace/.ci-signing.env
-                npm run package:android-apk -- --abi "'"$BUILD_ABI"'" --mode release
-              else
-                npm run package:android-apk -- --abi "'"$BUILD_ABI"'" --mode debug
-              fi
-            '
-      - uses: actions/upload-artifact@v4
-        with:
-          name: android-${{ matrix.abi }}
-          retention-days: 7
-          path: artifacts/yean-reader-android-${{ matrix.abi }}-*.apk
-          if-no-files-found: error
+  # Signed Android release APKs are intentionally built, signed (in /dev/shm tmpfs),
+  # verified, and uploaded directly to GitHub Releases by the self-hosted ai-infra
+  # Dagu + OpenBao + XPS pipeline (`xps-release-ebook-reader`), so GitHub never
+  # holds Android release signing keys.
 
   publish:
     if: >-
@@ -216,7 +153,7 @@ jobs:
       startsWith(github.ref, 'refs/tags/v') &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
-    needs: [windows-x64, windows-arm64, linux-x64, macos-arm64-hosted, macos-arm64-mbp, android]
+    needs: [windows-x64, windows-arm64, linux-x64, macos-arm64-hosted, macos-arm64-mbp]
     runs-on: ubuntu-latest
     permissions:
       contents: write
