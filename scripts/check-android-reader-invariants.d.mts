@@ -6,6 +6,7 @@ export interface AndroidReaderInvariantFiles {
   androidManifestXml?: string;
   localReaderScreenTsx?: string;
   localReaderEngineTs?: string;
+  tauriLibRs?: string;
   sheetDialogs?: Record<string, string>;
 }
 
