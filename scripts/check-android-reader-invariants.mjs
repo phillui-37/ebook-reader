@@ -243,6 +243,24 @@ export function checkAndroidReaderInvariants(files) {
     errors.push("ExternalWebViewPlugin.kt: must expose takePendingOpenFile and emit app-open-local-file so cold-start and warm-start EPUB/PDF intents are never dropped.");
   }
 
+  // 7. BackendAdapter state must be managed BEFORE any main window/webview is created
+  //    (otherwise Android WebView boots asynchronously and fires startup IPCs before .manage()).
+  if (files.tauriLibRs) {
+    const manageIdx = files.tauriLibRs.indexOf("app.manage(BackendAdapter::new(");
+    const mobileBuildIdx = files.tauriLibRs.indexOf("WebviewWindowBuilder::from_config(");
+    const desktopBuildIdx = files.tauriLibRs.indexOf("WindowBuilder::from_config(");
+    if (manageIdx < 0) {
+      errors.push("src-tauri/src/lib.rs: must register BackendAdapter via app.manage(BackendAdapter::new(...)).");
+    } else {
+      if (mobileBuildIdx >= 0 && manageIdx > mobileBuildIdx) {
+        errors.push("src-tauri/src/lib.rs: app.manage(BackendAdapter::new(...)) must run BEFORE WebviewWindowBuilder::from_config(...) so Android WebView startup IPCs never fail with 'state not managed for field adapter'.");
+      }
+      if (desktopBuildIdx >= 0 && manageIdx > desktopBuildIdx) {
+        errors.push("src-tauri/src/lib.rs: app.manage(BackendAdapter::new(...)) must run BEFORE WindowBuilder::from_config(...) so Desktop WebView startup IPCs never race state initialization.");
+      }
+    }
+  }
+
   return errors;
 }
 
@@ -256,6 +274,7 @@ export function loadRepoFiles(repoRoot) {
     androidManifestXml: read("src-tauri/gen/android/app/src/main/AndroidManifest.xml"),
     localReaderScreenTsx: read("src/screens/LocalReaderScreen.tsx"),
     localReaderEngineTs: read("src/reader/localReaderEngine.ts"),
+    tauriLibRs: read("src-tauri/src/lib.rs"),
     sheetDialogs: {
       "src/components/LocalImportDialog.tsx": read("src/components/LocalImportDialog.tsx"),
       "src/components/RelationDialog.tsx": read("src/components/RelationDialog.tsx"),

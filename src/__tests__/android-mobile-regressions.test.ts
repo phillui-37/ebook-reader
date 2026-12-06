@@ -640,3 +640,18 @@ test("android/mobile invariant lint guards EPUB/PDF app-picker intent registrati
   });
   assert.ok(wrappedNav.some((e: string) => /flex-wrap: wrap/.test(e)));
 });
+
+test("android/mobile invariant lint catches BackendAdapter managed after webview creation", () => {
+  const base = loadRepoFiles(repoRoot);
+  const brokenOrder = `
+    tauri::WebviewWindowBuilder::from_config(app, &win_cfg)?.build()?;
+    tauri::window::WindowBuilder::from_config(app, &win_cfg)?.build()?;
+    app.manage(BackendAdapter::new(store, data_dir.clone(), db_path, book_cache, portable));
+  `;
+  const errors = checkAndroidReaderInvariants({
+    ...base,
+    tauriLibRs: brokenOrder,
+  });
+  assert.ok(errors.some((e: string) => /WebviewWindowBuilder::from_config/.test(e)));
+  assert.ok(errors.some((e: string) => /WindowBuilder::from_config/.test(e)));
+});
