@@ -206,6 +206,8 @@ pub fn run() {
             backend_adapter::stage3::save_webdav_config,
             backend_adapter::stage3::test_webdav_connection,
             backend_adapter::stage3::list_webdav_directory,
+            backend_adapter::stage3::get_cached_webdav_directory,
+            backend_adapter::stage3::batch_import_webdav_records,
             backend_adapter::stage3::cache_webdav_book,
             backend_adapter::stage3::get_sync_state,
             backend_adapter::stage3::set_sync_offline,

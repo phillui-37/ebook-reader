@@ -608,6 +608,11 @@ pub async fn relink_local_source_file(
             confirmed: confirm_changed.unwrap_or(false),
             candidate_hash: expected_candidate_hash.as_deref(),
             source_revision: expected_source_revision.as_deref(),
+            verified_fresh: true,
+            cached_etag: None,
+            cached_size: None,
+            expected_etag: None,
+            expected_size: None,
         };
         relink_local_source(&mut store, &source_id, &new_path, confirmation)
     })
@@ -628,12 +633,63 @@ struct RecoveryConfirmation<'a> {
     confirmed: bool,
     candidate_hash: Option<&'a str>,
     source_revision: Option<&'a str>,
+    verified_fresh: bool,
+    cached_etag: Option<&'a str>,
+    cached_size: Option<u64>,
+    expected_etag: Option<&'a str>,
+    expected_size: Option<u64>,
 }
 
 struct SourceRecovery {
     source: reader_core::SourceRecord,
+    resolved_source_id: String,
     mismatch: bool,
     preview: Option<(String, String)>,
+}
+
+fn placeholder_validators_mismatch(
+    source: &reader_core::SourceRecord,
+    binding: Option<(&str, &str)>,
+    cached_etag: Option<&str>,
+    cached_size: Option<u64>,
+    expected_etag: Option<&str>,
+    expected_size: Option<u64>,
+) -> bool {
+    let etag_mismatch = |expected: &str| {
+        cached_etag.is_none_or(|actual| {
+            !reader_core::webdav::is_strong_etag(actual) || actual != expected
+        })
+    };
+    let size_mismatch = |expected: u64| cached_size.is_some_and(|actual| actual != expected);
+    source.metadata_placeholder
+        && binding.is_some()
+        && (source.dav_etag.as_deref().is_some_and(etag_mismatch)
+            || expected_etag
+                .filter(|etag| reader_core::webdav::is_strong_etag(etag))
+                .is_some_and(etag_mismatch)
+            || source.file_size.is_some_and(size_mismatch)
+            || expected_size.is_some_and(size_mismatch))
+}
+
+fn is_first_lazy_materialization(
+    source: &reader_core::SourceRecord,
+    binding: Option<(&str, &str)>,
+    cached_etag: Option<&str>,
+    cached_size: Option<u64>,
+    expected_etag: Option<&str>,
+    expected_size: Option<u64>,
+) -> bool {
+    source.metadata_placeholder
+        && source.content_missing
+        && source.file_hash.is_none()
+        && source.position.as_ref().and_then(|position| position.content_hash.as_deref()).is_none()
+        && !placeholder_validators_mismatch(source, binding, cached_etag, cached_size, expected_etag, expected_size)
+        && binding.is_some_and(|(account_id, href)| {
+            source.dav_account_id.as_deref().is_none_or(|existing| existing == account_id)
+                && source.dav_href.as_deref().is_some_and(|value| {
+                    value.trim_start_matches('/') == href.trim_start_matches('/')
+                })
+        })
 }
 
 fn recover_source(
@@ -656,7 +712,28 @@ fn recover_source(
             .chain(source.position.as_ref().and_then(|position| position.content_hash.as_deref()))
             .filter(|hash| !hash.trim().is_empty())
             .peekable();
-        let mismatch = if hashes.peek().is_some() {
+        let validator_mismatch = placeholder_validators_mismatch(
+            &source,
+            binding,
+            confirmation.cached_etag,
+            confirmation.cached_size,
+            confirmation.expected_etag,
+            confirmation.expected_size,
+        );
+        let first_lazy_materialization = confirmation.verified_fresh
+            && is_first_lazy_materialization(
+                &source,
+                binding,
+                confirmation.cached_etag,
+                confirmation.cached_size,
+                confirmation.expected_etag,
+                confirmation.expected_size,
+            );
+        let mismatch = if first_lazy_materialization {
+            false
+        } else if validator_mismatch {
+            true
+        } else if hashes.peek().is_some() {
             hashes.any(|hash| !hash.eq_ignore_ascii_case(&info.file_hash))
         } else {
             !source.identity_key.is_empty()
@@ -665,25 +742,26 @@ fn recover_source(
         };
         let snapshot = serde_json::to_vec(&source).map_err(|err| err.to_string())?;
         let revision = local::sha256_bytes(&snapshot);
+        let unverified_placeholder = source.metadata_placeholder && !first_lazy_materialization;
         let needs_preview = if confirmation.confirmed {
             confirmation.candidate_hash != Some(info.file_hash.as_str())
                 || confirmation.source_revision != Some(revision.as_str())
         } else {
-            mismatch || (binding.is_none() && source.content_missing)
+            mismatch || unverified_placeholder || (binding.is_none() && source.content_missing)
         };
         if needs_preview {
             let reason = if mismatch { "hash-or-identity" } else if confirmation.confirmed {
                 "preview-changed"
             } else { "missing-content" };
-            return Ok(SourceRecovery { source, mismatch, preview: Some((reason.into(), revision)) });
+            return Ok(SourceRecovery { resolved_source_id: source.source_id.clone(), source, mismatch, preview: Some((reason.into(), revision)) });
         }
 
-        // Compare the same source snapshot again under the writer lock.
-        if store.update_local_source_with_dav_binding(
-            source_id, &info.file_path, &info.file_hash, info.file_size, info.detected_direction,
-            binding, Some(&source),
-        ).map_err(stage3::ipc_error)?.is_some() {
-            return Ok(SourceRecovery { source, mismatch, preview: None });
+        // Compare the same source snapshot again under the writer lock and commit
+        // file binding + placeholder enrichment atomically after cover I/O succeeds.
+        if let Some(updated) = store.materialize_dav_source_with_enrichment(
+            source_id, info, binding, Some(&source), source.metadata_placeholder,
+        ).map_err(stage3::ipc_error)? {
+            return Ok(SourceRecovery { resolved_source_id: updated.source_id, source, mismatch, preview: None });
         }
     }
 }
@@ -704,7 +782,7 @@ fn relink_local_source(
         }));
     }
     let inspection = local::inspect_local_file(target).map_err(stage3::ipc_error)?;
-    let SourceRecovery { source, mismatch, preview } =
+    let SourceRecovery { source, resolved_source_id, mismatch, preview } =
         recover_source(store, source_id, &inspection, None, confirmation)?;
     let prev_hash = source.position.as_ref().and_then(|p| p.content_hash.clone())
         .or_else(|| source.file_hash.clone());
@@ -730,7 +808,7 @@ fn relink_local_source(
             detected_direction: inspection.detected_direction,
         });
     }
-    let mut opened = open_local_book_inner(store, source_id, prev_hash)?;
+    let mut opened = open_local_book_inner(store, &resolved_source_id, prev_hash)?;
     opened.content_changed |= mismatch;
     Ok(opened)
 }
@@ -1055,5 +1133,157 @@ pub async fn open_external_url(app: AppHandle, url: String) -> Result<(), String
             .spawn()
             .map_err(|e| format!("無法開啟瀏覽器：{e}"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reader_core::{DavAccountInput, DavAccountPurpose, DavPreset, LocalFileInspection, LocalFormat, IdentifierQuality};
+
+    fn sample_inspection(file_path: &str, hash: &str, identity_key: Option<&str>) -> LocalFileInspection {
+        LocalFileInspection {
+            format: LocalFormat::Epub,
+            provider_id: "local-epub".into(),
+            file_path: file_path.into(),
+            file_name: "book.epub".into(),
+            file_hash: hash.into(),
+            file_size: 128,
+            title: Some("Real Title".into()),
+            author: Some("Real Author".into()),
+            language: Some("zh-Hant".into()),
+            series_name: None,
+            volume_number: None,
+            cover_data_url: None,
+            edition_label: None,
+            identity_key: identity_key.map(str::to_owned),
+            identifier_quality: IdentifierQuality::Isbn,
+            raw_identifiers: Vec::new(),
+            detected_direction: Some(ReadingDirection::VerticalRl),
+            metadata_incomplete: false,
+            encoding: None,
+            page_count: None,
+            chapter_count: Some(1),
+            total_chars: Some(100),
+        }
+    }
+
+    #[test]
+    fn placeholder_materializes_without_confirmation_while_hashless_known_identity_requires_confirmation() {
+        let mut store = ReaderStore::open(Path::new(":memory:"), None).unwrap();
+        store.save_dav_account(DavAccountInput {
+            account_id: "acct".into(),
+            name: "Books".into(),
+            purpose: DavAccountPurpose::Books,
+            preset: DavPreset::Custom,
+            base_url: "https://books.example.test/dav/".into(),
+            book_root_href: "/".into(),
+            sync_href: String::new(),
+            username: "reader".into(),
+            secret: "pw".into(),
+            clear_secret: false,
+        }).unwrap();
+        // Genuine placeholder with strong import-time ETag
+        assert!(store.import_dav_metadata_record("acct", "novels/book.epub", "book.epub", Some(128), None, None, Some("\"etag-v1\"")).unwrap());
+        let placeholder = store.list_works().unwrap()[0].editions[0].sources[0].clone();
+        assert_eq!(placeholder.dav_etag.as_deref(), Some("\"etag-v1\""));
+        assert!(is_first_lazy_materialization(&placeholder, Some(("acct", "novels/book.epub")), Some("\"etag-v1\""), Some(128), Some("\"etag-v1\""), Some(128)));
+        // Equal-size remote replacement with different ETag (stored or listing) must NOT silently materialize.
+        assert!(!is_first_lazy_materialization(&placeholder, Some(("acct", "novels/book.epub")), Some("\"etag-v2\""), Some(128), Some("\"etag-v1\""), Some(128)));
+
+        // Synced placeholder (dav_account_id cleared across devices) still qualifies by dav_href + metadata_placeholder.
+        let mut synced_placeholder = placeholder.clone();
+        synced_placeholder.dav_account_id = None;
+        synced_placeholder.dav_etag = None;
+        assert!(is_first_lazy_materialization(&synced_placeholder, Some(("other-acct", "novels/book.epub")), None, Some(128), None, None));
+
+        // Non-placeholder hashless source with a known real identity must NOT skip mismatch verification.
+        let mut known_identity = placeholder.clone();
+        known_identity.metadata_placeholder = false;
+        known_identity.identity_key = "isbn:9784041099999".into();
+        assert!(!is_first_lazy_materialization(&known_identity, Some(("acct", "novels/book.epub")), Some("\"etag-v1\""), Some(128), None, None));
+
+        let inspection = sample_inspection("/tmp/book.epub", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", Some("isbn:9784041000001"));
+        // Equal-size remote replacement with a changed ETag requires confirmation and flags mismatch.
+        let etag_changed = recover_source(
+            &mut store,
+            &placeholder.source_id,
+            &inspection,
+            Some(("acct", "novels/book.epub")),
+            RecoveryConfirmation { confirmed: false, candidate_hash: None, source_revision: None, verified_fresh: true, cached_etag: Some("\"etag-v2\""), cached_size: Some(128), expected_etag: Some("\"etag-v1\""), expected_size: Some(128) },
+        ).unwrap();
+        assert!(etag_changed.mismatch);
+        assert_eq!(etag_changed.preview.as_ref().map(|(r, _)| r.as_str()), Some("hash-or-identity"));
+
+        // Stale cache must NOT silently finalize a placeholder (local or synced with empty identity_key).
+        let stale_recovery = recover_source(
+            &mut store,
+            &placeholder.source_id,
+            &inspection,
+            Some(("acct", "novels/book.epub")),
+            RecoveryConfirmation { confirmed: false, candidate_hash: None, source_revision: None, verified_fresh: false, cached_etag: Some("\"etag-v1\""), cached_size: Some(128), expected_etag: None, expected_size: None },
+        ).unwrap();
+        assert!(stale_recovery.preview.is_some());
+        let sync_dir = std::env::temp_dir().join(format!("yean-sync-placeholder-{}", uuid::Uuid::new_v4()));
+        let adapter_a = reader_core::sync::DirectorySyncAdapter::new("dir", sync_dir.clone());
+        reader_core::sync::sync_with_adapter(&store, &adapter_a, "dev-a").unwrap();
+        let mut store_b = ReaderStore::open(Path::new(":memory:"), None).unwrap();
+        let adapter_b = reader_core::sync::DirectorySyncAdapter::new("dir", sync_dir.clone());
+        reader_core::sync::sync_with_adapter(&store_b, &adapter_b, "dev-b").unwrap();
+        let _ = std::fs::remove_dir_all(&sync_dir);
+        let synced_src = store_b.list_works().unwrap()[0].editions[0].sources[0].clone();
+        assert!(synced_src.identity_key.is_empty());
+        assert!(synced_src.metadata_placeholder);
+        let stale_synced_recovery = recover_source(
+            &mut store_b,
+            &synced_src.source_id,
+            &inspection,
+            Some(("acct-b", "novels/book.epub")),
+            RecoveryConfirmation { confirmed: false, candidate_hash: None, source_revision: None, verified_fresh: false, cached_etag: None, cached_size: Some(128), expected_etag: None, expected_size: None },
+        ).unwrap();
+        assert_eq!(stale_synced_recovery.preview.as_ref().map(|(r, _)| r.as_str()), Some("missing-content"));
+        // Selecting a different href for a synced placeholder must also require confirmation.
+        let wrong_href_recovery = recover_source(
+            &mut store_b,
+            &synced_src.source_id,
+            &inspection,
+            Some(("acct-b", "novels/different.epub")),
+            RecoveryConfirmation { confirmed: false, candidate_hash: None, source_revision: None, verified_fresh: true, cached_etag: None, cached_size: Some(128), expected_etag: None, expected_size: None },
+        ).unwrap();
+        assert_eq!(wrong_href_recovery.preview.as_ref().map(|(r, _)| r.as_str()), Some("missing-content"));
+
+        // Verify recover_source flags mismatch on a non-placeholder hashless source with a different identity.
+        let works = store.upsert_source_and_position(UpsertSourceInput {
+            source_id: None,
+            target_work_id: None,
+            relation: None,
+            provider_id: "local-epub".into(),
+            identity_key: "isbn:9784041099999".into(),
+            title: "Known Book".into(),
+            author: "Known Author".into(),
+            url: String::new(),
+            language: None,
+            series_name: None,
+            volume_number: None,
+            cover_data_url: None,
+            file_hash: None,
+            file_size: None,
+            edition_label: None,
+            detected_direction: None,
+            direction_pref: Some(ReadingDirection::VerticalRl),
+            position: None,
+        }).unwrap();
+        let known_src = works.iter().flat_map(|w| &w.editions).flat_map(|e| &e.sources)
+            .find(|s| s.identity_key == "isbn:9784041099999").unwrap();
+        store.bind_dav_source(&known_src.source_id, "acct", "novels/book.epub").unwrap();
+        let recovery = recover_source(
+            &mut store,
+            &known_src.source_id,
+            &inspection,
+            Some(("acct", "novels/book.epub")),
+            RecoveryConfirmation { confirmed: false, candidate_hash: None, source_revision: None, verified_fresh: true, cached_etag: None, cached_size: Some(128), expected_etag: None, expected_size: None },
+        ).unwrap();
+        assert!(recovery.mismatch);
+        assert_eq!(recovery.preview.as_ref().map(|(r, _)| r.as_str()), Some("hash-or-identity"));
     }
 }

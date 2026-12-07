@@ -79,6 +79,8 @@ pub struct DavDownloadMeta {
     pub received_bytes: u64,
     pub content_length: Option<u64>,
     pub etag: Option<String>,
+    #[serde(default)]
+    pub has_etag_header: bool,
     pub status: u16,
 }
 
@@ -504,6 +506,13 @@ pub struct SourcePosition {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DavSourceAlias {
+    pub account_id: String,
+    pub href: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceRecord {
@@ -530,8 +539,14 @@ pub struct SourceRecord {
     pub dav_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dav_href: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dav_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dav_aliases: Vec<DavSourceAlias>,
     #[serde(default)]
     pub content_missing: bool,
+    #[serde(default)]
+    pub metadata_placeholder: bool,
     #[serde(default)]
     pub position: Option<SourcePosition>,
 }

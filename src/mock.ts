@@ -5,7 +5,7 @@ import type { AppEvents } from "./ipc";
 
 import bilinovelProfile from "../site-profiles/bilinovel.json" with { type: "json" };
 import kindleProfile from "../site-profiles/kindle-jp.json" with { type: "json" };
-import { createMockStage3, mockRecoveryPreview } from "./mock-stage3.ts";
+import { createMockStage3, deduplicateMockPlaceholder, enrichMockPlaceholder, mockRecoveryPreview } from "./mock-stage3.ts";
 import { validateProfileDraft } from "./stage4-helpers.ts";
 import type {
   DavBinding,
@@ -535,6 +535,8 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
     case "save_webdav_config": return stage3.saveAccount(args.input);
     case "test_webdav_connection": return stage3.testConnection(args.accountId);
     case "list_webdav_directory": return stage3.listDirectory(args.accountId, args.href);
+    case "get_cached_webdav_directory": return stage3.getCachedDirectory(args.accountId, args.href);
+    case "batch_import_webdav_records": return stage3.batchImport(args.accountId, args.dirHref, args.entries, args.expectedGeneration);
     case "cache_webdav_book": return stage3.cacheBook(args);
     case "get_sync_state": return stage3.summary(args.targetId);
     case "set_sync_offline": return stage3.setOffline(args.offline, args.targetId ?? undefined);
@@ -712,9 +714,9 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
     }
     case "open_local_book":
     case "relink_local_source_file": {
-      const src = findSource(args.sourceId);
+      let src = findSource(args.sourceId);
       if (!src) throw new Error("找不到來源");
-      const work = findWork(src.workId)!;
+      let work = findWork(src.workId)!;
       const fmt = src.providerId === "local-epub" ? "epub" : src.providerId === "local-pdf" ? "pdf" : "txt";
       const previousHash = src.position?.contentHash ?? src.fileHash ?? null;
       let contentChanged = Boolean(previousHash && src.fileHash && previousHash !== src.fileHash);
@@ -730,10 +732,17 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
             currentHash: inspection.fileHash,
           } satisfies LocalBookOpenResult;
         }
-        Object.assign(src, {
-          url: inspection.filePath, fileHash: inspection.fileHash, fileSize: inspection.fileSize,
-          contentMissing: false,
-        });
+        const duplicate = deduplicateMockPlaceholder(state.works, src, inspection, inspection.filePath);
+        if (duplicate) {
+          src = duplicate;
+          work = findWork(src.workId)!;
+        } else {
+          Object.assign(src, {
+            url: inspection.filePath, fileHash: inspection.fileHash, fileSize: inspection.fileSize,
+            contentMissing: false, davEtag: null,
+          });
+          enrichMockPlaceholder(src, inspection, work);
+        }
       }
       if (!src.contentMissing && work.status === "unread") work.status = "reading";
       const sampleTxt: TxtDocumentPayload | null =

@@ -293,6 +293,7 @@ impl WebDavClient {
             .flat_map(|value| value.split(','))
             .last().is_some_and(|coding| coding.trim().eq_ignore_ascii_case("chunked"));
         let framed_complete = content_length.is_some() || is_chunked;
+        let has_etag_header = response.headers().contains_key(ETAG);
         let etag = etag(&response);
         let mut received_bytes = 0;
         let mut buf = [0; 32 * 1024];
@@ -306,7 +307,7 @@ impl WebDavClient {
         if content_length.is_some_and(|length| length != received_bytes) {
             return Err(CoreError::IncompleteTransfer);
         }
-        Ok(DavDownloadMeta { framed_complete, received_bytes, content_length, etag, status: status.as_u16() })
+        Ok(DavDownloadMeta { framed_complete, received_bytes, content_length, etag, has_etag_header, status: status.as_u16() })
     }
 
     pub fn get_bytes(&self, href: &str) -> Result<Option<(Vec<u8>, Option<String>)>, CoreError> {
