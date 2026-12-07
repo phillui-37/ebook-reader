@@ -4,6 +4,7 @@ import { BookCacheProgress } from "../components/BookCacheProgress";
 import { ipc, type DavAccountPublic, type DavDirectoryEntry, type DavPreset, type SaveDavAccountInput } from "../ipc";
 import { applyDavCacheResult, buildNextcloudDavUrl, confirmRecovery, createOperationScope, davReadOptions, DEFAULT_NEXTCLOUD_URL, OFFLINE_BOOK_NOTICE, validateCustomDavUrl } from "../stage3-helpers";
 import { AppStoreContext } from "../state/appStore";
+import { buildImportedSourceMap, filterSortDavEntries, isSupportedBookEntry, normalizeDavDirHref, normalizeDavHref, selectableHrefs, shouldCancelLongPress, toggleHrefSelection, type DavFormatFilter, type DavLocalFilter, type DavSort } from "../webdav-helpers";
 
 function accountFields(account?: DavAccountPublic): SaveDavAccountInput {
   return {
@@ -38,6 +39,22 @@ export function WebDavScreen() {
   const [form, setForm] = createStore(accountFields());
   const [href, setHref] = createSignal("");
   const [entries, setEntries] = createSignal<DavDirectoryEntry[]>([]);
+  const [listingGeneration, setListingGeneration] = createSignal<number | null>(null);
+  const [listingFromCache, setListingFromCache] = createSignal(false);
+  const [search, setSearch] = createSignal("");
+  const [formatFilter, setFormatFilter] = createSignal<DavFormatFilter>("all");
+  const [localFilter, setLocalFilter] = createSignal<DavLocalFilter>("all");
+  const [sort, setSort] = createSignal<DavSort>("name-asc");
+  const [multiSelect, setMultiSelect] = createSignal(false);
+  const [selectedHrefs, setSelectedHrefs] = createSignal<string[]>([]);
+  const [scanning, setScanning] = createSignal(false);
+  const [scanPath, setScanPath] = createSignal("");
+  let holdTimer: ReturnType<typeof setTimeout> | undefined;
+  let suppressTimer: ReturnType<typeof setTimeout> | undefined;
+  let holdOrigin: { x: number; y: number } | undefined;
+  let longPressActive = false;
+  let suppressClick = false;
+  let browsedAccountId = "";
   const [loading, setLoading] = createSignal(false);
   const [accountBusy, setAccountBusy] = createSignal(false);
   const [testingConnection, setTestingConnection] = createSignal(false);
@@ -47,7 +64,7 @@ export function WebDavScreen() {
   const [downloadError, setDownloadError] = createSignal("");
   const [downloadNotice, setDownloadNotice] = createSignal("");
   const [downloadBusy, setDownloadBusy] = createSignal(false);
-  type Attempt = { entry: DavDirectoryEntry; action: "import" | "refresh" | "read" };
+  type Attempt = { entry: DavDirectoryEntry; action: "import" | "refresh" | "read"; sourceId?: string | null };
   type DavRequest = Omit<CacheWebDavBookInput, "requestId">;
   type PendingRecovery = { input: DavRequest; preview: RecoveryPreview };
   const [attempt, setAttempt] = createSignal<Attempt | null>(null);
@@ -73,26 +90,65 @@ export function WebDavScreen() {
   const accountOperation = createOperationScope();
   const connectionTest = createOperationScope();
   const downloads = createOperationScope();
+  const batchOperation = createOperationScope();
   onCleanup(() => {
+    clearTimeout(holdTimer);
+    clearTimeout(suppressTimer);
     browsing.dispose();
     accountOperation.dispose();
     connectionTest.dispose();
     downloads.dispose();
+    batchOperation.dispose();
   });
 
   async function browse(accountId: string, directory: string) {
     const isCurrent = browsing.begin(() => selectedAccount()?.accountId === accountId);
+    const sameDirectory = browsedAccountId === accountId && normalizeDavDirHref(href()) === normalizeDavDirHref(directory);
+    browsedAccountId = accountId;
     setPending(null);
+    setSelectedHrefs([]);
+    if (!sameDirectory) {
+      downloads.begin();
+      setDownloadBusy(false);
+      batchOperation.begin();
+      setScanning(false);
+      setHref(directory);
+      setEntries([]);
+      setListingGeneration(null);
+      setListingFromCache(false);
+    } else if (entries().length > 0) {
+      setListingFromCache(true);
+    }
     setLoading(true);
-    setEntries([]);
     setListingError("");
+    let liveLoaded = false;
+    let cachedLoaded = false;
+    void ipc.getCachedWebdavDirectory(accountId, directory).then((listing) => {
+      if (isCurrent() && listing && !liveLoaded) {
+        cachedLoaded = true;
+        setHref(listing.href);
+        setListingGeneration(listing.collectionGeneration ?? null);
+        setListingFromCache(true);
+        setEntries(listing.entries.filter(isSupportedBookEntry));
+      }
+    }).catch(() => undefined);
     try {
       const listing = await ipc.listWebdavDirectory(accountId, directory);
       if (!isCurrent()) return;
+      liveLoaded = true;
       setHref(listing.href);
-      setEntries(listing.entries.filter((entry) => entry.isCollection || BOOK_EXTENSION.test(entry.displayName) || BOOK_EXTENSION.test(entry.href)));
+      setListingGeneration(listing.collectionGeneration ?? null);
+      setListingFromCache(false);
+      setEntries(listing.entries.filter(isSupportedBookEntry));
     } catch (error) {
-      if (isCurrent()) setListingError(String(error));
+      if (isCurrent()) {
+        if (cachedLoaded || (sameDirectory && entries().length > 0)) {
+          setListingFromCache(true);
+          setListingError(`背景更新失敗，繼續顯示裝置上的清單：${String(error)}`);
+        } else {
+          setListingError(String(error));
+        }
+      }
     } finally {
       if (isCurrent()) setLoading(false);
     }
@@ -108,13 +164,20 @@ export function WebDavScreen() {
       setForm((draft) => { Object.assign(draft, accountFields(selection.account)); });
       setHref("");
       setEntries([]);
+      setListingGeneration(null);
+      setListingFromCache(false);
       setLoading(false);
       setListingError("");
       setDownloadError("");
       setDownloadNotice("");
       setAttempt(null);
+      browsedAccountId = "";
       browsing.begin();
       downloads.begin();
+      batchOperation.begin();
+      setScanning(false);
+      setMultiSelect(false);
+      setSelectedHrefs([]);
       setDownloadBusy(false);
       setPending(null);
       if (selection.account) void browse(selection.account.accountId, "");
@@ -147,6 +210,7 @@ export function WebDavScreen() {
       });
       if (!isCurrent()) return;
       await actions.reloadDavAccounts();
+      await actions.reloadState();
       if (!isCurrent()) return;
       setSelected(saved.accountId);
       setForm((draft) => { Object.assign(draft, accountFields(saved)); });
@@ -177,24 +241,27 @@ export function WebDavScreen() {
     }
   }
 
-  async function download(entry: DavDirectoryEntry, action: Attempt["action"], recovery?: PendingRecovery) {
+  async function download(entry: DavDirectoryEntry, action: Attempt["action"], recovery?: PendingRecovery, sourceOverride?: string) {
     const account = selectedAccount();
-    if (!account || loading() || downloadBusy()) return;
-    const sourceId = state.bindSourceId;
+    if (!account || (loading() && !entries().length) || downloadBusy()) return;
+    const bindModeSourceId = state.bindSourceId;
+    const targetSourceId = recovery?.input.sourceId ?? bindModeSourceId ?? sourceOverride ?? null;
     const isCurrent = downloads.begin();
-    const stillHere = () => isCurrent() && state.screen === "webdav" && state.bindSourceId === sourceId;
+    const stillHere = () => isCurrent() && state.screen === "webdav" && state.bindSourceId === bindModeSourceId;
     if (!recovery) setPending(null);
-    setAttempt({ entry, action });
+    setAttempt({ entry, action, sourceId: targetSourceId });
     setDownloadBusy(true);
     setDownloadError("");
     setDownloadNotice("");
     try {
       const base: DavRequest = {
-        accountId: account.accountId, href: entry.href, sourceId,
+        accountId: account.accountId, href: entry.href, sourceId: targetSourceId,
+        fromCachedListing: listingFromCache() || loading(),
         ...davReadOptions(entry, action === "refresh"),
       };
       const input = recovery?.input ?? base;
       const response = await actions.cacheBook({ ...input, ...(recovery ? confirmRecovery(recovery.preview) : {}) });
+      if (response.works) actions.updateWorks(response.works);
       if (!stillHere()) return;
 
       const recordCache = (result: typeof response) => {
@@ -232,6 +299,7 @@ export function WebDavScreen() {
           if (match) {
             const linkInput = { ...base, sourceId: match.sourceId };
             const linked = await actions.cacheBook(linkInput);
+            if (linked.works) actions.updateWorks(linked.works);
             if (!stillHere()) return;
             const linkedCache = recordCache(linked);
             if (linked.confirmationRequired) {
@@ -276,6 +344,75 @@ export function WebDavScreen() {
     entry.isCollection || !binding() || [entry.displayName, pathLabel(entry.href)].some((name) =>
       name.toLowerCase().endsWith("." + binding()?.providerId.slice("local-".length))),
   ));
+  const importedByHref = createMemo(() =>
+    buildImportedSourceMap(selectedAccount()?.accountId ?? "", state.boot.works),
+  );
+  const controlledEntries = createMemo(() => {
+    const accountId = selectedAccount()?.accountId ?? "";
+    return filterSortDavEntries(visibleEntries(), search(), formatFilter(), localFilter(), sort(), accountId, state.boot.works, importedByHref());
+  });
+  function activateEntry(entry: DavDirectoryEntry) {
+    if (suppressClick) { suppressClick = false; return; }
+    if (multiSelect()) {
+      if (!entry.isCollection) setSelectedHrefs((items) => toggleHrefSelection(items, entry.href));
+      return;
+    }
+    if (entry.isCollection) {
+      if (downloadBusy()) return;
+      void browse(selectedAccount()!.accountId, entry.href);
+    } else {
+      void download(entry, "read", undefined, binding() ? undefined
+        : importedByHref().get(normalizeDavHref(entry.href))?.sourceId);
+    }
+  }
+  function startHold(event: PointerEvent, entry: DavDirectoryEntry) {
+    if (event.target instanceof Element && event.target.closest("button, input")) return;
+    holdOrigin = { x: event.clientX, y: event.clientY };
+    longPressActive = false;
+    clearTimeout(holdTimer);
+    clearTimeout(suppressTimer);
+    holdTimer = setTimeout(() => {
+      longPressActive = true;
+      suppressClick = true;
+      setMultiSelect(true);
+      if (!entry.isCollection) setSelectedHrefs((items) => items.includes(entry.href) ? items : [...items, entry.href]);
+    }, 450);
+  }
+  function moveHold(event: PointerEvent) {
+    if (holdOrigin && shouldCancelLongPress(holdOrigin, { x: event.clientX, y: event.clientY })) clearTimeout(holdTimer);
+  }
+  function endHold() {
+    clearTimeout(holdTimer);
+    holdOrigin = undefined;
+    if (longPressActive) {
+      longPressActive = false;
+      clearTimeout(suppressTimer);
+      suppressTimer = setTimeout(() => { suppressClick = false; }, 400);
+    }
+  }
+  async function batchImport(entriesToImport?: DavDirectoryEntry[]) {
+    const accountId = selectedAccount()?.accountId;
+    if (!accountId || scanning()) return;
+    const originDir = normalizeDavDirHref(href());
+    const isCurrent = batchOperation.begin(() => selectedAccount()?.accountId === accountId && normalizeDavDirHref(href()) === originDir);
+    setScanning(true);
+    setListingError("");
+    try {
+      const entriesArg = entriesToImport?.map((entry) => ({ href: entry.href, displayName: entry.displayName, contentLength: entry.contentLength, etag: entry.etag }));
+      const expectedGen = entriesToImport ? listingGeneration() : null;
+      const result = await ipc.batchImportWebdavRecords(accountId, entriesToImport ? null : normalizeDavHref(scanPath() || href()), entriesArg, expectedGen);
+      actions.updateWorks(result.works);
+      if (!isCurrent()) return;
+      setAccountMessage(`掃描 ${result.scannedCount} 項，匯入 ${result.importedCount} 本，略過 ${result.skippedCount} 本。`);
+      if (result.failed.length) setListingError(result.failed.map((item) => `${item.href}: ${item.error}`).join("\n"));
+      setMultiSelect(false);
+      setSelectedHrefs([]);
+    } catch (error) {
+      if (isCurrent()) setListingError(String(error));
+    } finally {
+      if (isCurrent()) setScanning(false);
+    }
+  }
 
   return (
     <div class="stack stage3">
@@ -370,7 +507,10 @@ export function WebDavScreen() {
           <section aria-label="遠端書檔">
             <div class="heading">
               <h2 class="serif">遠端書檔</h2>
-              <button type="button" class="btn" disabled={loading() || downloadBusy()} onClick={() => void browse(account().accountId, href())}>重新整理</button>
+              <div class="row-actions">
+                <button type="button" class="btn quiet" aria-pressed={multiSelect() ? "true" : "false"} onClick={() => { setMultiSelect(!multiSelect()); setSelectedHrefs([]); }}>多選</button>
+                <button type="button" class="btn" disabled={loading() || downloadBusy()} onClick={() => void browse(account().accountId, href())}>重新整理</button>
+              </div>
             </div>
             <nav class="dav-crumbs" aria-label="書庫路徑">
               <button type="button" class="btn quiet" disabled={downloadBusy()} aria-current={href() ? undefined : "location"}
@@ -385,48 +525,79 @@ export function WebDavScreen() {
                 )}
               </For>
             </nav>
-            <Show when={loading()}><p class="meta" role="status">正在讀取遠端書庫…</p></Show>
+            <Show when={loading()}><p class="meta" role="status">{entries().length ? "背景更新中…" : "正在讀取遠端書庫…"}</p></Show>
             <Show when={listingError()}><p class="alert" role="alert">{listingError()}</p></Show>
-            <Show when={!loading() && !listingError() && !visibleEntries().length}><p class="meta">這個資料夾沒有可用書檔。</p></Show>
+            <div class="dav-controls">
+              <input aria-label="搜尋目前資料夾" placeholder="搜尋名稱或路徑" value={search()} onInput={(event) => setSearch(event.currentTarget.value)} />
+              <select aria-label="格式篩選" value={formatFilter()} onChange={(event) => setFormatFilter(event.currentTarget.value as DavFormatFilter)}>
+                <option value="all">所有格式</option><option value="folders">資料夾</option><option value="epub">EPUB</option><option value="pdf">PDF</option><option value="txt">TXT</option>
+              </select>
+              <select aria-label="本機狀態篩選" value={localFilter()} onChange={(event) => setLocalFilter(event.currentTarget.value as DavLocalFilter)}>
+                <option value="all">所有狀態</option><option value="cached">已快取</option><option value="uncached">未快取</option><option value="imported">已入庫</option><option value="not-imported">未入庫</option>
+              </select>
+              <select aria-label="排序" value={sort()} onChange={(event) => setSort(event.currentTarget.value as DavSort)}>
+                <option value="name-asc">名稱 A-Z</option><option value="name-desc">名稱 Z-A</option><option value="modified-newest">最近修改</option><option value="modified-oldest">最早修改</option><option value="size-largest">檔案最大</option><option value="size-smallest">檔案最小</option>
+              </select>
+            </div>
+            <div class="row-actions dav-scan">
+              <input aria-label="掃描資料夾路徑" placeholder="目前資料夾（或輸入相對路徑）" value={scanPath()} onInput={(event) => setScanPath(event.currentTarget.value)} />
+              <button type="button" class="btn quiet" disabled={scanning()} onClick={() => void batchImport()}>{scanning() ? "掃描中…" : "掃描資料夾匯入"}</button>
+            </div>
+            <Show when={multiSelect()}>
+              <div class="dav-selection" role="toolbar" aria-label="批次選取操作">
+                <span>已選 {selectedHrefs().length} 項</span>
+                <button type="button" class="btn quiet" onClick={() => setSelectedHrefs(selectableHrefs(controlledEntries()))}>全選目前列表</button>
+                <button type="button" class="btn quiet" onClick={() => setSelectedHrefs([])}>取消全選</button>
+                <button type="button" class="btn primary" disabled={!selectedHrefs().length || scanning()} onClick={() => void batchImport(entries().filter((entry) => !entry.isCollection && selectedHrefs().includes(entry.href)))}>批次匯入書庫紀錄</button>
+                <button type="button" class="btn quiet" onClick={() => { setMultiSelect(false); setSelectedHrefs([]); }}>完成</button>
+              </div>
+            </Show>
+            <Show when={!loading() && !controlledEntries().length}><p class="meta">沒有符合條件的書檔。</p></Show>
             <ul class="dav-files">
-              <For each={visibleEntries()}>
+              <For each={controlledEntries()}>
                 {(entry) => (
-                  <li class="dav-file">
-                    <Show when={!entry.isCollection} fallback={
-                      <button type="button" class="btn quiet" disabled={loading() || downloadBusy()} onClick={() => { if (!loading()) void browse(account().accountId, entry.href); }}>
-                        {entry.displayName}　／
-                      </button>
-                    }>
-                      <div>
-                        <strong>{entry.displayName}</strong>
-                        <div class="dav-file-meta meta">
-                          <span class={["badge", entry.stale && "accent"]}>{entry.stale ? "過期（離線可讀）" : entry.cached ? "已快取" : "未快取"}</span>
-                          <span>{entry.contentLength == null ? "大小未知" : `${entry.contentLength.toLocaleString()} B`}</span>
-                          <Show when={entry.etag}><code>ETag {entry.etag}</code></Show>
-                        </div>
-                      </div>
-                      <div class="row-actions">
-                        <Show when={!binding()} fallback={
-                          <button type="button" class="btn primary" disabled={loading() || downloadBusy()} onClick={() => void download(entry, "read")}>連結並續讀</button>
-                        }>
-                          <button type="button" class="btn" disabled={loading() || downloadBusy()} onClick={() => void download(entry, "import")}>快取並匯入</button>
-                          <Show when={entry.cached}>
-                            <button type="button" class="btn quiet" disabled={loading() || downloadBusy()} onClick={() => void download(entry, "refresh")}>更新快取</button>
-                          </Show>
-                          <button type="button" class="btn quiet" disabled={loading() || downloadBusy()} onClick={() => void download(entry, "read")}>直接閱讀</button>
-                        </Show>
-                      </div>
-                      <Show when={attempt()?.entry.href === entry.href && state.cacheProgress?.accountId === account().accountId}>
-                        <div class="dav-transfer">
-                          <BookCacheProgress progress={state.cacheProgress} />
-                          <Show when={downloadNotice()}><p role="status">{downloadNotice()}</p></Show>
-                          <Show when={downloadError()}><p class="alert" role="alert">{downloadError()}</p></Show>
-                          <Show when={downloadError() || state.cacheProgress?.state === "stale"}>
-                            <button type="button" class="btn" disabled={loading() || downloadBusy()} onClick={() => void download(entry, attempt()?.action ?? "import")}>重試</button>
-                          </Show>
-                        </div>
-                      </Show>
+                  <li class="dav-file" role="button" tabindex="0" aria-pressed={multiSelect() ? (selectedHrefs().includes(entry.href) ? "true" : "false") : undefined} onClick={() => activateEntry(entry)}
+                    onKeyDown={(event) => { if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); activateEntry(entry); } }}
+                    onPointerDown={(event) => startHold(event, entry)} onPointerMove={moveHold}
+                    onPointerUp={endHold} onPointerCancel={endHold}>
+                    <Show when={!entry.isCollection}>
+                      <input aria-label={`選擇 ${entry.displayName}`} type="checkbox" checked={selectedHrefs().includes(entry.href)} style={{ display: multiSelect() ? "block" : "none" }}
+                        onClick={(event) => event.stopPropagation()} onChange={() => setSelectedHrefs((items) => toggleHrefSelection(items, entry.href))} />
                     </Show>
+                    <Show when={entry.isCollection} fallback={
+                      <>
+                        <div>
+                          <strong>{entry.displayName}</strong>
+                          <div class="dav-file-meta meta">
+                            <span class={["badge", entry.stale && "accent"]}>{entry.stale ? "過期（離線可讀）" : entry.cached ? "已快取" : "未快取"}</span>
+                            <Show when={importedByHref().has(normalizeDavHref(entry.href))}><span class="badge">已入庫</span></Show>
+                            <span>{entry.contentLength == null ? "大小未知" : `${entry.contentLength.toLocaleString()} B`}</span>
+                            <Show when={entry.etag}><code>ETag {entry.etag}</code></Show>
+                          </div>
+                        </div>
+                        <div class="row-actions">
+                          <Show when={!binding()} fallback={
+                            <button type="button" class="btn primary" disabled={(loading() && !entries().length) || downloadBusy()} onClick={(event) => { event.stopPropagation(); void download(entry, "read"); }}>連結並續讀</button>
+                          }>
+                            <button type="button" class="btn" disabled={(loading() && !entries().length) || downloadBusy()} onClick={(event) => { event.stopPropagation(); void download(entry, "import", undefined, importedByHref().get(normalizeDavHref(entry.href))?.sourceId); }}>快取並匯入</button>
+                            <Show when={entry.cached}>
+                              <button type="button" class="btn quiet" disabled={(loading() && !entries().length) || downloadBusy()} onClick={(event) => { event.stopPropagation(); void download(entry, "refresh"); }}>更新快取</button>
+                            </Show>
+                            <button type="button" class="btn quiet" disabled={(loading() && !entries().length) || downloadBusy()} onClick={(event) => { event.stopPropagation(); void download(entry, "read", undefined, importedByHref().get(normalizeDavHref(entry.href))?.sourceId); }}>直接閱讀</button>
+                          </Show>
+                        </div>
+                        <Show when={attempt()?.entry.href === entry.href && state.cacheProgress?.accountId === account().accountId}>
+                          <div class="dav-transfer">
+                            <BookCacheProgress progress={state.cacheProgress} />
+                            <Show when={downloadNotice()}><p role="status">{downloadNotice()}</p></Show>
+                            <Show when={downloadError()}><p class="alert" role="alert">{downloadError()}</p></Show>
+                            <Show when={downloadError() || state.cacheProgress?.state === "stale"}>
+                              <button type="button" class="btn" disabled={(loading() && !entries().length) || downloadBusy()} onClick={(event) => { event.stopPropagation(); void download(entry, attempt()?.action ?? "import", undefined, attempt()?.sourceId ?? undefined); }}>重試</button>
+                            </Show>
+                          </div>
+                        </Show>
+                      </>
+                    }><strong>{entry.displayName}　／</strong></Show>
                   </li>
                 )}
               </For>

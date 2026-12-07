@@ -15,6 +15,8 @@ import type {
   DavBinding,
   DavConnectionStatus,
   DavDirectoryListing,
+  DavBatchImportEntry,
+  DavBatchImportResponse,
   ResolveConflictResponse,
   SaveDavAccountInput,
   SyncNowInput,
@@ -116,6 +118,11 @@ interface CommandMap {
   save_webdav_config: { args: { input: SaveDavAccountInput }; result: DavAccountPublic };
   test_webdav_connection: { args: { accountId: string }; result: DavConnectionStatus };
   list_webdav_directory: { args: DavBinding; result: DavDirectoryListing };
+  get_cached_webdav_directory: { args: DavBinding; result: DavDirectoryListing | null };
+  batch_import_webdav_records: {
+    args: { accountId: string; dirHref?: string | null; entries?: DavBatchImportEntry[] | null; expectedGeneration?: number | null };
+    result: DavBatchImportResponse;
+  };
   cache_webdav_book: { args: CacheWebDavBookInput; result: CacheWebDavBookResponse };
   get_sync_state: { args: { targetId: string }; result: SyncStateSummary };
   set_sync_offline: { args: { offline: boolean; targetId?: string | null }; result: SyncStateSummary };
@@ -208,6 +215,13 @@ export const ipc = {
   saveWebdavConfig: (input: SaveDavAccountInput) => call("save_webdav_config", { input }),
   testWebdavConnection: (accountId: string) => call("test_webdav_connection", { accountId }),
   listWebdavDirectory: (accountId: string, href: string) => call("list_webdav_directory", { accountId, href }),
+  getCachedWebdavDirectory: (accountId: string, href: string) => call("get_cached_webdav_directory", { accountId, href }),
+  batchImportWebdavRecords: (
+    accountId: string,
+    dirHref?: string | null,
+    entries?: DavBatchImportEntry[] | null,
+    expectedGeneration?: number | null,
+  ) => call("batch_import_webdav_records", { accountId, dirHref, entries, expectedGeneration }),
   cacheWebdavBook: (input: CacheWebDavBookInput) => call("cache_webdav_book", input),
   getSyncState: (targetId: string) => call("get_sync_state", { targetId }),
   setSyncOffline: (offline: boolean, targetId?: string | null) =>

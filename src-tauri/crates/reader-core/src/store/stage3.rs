@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-use super::{ensure_column, now_utc_iso, ReaderStore};
+use super::{ensure_column, now_utc_iso, ReaderStore, TempCover};
 use crate::types::{DavAccountInput, DavAccountPublic, DavAccountPurpose, DavPreset};
 use crate::webdav::{base_url, collection_url, safe_relative, WebDavConfig};
 use crate::CoreError;
@@ -103,6 +103,18 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
             size INTEGER NOT NULL, relative_path TEXT NOT NULL, cached_at TEXT NOT NULL,
             last_verified_at TEXT, stale INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, href)
         );
+        CREATE TABLE IF NOT EXISTS dav_dir_cache (
+            account_id TEXT NOT NULL, dir_href TEXT NOT NULL, entries_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL, collection_generation INTEGER NOT NULL,
+            request_seq INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (account_id, dir_href)
+        );
+        CREATE TABLE IF NOT EXISTS dav_source_aliases (
+            account_id TEXT NOT NULL,
+            href TEXT NOT NULL,
+            source_id TEXT NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,
+            PRIMARY KEY (account_id, href)
+        );
         CREATE TABLE IF NOT EXISTS sync_baselines (
             target_id TEXT PRIMARY KEY, revision TEXT NOT NULL, snapshot_json TEXT NOT NULL,
             synced_at TEXT NOT NULL
@@ -133,9 +145,12 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
     ensure_column(&tx, "sync_attempts", "operation_id", "TEXT")?;
     ensure_column(&tx, "sync_attempts", "device_id", "TEXT")?;
     ensure_column(&tx, "sync_attempts", "device_seq", "INTEGER")?;
+    ensure_column(&tx, "dav_dir_cache", "request_seq", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(&tx, "sources", "dav_account_id", "TEXT")?;
     ensure_column(&tx, "sources", "dav_href", "TEXT")?;
+    ensure_column(&tx, "sources", "dav_etag", "TEXT")?;
     ensure_column(&tx, "sources", "content_missing", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&tx, "sources", "metadata_placeholder", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(&tx, "sync_attempts", "captured_json", "TEXT")?;
     ensure_column(&tx, "sync_attempts", "aliases_json", "TEXT")?;
     ensure_column(&tx, "sync_conflicts", "remote_revision", "TEXT")?;
@@ -232,6 +247,13 @@ impl ReaderStore {
         )?;
         if collection_changed {
             tx.execute("DELETE FROM book_cache WHERE account_id=?1", [&input.account_id])?;
+            tx.execute("DELETE FROM dav_dir_cache WHERE account_id=?1", [&input.account_id])?;
+            tx.execute("DELETE FROM dav_source_aliases WHERE account_id=?1", [&input.account_id])?;
+            tx.execute(
+                "UPDATE sources SET dav_account_id=NULL, dav_etag=NULL, metadata_placeholder=0
+                 WHERE dav_account_id=?1",
+                [&input.account_id],
+            )?;
         }
         tx.commit()?;
         self.list_dav_accounts()?.into_iter().find(|account| account.account_id == input.account_id)
@@ -281,20 +303,78 @@ impl ReaderStore {
         Ok(self.dav_config_with_purpose(account_id)?.map(|(config, _)| config))
     }
 
-    pub fn dav_config_with_purpose(
+    pub fn dav_collection_generation(&self, account_id: &str) -> Result<i64, CoreError> {
+        self.conn.query_row("SELECT collection_generation FROM dav_accounts WHERE account_id=?1", [account_id], |row| row.get(0))
+            .optional()?.ok_or_else(|| CoreError::NotFound("WebDAV account".into()))
+    }
+
+    pub fn next_dav_dir_cache_seq(&self) -> Result<u64, CoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let current: i64 = tx.query_row(
+            "SELECT CAST(value AS INTEGER) FROM app_settings WHERE key='dav_dir_cache_seq'",
+            [],
+            |row| row.get(0),
+        ).optional()?.unwrap_or(0);
+        let next = current + 1;
+        tx.execute(
+            "INSERT INTO app_settings(key,value,updated_at) VALUES('dav_dir_cache_seq',?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            params![next.to_string(), now_utc_iso()],
+        )?;
+        tx.commit()?;
+        Ok(u64::try_from(next).unwrap_or(1))
+    }
+
+    pub fn save_dav_directory_cache(&self, account_id: &str, dir_href: &str, entries_json: &str, generation: i64, request_seq: u64) -> Result<(), CoreError> {
+        let updated_at = now_utc_iso();
+        let saved = self.conn.execute(
+            "INSERT INTO dav_dir_cache(account_id,dir_href,entries_json,updated_at,collection_generation,request_seq)
+             SELECT ?1,?2,?3,?4,collection_generation,?6 FROM dav_accounts WHERE account_id=?1 AND collection_generation=?5
+             ON CONFLICT(account_id,dir_href) DO UPDATE SET entries_json=excluded.entries_json,
+               updated_at=excluded.updated_at,collection_generation=excluded.collection_generation,request_seq=excluded.request_seq
+             WHERE excluded.request_seq >= dav_dir_cache.request_seq",
+            params![account_id, dir_href.trim_matches('/'), entries_json, updated_at, generation, request_seq as i64],
+        )?;
+        if saved == 0 {
+            let valid: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM dav_accounts WHERE account_id=?1 AND collection_generation=?2)", params![account_id, generation], |row| row.get(0))?;
+            if !valid { return Err(CoreError::PreconditionFailed); }
+        }
+        Ok(())
+    }
+
+    pub fn get_dav_directory_cache(&self, account_id: &str, dir_href: &str) -> Result<Option<(String, String, i64)>, CoreError> {
+        Ok(self.conn.query_row(
+            "SELECT c.entries_json,c.updated_at,c.collection_generation FROM dav_dir_cache c JOIN dav_accounts a
+             ON a.account_id=c.account_id AND a.collection_generation=c.collection_generation
+             WHERE c.account_id=?1 AND c.dir_href=?2",
+            params![account_id, dir_href.trim_matches('/')],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?)
+    }
+
+    pub fn dav_config_with_purpose_and_generation(
         &self,
         account_id: &str,
-    ) -> Result<Option<(WebDavConfig, DavAccountPurpose)>, CoreError> {
+    ) -> Result<Option<(WebDavConfig, DavAccountPurpose, i64)>, CoreError> {
         Ok(self.conn.query_row(
-            "SELECT base_url,book_root_href,sync_href,username,secret,preset,purpose FROM dav_accounts WHERE account_id=?1",
+            "SELECT base_url,book_root_href,sync_href,username,secret,preset,purpose,collection_generation
+             FROM dav_accounts WHERE account_id=?1",
             [account_id], |row| Ok((
                 WebDavConfig {
                     base_url: row.get(0)?, book_root_href: row.get(1)?, sync_href: row.get(2)?,
                     username: row.get(3)?, secret: row.get(4)?, preset: preset_from_db(row.get(5)?),
                 },
                 purpose_from_db(row.get(6)?),
+                row.get(7)?,
             )),
         ).optional()?)
+    }
+
+    pub fn dav_config_with_purpose(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<(WebDavConfig, DavAccountPurpose)>, CoreError> {
+        Ok(self.dav_config_with_purpose_and_generation(account_id)?.map(|(cfg, purpose, _)| (cfg, purpose)))
     }
 
     pub fn bind_dav_source(&self, source_id: &str, account_id: &str, href: &str) -> Result<(), CoreError> {
@@ -308,6 +388,203 @@ impl ReaderStore {
                 account_id: row.get(0)?, href: row.get(1)?, content_missing: row.get(2)?,
             }),
         ).optional()?)
+    }
+
+    pub fn dav_href_is_imported(&self, account_id: &str, href: &str) -> Result<bool, CoreError> {
+        let href = href.trim_start_matches('/');
+        if !safe_relative(href) || href.is_empty() { return Err(CoreError::InvalidDavPath); }
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sources WHERE dav_account_id=?1 AND dav_href=?2
+                UNION ALL
+                SELECT 1 FROM dav_source_aliases WHERE account_id=?1 AND href=?2
+            )",
+            params![account_id, href],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn import_dav_metadata_record(
+        &mut self,
+        account_id: &str,
+        href: &str,
+        display_name: &str,
+        size: Option<u64>,
+        cached: Option<(&str, &str)>,
+        expected_generation: Option<i64>,
+        etag: Option<&str>,
+    ) -> Result<bool, CoreError> {
+        let href = href.trim_start_matches('/');
+        if !safe_relative(href) || href.is_empty() { return Err(CoreError::InvalidDavPath); }
+        let decoded_leaf = href.rsplit('/').next().and_then(crate::webdav::decode_segment).unwrap_or_default();
+        let extension = decoded_leaf.rsplit('.').next()
+            .filter(|_| decoded_leaf.contains('.'))
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let provider = match extension.as_str() { "epub" => "local-epub", "pdf" => "local-pdf", "txt" => "local-txt", _ => return Ok(false) };
+        let (current_gen, already_imported): (Option<i64>, bool) = self.conn.query_row(
+            "SELECT
+                (SELECT collection_generation FROM dav_accounts WHERE account_id=?1),
+                EXISTS(
+                    SELECT 1 FROM sources WHERE dav_account_id=?1 AND dav_href=?2
+                    UNION ALL
+                    SELECT 1 FROM dav_source_aliases WHERE account_id=?1 AND href=?2
+                )",
+            params![account_id, href],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if let Some(expected) = expected_generation {
+            if current_gen != Some(expected) {
+                return Err(CoreError::PreconditionFailed);
+            }
+        }
+        if already_imported {
+            return Ok(false);
+        }
+        let title_source = if display_name.trim().is_empty() { decoded_leaf.as_str() } else { display_name };
+        let fallback_title = std::path::Path::new(title_source).file_stem().and_then(|value| value.to_str()).unwrap_or(title_source);
+        let inspected = if let Some((path, hash)) = cached {
+            let info = crate::local::inspect_local_file(std::path::Path::new(path))?;
+            if info.file_hash != hash {
+                return Err(CoreError::IntegrityMismatch);
+            }
+            Some(info)
+        } else {
+            None
+        };
+        let title = inspected.as_ref().and_then(|info| info.title.as_deref()).filter(|value| !value.trim().is_empty()).unwrap_or(fallback_title);
+        let author = inspected.as_ref().and_then(|info| info.author.as_deref()).filter(|value| !value.trim().is_empty()).unwrap_or("");
+        let language = inspected.as_ref().and_then(|info| info.language.as_deref());
+        let detected_direction = inspected.as_ref().and_then(|info| info.detected_direction);
+        let series_name = inspected.as_ref().and_then(|info| info.series_name.as_deref()).filter(|value| !value.trim().is_empty());
+        let volume_number = inspected.as_ref().and_then(|info| info.volume_number.as_deref()).filter(|value| !value.trim().is_empty());
+        let identity = if let Some(info) = &inspected {
+            info.identity_key
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{provider}:sha256:{}", &info.file_hash[..info.file_hash.len().min(24)]))
+        } else {
+            format!("webdav:{account_id}:{href}")
+        };
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if let Some(expected) = expected_generation {
+            let current: Option<i64> = tx.query_row(
+                "SELECT collection_generation FROM dav_accounts WHERE account_id=?1",
+                [account_id],
+                |row| row.get(0),
+            ).optional()?;
+            if current != Some(expected) {
+                return Err(CoreError::PreconditionFailed);
+            }
+        }
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sources WHERE dav_account_id=?1 AND dav_href=?2
+                UNION ALL
+                SELECT 1 FROM dav_source_aliases WHERE account_id=?1 AND href=?2
+            )",
+            params![account_id, href], |row| row.get(0),
+        )?;
+        if exists { return Ok(false); }
+        if let Some((path, hash)) = cached {
+            let collision: Option<(String, bool, Option<String>, String)> = tx.query_row(
+                "SELECT source_id, content_missing, dav_account_id, url FROM sources
+                 WHERE file_hash=?1 AND provider_id=?2 AND (dav_account_id=?3 OR dav_account_id IS NULL)
+                 ORDER BY content_missing ASC,
+                          CASE WHEN dav_account_id=?3 THEN 0 ELSE 1 END,
+                          created_at ASC, source_id ASC LIMIT 1",
+                params![hash, provider, account_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).optional()?;
+            if let Some((existing_id, existing_missing, existing_dav_account, existing_url)) = collision {
+                let still_cached: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM book_cache WHERE account_id=?1 AND href=?2 AND sha256=?3 AND stale=0)",
+                    params![account_id, href, hash],
+                    |row| row.get(0),
+                )?;
+                if !still_cached {
+                    return Err(CoreError::PreconditionFailed);
+                }
+                if existing_dav_account.is_none() {
+                    write_cached_dav_binding(&tx, &existing_id, account_id, href, Some(hash))?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO dav_source_aliases(account_id,href,source_id) VALUES(?1,?2,?3)
+                         ON CONFLICT(account_id,href) DO UPDATE SET source_id=excluded.source_id",
+                        params![account_id, href, existing_id],
+                    )?;
+                }
+                if existing_missing || !std::path::Path::new(&existing_url).is_file() {
+                    let now = now_utc_iso();
+                    tx.execute(
+                        "UPDATE sources
+                         SET url=?1,
+                             file_size=COALESCE(?2, file_size),
+                             detected_direction=COALESCE(?3, detected_direction),
+                             updated_at=?4,
+                             content_missing=0,
+                             metadata_placeholder=0,
+                             dav_etag=NULL
+                         WHERE source_id=?5",
+                        params![
+                            path,
+                            inspected.as_ref().map(|info| info.file_size).or(size).and_then(|v| i64::try_from(v).ok()),
+                            detected_direction.map(|d| d.as_str()),
+                            now,
+                            existing_id,
+                        ],
+                    )?;
+                }
+                tx.commit()?;
+                return Ok(false);
+            }
+        }
+        let work_id = uuid::Uuid::new_v4().to_string();
+        let mut temp_cover = TempCover(match inspected.as_ref().and_then(|info| info.cover_data_url.as_deref()) {
+            Some(cover) => match self.write_cover(&work_id, cover) {
+                Ok(path) => Some(path),
+                Err(CoreError::UnsupportedFormat { .. }) => None,
+                Err(err) => return Err(err),
+            },
+            None => None,
+        });
+        let now = now_utc_iso();
+        let edition_id = uuid::Uuid::new_v4().to_string();
+        let source_id = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO works(work_id,title,author,status,series_name,volume_number,cover_path,created_at,updated_at)
+             VALUES(?1,?2,?3,'unread',?4,?5,?6,?7,?7)",
+            params![work_id, title, author, series_name, volume_number, temp_cover.0.as_ref().map(|p| p.to_string_lossy().into_owned()), now],
+        )?;
+        tx.execute(
+            "INSERT INTO editions(edition_id,work_id,label,created_at) VALUES(?1,?2,'原版',?3)",
+            params![edition_id, work_id, now],
+        )?;
+        if let Some((path, hash)) = cached {
+            tx.execute(
+                "INSERT INTO sources(source_id,work_id,edition_id,provider_id,identity_key,title,author,url,language,
+                  detected_direction,direction_pref,created_at,updated_at,file_hash,file_size,content_missing,metadata_placeholder)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'auto',?11,?11,?12,?13,0,0)",
+                params![
+                    source_id, work_id, edition_id, provider, identity, title, author, path, language,
+                    detected_direction.map(|d| d.as_str()), now, hash,
+                    inspected.as_ref().map(|info| info.file_size).or(size).and_then(|v| i64::try_from(v).ok()),
+                ],
+            )?;
+            write_cached_dav_binding(&tx, &source_id, account_id, href, Some(hash))?;
+        } else {
+            let strong_etag = etag.filter(|value| crate::webdav::is_strong_etag(value));
+            tx.execute(
+                "INSERT INTO sources(source_id,work_id,edition_id,provider_id,identity_key,title,author,url,
+                  direction_pref,created_at,updated_at,file_size,dav_account_id,dav_href,dav_etag,content_missing,metadata_placeholder)
+                 VALUES(?1,?2,?3,?4,?5,?6,'','','auto',?7,?7,?8,?9,?10,?11,1,1)",
+                params![source_id, work_id, edition_id, provider, identity, title, now, size.and_then(|v| i64::try_from(v).ok()), account_id, href, strong_etag],
+            )?;
+        }
+        tx.commit()?;
+        temp_cover.0.take();
+        Ok(true)
     }
 }
 
@@ -333,7 +610,7 @@ pub(super) fn write_cached_dav_binding(
     write_dav_binding(conn, source_id, account_id, href)
 }
 
-fn write_dav_binding(
+pub(super) fn write_dav_binding(
     conn: &Connection, source_id: &str, account_id: &str, href: &str,
 ) -> Result<(), CoreError> {
     if href.trim_start_matches('/').is_empty() || !safe_relative(href) {

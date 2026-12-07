@@ -173,6 +173,23 @@ impl BookCache {
         &self, store: &ReaderStore, client: &WebDavClient, account_id: &str, href: &str,
         expected_etag: Option<&str>, expected_sha256: Option<&str>, expected_size: Option<u64>, force_refresh: bool, on_progress: F,
     ) -> Result<CacheResult, CoreError> {
+        self.ensure_cached_with_size_hint(
+            store, client, account_id, href, expected_etag, expected_sha256, expected_size,
+            expected_size.map(|size| (size, expected_etag)),
+            force_refresh, on_progress,
+        )
+    }
+
+    /// Variant of `ensure_cached` that accepts a completeness size hint `(size, required_strong_etag)`.
+    /// When `required_strong_etag` is `Some(etag)`, the hint only proves completeness when the
+    /// response carries the same strong ETag. When `None` (live listing from an ETag-less server),
+    /// the hint only applies when the response also carries no ETag.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_cached_with_size_hint<F: FnMut(u64, Option<u64>)>(
+        &self, store: &ReaderStore, client: &WebDavClient, account_id: &str, href: &str,
+        expected_etag: Option<&str>, expected_sha256: Option<&str>, expected_size: Option<u64>,
+        completeness_hint: Option<(u64, Option<&str>)>, force_refresh: bool, on_progress: F,
+    ) -> Result<CacheResult, CoreError> {
         let initial = store.conn.unchecked_transaction()?;
         let previous = self.resolve_cached_path(store, account_id, href)?;
         let href = href.trim_start_matches('/');
@@ -230,10 +247,21 @@ impl BookCache {
             lock_exclusive(&writer.file)?;
             drop(directory);
             let meta = client.download_to_writer(href, &mut writer, on_progress)?;
-            let length_verified = meta.framed_complete && meta.content_length == Some(meta.received_bytes);
+            let hint_verified = completeness_hint.is_some_and(|(hint_size, required_etag)| {
+                hint_size == meta.received_bytes
+                    && match required_etag {
+                        Some(expected) => {
+                            is_strong_etag(expected)
+                                && meta.etag.as_deref().is_some_and(|actual| is_strong_etag(actual) && actual == expected)
+                        }
+                        None => !meta.has_etag_header,
+                    }
+            });
+            let length_verified = (meta.framed_complete && meta.content_length == Some(meta.received_bytes))
+                || hint_verified;
             if meta.received_bytes == 0
                 || expected_size.is_some_and(|size| size != meta.received_bytes)
-                || (!length_verified && expected_size.is_none() && expected_sha256.is_none())
+                || (!length_verified && expected_sha256.is_none())
             {
                 return Err(CoreError::IncompleteTransfer);
             }

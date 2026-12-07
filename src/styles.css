@@ -833,6 +833,13 @@ th { font-weight: 700; color: var(--dim); font-size: 13px; white-space: nowrap; 
 .stage3 .dav-crumbs [aria-current] { color: var(--accent); }
 .dav-files { list-style: none; padding: 0; margin-block: 8px; }
 .dav-file { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 20px; padding: 12px 0; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
+.dav-file { cursor: pointer; touch-action: pan-y; -webkit-touch-callout: none; user-select: none; }
+.dav-file:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.dav-controls { display: grid; grid-template-columns: 2fr repeat(3, minmax(120px, 1fr)); gap: 8px; margin-block: 10px; }
+.dav-controls > *, .dav-scan > input { min-width: 0; min-height: 42px; }
+.dav-scan { align-items: center; }
+.dav-selection { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px; border: 1px solid var(--rule); border-radius: 8px; }
+.dav-file > input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent); }
 .dav-file-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
 .dav-file .row-actions { margin: 0; }
 .dav-transfer { flex-basis: 100%; }
@@ -847,6 +854,8 @@ th { font-weight: 700; color: var(--dim); font-size: 13px; white-space: nowrap; 
 .conflict-column p { white-space: pre-line; overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .stage3-fields, .conflict-columns { grid-template-columns: minmax(0, 1fr); }
+  .dav-controls { grid-template-columns: 1fr 1fr; }
+  .dav-controls > input { grid-column: 1 / -1; }
   .dav-file { align-items: start; }
   .sync-summary { gap: 4px; }
   .sync-summary > div { padding-inline: 4px; }

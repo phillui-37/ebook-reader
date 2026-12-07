@@ -47,11 +47,19 @@ export interface SourcePosition {
   updatedAt: string; // ISO-8601 UTC
 }
 
+export interface DavSourceAlias {
+  accountId: string;
+  href: string;
+}
+
 export interface SourceRecord {
   sourceId: string;
   davAccountId?: string | null;
   davHref?: string | null;
+  davEtag?: string | null;
+  davAliases?: DavSourceAlias[];
   contentMissing?: boolean;
+  metadataPlaceholder?: boolean;
   editionId: string;
   workId: string;
   providerId: string; // e.g. "bilinovel" | "kindle-jp" | "local-epub" | "local-pdf" | "local-txt"
@@ -390,6 +398,24 @@ export interface DavDirectoryEntry {
 
 export interface DavDirectoryListing extends DavBinding {
   entries: DavDirectoryEntry[];
+  cachedAt?: string | null;
+  fromCache?: boolean;
+  collectionGeneration?: number;
+}
+
+export interface DavBatchImportEntry {
+  href: string;
+  displayName: string;
+  contentLength: number | null;
+  etag?: string | null;
+}
+
+export interface DavBatchImportResponse {
+  scannedCount: number;
+  importedCount: number;
+  skippedCount: number;
+  failed: Array<{ href: string; error: string }>;
+  works: WorkSummary[];
 }
 
 export interface CacheWebDavBookInput extends DavBinding, RecoveryConfirmation {
@@ -399,6 +425,7 @@ export interface CacheWebDavBookInput extends DavBinding, RecoveryConfirmation {
   expectedSize?: number | null;
   expectedSha256?: string | null;
   forceRefresh?: boolean;
+  fromCachedListing?: boolean;
 }
 
 export interface CachedBookEntry extends DavBinding {
@@ -412,6 +439,7 @@ export interface CachedBookEntry extends DavBinding {
 }
 
 export interface CacheWebDavBookResponse extends LocalInspectionResponse, RecoveryPreview {
+  resolvedSourceId?: string;
   cached: { entry: CachedBookEntry; refreshError: string | null };
   works?: WorkSummary[];
   contentChanged: boolean;
