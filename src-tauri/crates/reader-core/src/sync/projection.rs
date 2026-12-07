@@ -109,7 +109,7 @@ pub(super) fn apply(
                 .map_or(id.as_str(), |alias| alias.alias_id.as_str())
         };
         let private = tx.query_row(
-            "SELECT url,dav_account_id,content_missing,identity_key,file_hash FROM sources WHERE source_id=?1",
+            "SELECT url,dav_account_id,content_missing,identity_key,file_hash,metadata_placeholder FROM sources WHERE source_id=?1",
             [old_id],
             |row| Ok((
                 row.get::<_, String>(0)?,
@@ -117,6 +117,7 @@ pub(super) fn apply(
                 row.get::<_, bool>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, Option<String>>(4)?,
+                row.get::<_, bool>(5)?,
             )),
         ).optional()?;
         let local = source.provider_id.starts_with("local-");
@@ -135,22 +136,33 @@ pub(super) fn apply(
                 .is_some_and(|(local, synced)| !local.eq_ignore_ascii_case(synced));
             record.2 || url.is_empty() || different_file
         });
+        let placeholder = missing
+            && source.file_hash.is_none()
+            && (private.as_ref().is_some_and(|record| record.5)
+                || (identity.is_empty() && source.dav_href.is_some()));
         tx.execute(
             "INSERT INTO sources(source_id,edition_id,work_id,provider_id,identity_key,title,author,url,language,
               direction_pref,created_at,updated_at,file_hash,file_size,edition_label,detected_direction,
-              dav_account_id,dav_href,content_missing)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14,?15,?16,?17,?18)
+              dav_account_id,dav_href,content_missing,metadata_placeholder)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14,?15,?16,?17,?18,?19)
              ON CONFLICT(source_id) DO UPDATE SET edition_id=excluded.edition_id,work_id=excluded.work_id,
                provider_id=excluded.provider_id,identity_key=excluded.identity_key,title=excluded.title,
                author=excluded.author,url=excluded.url,language=excluded.language,direction_pref=excluded.direction_pref,
                file_hash=excluded.file_hash,file_size=excluded.file_size,edition_label=excluded.edition_label,
                detected_direction=excluded.detected_direction,dav_href=excluded.dav_href,
-               dav_account_id=excluded.dav_account_id,content_missing=excluded.content_missing",
+               dav_account_id=excluded.dav_account_id,content_missing=excluded.content_missing,
+               metadata_placeholder=excluded.metadata_placeholder",
             params![id, source.edition_id, source.work_id, source.provider_id, identity, source.title,
                 source.author, url, source.language, source.direction_pref.as_str(), now, source.file_hash,
                 source.file_size, source.edition_label, source.detected_direction.map(|d| d.as_str()),
-                account, source.dav_href, missing],
+                account, source.dav_href, missing, placeholder],
         )?;
+        for alias in aliases.iter().filter(|a| a.kind == "source" && a.canonical_id == *id && a.alias_id != *id) {
+            tx.execute(
+                "UPDATE dav_source_aliases SET source_id=?1 WHERE source_id=?2",
+                params![id, alias.alias_id],
+            )?;
+        }
     }
     for (id, position) in &after.positions {
         if before.positions.get(id) == Some(position) { continue; }

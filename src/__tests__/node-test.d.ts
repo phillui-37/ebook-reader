@@ -54,6 +54,10 @@ declare module "node:child_process" {
   ): { status: number | null; stdout: string | null; stderr: string | null };
 }
 
+declare module "node:module" {
+  export function stripTypeScriptTypes(code: string): string;
+}
+
 declare const process: {
   platform: string;
   cwd(): string;

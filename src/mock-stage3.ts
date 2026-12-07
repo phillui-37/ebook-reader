@@ -19,21 +19,131 @@ const BOOKS: RemoteBook[] = [
   { href: "novels/sample.txt", displayName: "sample.txt", contentLength: null, etag: '"txt-1"', isCollection: false },
 ];
 
+export function enrichMockPlaceholder(
+  source: SourceRecord,
+  info: LocalInspectionResponse["inspection"],
+  parentWork?: WorkSummary,
+) {
+  const wasPlaceholder = Boolean(source.metadataPlaceholder);
+  source.metadataPlaceholder = false;
+  if (!wasPlaceholder) return;
+  const oldTitle = source.title;
+  const nextTitle = info.title?.trim() || source.title;
+  const nextAuthor = info.author?.trim() || source.author;
+  const nextIdentity = info.identityKey?.trim() || `${info.providerId}:sha256:${info.fileHash.slice(0, 24)}`;
+  Object.assign(source, { identityKey: nextIdentity, title: nextTitle, author: nextAuthor, language: info.language ?? source.language });
+  if (parentWork) {
+    if (!parentWork.title.trim() || parentWork.title === oldTitle) parentWork.title = nextTitle;
+    if (!parentWork.author.trim()) parentWork.author = nextAuthor;
+  }
+}
+
+function addSourceAlias(target: SourceRecord, accountId: string, href: string) {
+  const normalized = href.replace(/^\/+/u, "");
+  if (!normalized) return;
+  if (target.davAccountId === accountId && target.davHref?.replace(/^\/+/u, "") === normalized) return;
+  target.davAliases ??= [];
+  if (!target.davAliases.some((alias) => alias.accountId === accountId && alias.href === normalized)) {
+    target.davAliases.push({ accountId, href: normalized });
+  }
+}
+
+export function deduplicateMockPlaceholder(
+  works: WorkSummary[],
+  source: SourceRecord,
+  info: LocalInspectionResponse["inspection"],
+  filePath: string,
+  binding?: { accountId: string; href: string },
+): SourceRecord | null {
+  if (!source.metadataPlaceholder || !info.fileHash) return null;
+  const effectiveBinding = binding
+    ?? (source.davAccountId && source.davHref ? { accountId: source.davAccountId, href: source.davHref } : undefined);
+  const effectiveAccountId = effectiveBinding?.accountId ?? null;
+  const allSources = works.flatMap((work) => work.editions.flatMap((edition) => edition.sources));
+  const candidates = allSources.filter((item) => item.sourceId !== source.sourceId
+    && item.fileHash === info.fileHash
+    && (!effectiveAccountId || !item.davAccountId || item.davAccountId === effectiveAccountId));
+  candidates.sort((a, b) => Number(Boolean(a.contentMissing)) - Number(Boolean(b.contentMissing)));
+  const duplicate = candidates[0];
+  if (!duplicate || source.position) return null;
+  if (effectiveBinding) {
+    if (!duplicate.davAccountId) {
+      duplicate.davAccountId = effectiveBinding.accountId;
+      duplicate.davHref = effectiveBinding.href;
+    } else {
+      addSourceAlias(duplicate, effectiveBinding.accountId, effectiveBinding.href);
+    }
+  }
+  for (const alias of source.davAliases ?? []) {
+    addSourceAlias(duplicate, alias.accountId, alias.href);
+  }
+  if (duplicate.contentMissing) {
+    Object.assign(duplicate, {
+      url: filePath,
+      fileSize: info.fileSize,
+      detectedDirection: info.detectedDirection ?? duplicate.detectedDirection,
+      contentMissing: false,
+      metadataPlaceholder: false,
+      davEtag: null,
+    });
+  }
+  const workIndex = works.findIndex((work) => work.workId === source.workId);
+  if (workIndex >= 0) {
+    const work = works[workIndex];
+    for (let ei = work.editions.length - 1; ei >= 0; ei -= 1) {
+      work.editions[ei].sources = work.editions[ei].sources.filter((item) => item.sourceId !== source.sourceId);
+      if (work.editions[ei].sources.length === 0) work.editions.splice(ei, 1);
+    }
+    if (work.editions.length === 0) works.splice(workIndex, 1);
+  }
+  return duplicate;
+}
+
 export function mockRecoveryPreview(
   source: SourceRecord,
   info: LocalInspectionResponse["inspection"],
   input: RecoveryConfirmation,
   local: boolean,
+  binding?: { accountId: string; href: string },
+  verifiedFresh = true,
+  cachedMeta?: { etag?: string | null; size?: number | null; expectedEtag?: string | null; expectedSize?: number | null },
 ): RecoveryPreview & { contentChanged: boolean } {
   const hashes = [source.fileHash, source.position?.contentHash].filter((hash) => hash?.trim());
-  const contentChanged = hashes.length
-    ? hashes.some((hash) => hash?.toLowerCase() !== info.fileHash.toLowerCase())
-    : Boolean(source.identityKey && source.identityKey !== info.identityKey
-      && source.identityKey !== `${info.providerId}:sha256:${info.fileHash.slice(0, 24)}`);
+  const etagMismatch = (expected?: string | null) =>
+    Boolean(expected?.startsWith('"')) && (!cachedMeta?.etag?.startsWith('"') || cachedMeta.etag !== expected);
+  const sizeMismatch = (expected?: number | null) =>
+    expected != null && cachedMeta?.size != null && cachedMeta.size !== expected;
+  const validatorMismatch = !local
+    && Boolean(source.metadataPlaceholder)
+    && Boolean(binding)
+    && (
+      etagMismatch(source.davEtag)
+      || etagMismatch(cachedMeta?.expectedEtag)
+      || sizeMismatch(source.fileSize)
+      || sizeMismatch(cachedMeta?.expectedSize)
+    );
+  const firstLazyPlaceholder = !local
+    && verifiedFresh
+    && Boolean(source.metadataPlaceholder)
+    && Boolean(source.contentMissing)
+    && hashes.length === 0
+    && !validatorMismatch
+    && Boolean(binding)
+    && (!source.davAccountId || source.davAccountId === binding?.accountId)
+    && Boolean(source.davHref && source.davHref.replace(/^\/+/u, "") === binding?.href.replace(/^\/+/u, ""));
+  const contentChanged = firstLazyPlaceholder
+    ? false
+    : validatorMismatch
+      ? true
+      : hashes.length
+        ? hashes.some((hash) => hash?.toLowerCase() !== info.fileHash.toLowerCase())
+        : Boolean(source.identityKey && source.identityKey !== info.identityKey
+          && source.identityKey !== `${info.providerId}:sha256:${info.fileHash.slice(0, 24)}`);
   const revision = JSON.stringify(source);
+  const unverifiedPlaceholder = !local && Boolean(source.metadataPlaceholder) && !firstLazyPlaceholder;
   const confirmationRequired = input.confirmChanged
     ? input.expectedCandidateHash !== info.fileHash || input.expectedSourceRevision !== revision
-    : contentChanged || (local && Boolean(source.contentMissing));
+    : contentChanged || unverifiedPlaceholder || (local && Boolean(source.contentMissing));
   return {
     contentChanged, confirmationRequired,
     candidateHash: confirmationRequired ? info.fileHash : null,
@@ -69,13 +179,16 @@ export function createMockStage3(
   inspect: (path: string) => Promise<LocalInspectionResponse>,
 ) {
   const accounts = new Map<string, DavAccountPublic>();
+  const accountGenerations = new Map<string, number>();
   const cache = new Map<string, { entry: CachedBookEntry; inspected: LocalInspectionResponse }>();
   const targets = new Map<string, Target>();
+  const directorySnapshots = new Map<string, { entries: DavDirectoryListing["entries"]; cachedAt: string }>();
   const listeners = new Set<(progress: BookCacheProgress) => void>();
   const works = getWorks;
   const sources = () => works().flatMap((work) => work.editions.flatMap((edition) => edition.sources));
   let offline = false;
   let revision = 0;
+  let batchSeq = 0;
 
   function account(id: string, expectedPurpose?: DavAccountPurpose): DavAccountPublic {
     const config = accounts.get(id);
@@ -224,7 +337,21 @@ export function createMockStage3(
       ));
       validateCustomDavUrl(url.href, Boolean(username || hasCredential));
       if (purpose === "books" && old && (oldEndpoint !== endpoint || old.bookRootHref !== bookRootHref || old.username !== username || old.preset !== preset)) {
+        accountGenerations.set(accountId, (accountGenerations.get(accountId) ?? 1) + 1);
         for (const [key, { entry }] of cache) if (entry.accountId === accountId) cache.delete(key);
+        for (const key of directorySnapshots.keys()) if (key.startsWith(`["${accountId}",`)) directorySnapshots.delete(key);
+        for (const source of sources()) {
+          if (source.davAccountId === accountId) {
+            source.davAccountId = null;
+            source.davEtag = null;
+            source.metadataPlaceholder = false;
+          }
+          if (source.davAliases?.length) {
+            source.davAliases = source.davAliases.filter((alias) => alias.accountId !== accountId);
+          }
+        }
+      } else if (!accountGenerations.has(accountId)) {
+        accountGenerations.set(accountId, 1);
       }
       const next: DavAccountPublic = {
         accountId, name, purpose, preset, baseUrl, bookRootHref, syncHref, username, hasCredential, updatedAt: TICK,
@@ -255,7 +382,122 @@ export function createMockStage3(
             stale: local?.stale ?? false, cachedAt: local?.cachedAt ?? null, localSha256: local?.sha256 ?? null,
           };
         });
-      return { accountId, href, entries };
+      const generation = accountGenerations.get(accountId) ?? 1;
+      directorySnapshots.set(JSON.stringify([accountId, dir]), { entries: copy(entries), cachedAt: TICK });
+      return { accountId, href, entries, collectionGeneration: generation };
+    },
+    getCachedDirectory(accountId: string, href: string): DavDirectoryListing | null {
+      const generation = accountGenerations.get(accountId) ?? 1;
+      const snapshot = directorySnapshots.get(JSON.stringify([accountId, safeHref(href)]));
+      if (!snapshot) return null;
+      const entries = copy(snapshot.entries).map((entry) => {
+        if (entry.isCollection) return entry;
+        const local = cache.get(JSON.stringify([accountId, entry.href]))?.entry;
+        return {
+          ...entry,
+          cached: Boolean(local),
+          stale: Boolean(local && (
+            local.stale
+            || (entry.etag != null && local.etag !== entry.etag)
+            || (entry.contentLength != null && local.size !== entry.contentLength)
+          )),
+          cachedAt: local?.cachedAt ?? null,
+          localSha256: local?.sha256 ?? null,
+        };
+      });
+      return { accountId, href, entries, cachedAt: snapshot.cachedAt, fromCache: true, collectionGeneration: generation };
+    },
+    async batchImport(
+      accountId: string,
+      dirHref?: string | null,
+      explicitEntries?: Array<{ href: string; displayName: string; contentLength: number | null; etag?: string | null }> | null,
+      expectedGeneration?: number | null,
+    ) {
+      account(accountId, "books");
+      const currentGen = accountGenerations.get(accountId) ?? 1;
+      if (expectedGeneration != null && expectedGeneration !== currentGen) {
+        throw error("preconditionFailed", "書庫根目錄設定已變更。");
+      }
+      const candidates = explicitEntries ?? this.listDirectory(accountId, dirHref ?? "").entries
+        .filter((entry) => !entry.isCollection)
+        .map((entry) => ({ href: entry.href, displayName: entry.displayName, contentLength: entry.contentLength, etag: entry.etag }));
+      let importedCount = 0;
+      let skippedCount = 0;
+      for (const item of candidates) {
+        const href = item.href.replace(/^\/+/u, "");
+        let decodedLeaf: string;
+        try {
+          decodedLeaf = decodeURIComponent(href.split("/").pop() ?? "");
+        } catch {
+          skippedCount += 1;
+          continue;
+        }
+        const extension = decodedLeaf.match(/\.(epub|pdf|txt)$/iu)?.[1]?.toLowerCase();
+        if (!extension) {
+          skippedCount += 1;
+          continue;
+        }
+        if (sources().some((source) =>
+          (source.davAccountId === accountId && source.davHref?.replace(/^\/+/u, "") === href)
+          || source.davAliases?.some((alias) => alias.accountId === accountId && alias.href === href)
+        )) {
+          skippedCount += 1;
+          continue;
+        }
+        const providerId = `local-${extension}`;
+        const title = (item.displayName.trim() ? item.displayName : decodedLeaf).replace(/\.(epub|pdf|txt)$/iu, "");
+        const cachedRecord = cache.get(JSON.stringify([accountId, safeHref(href)]));
+        const cachedEntry = cachedRecord?.entry && !cachedRecord.entry.stale
+          && (item.contentLength == null || item.contentLength === cachedRecord.entry.size)
+          && (!item.etag || item.etag === cachedRecord.entry.etag)
+          ? cachedRecord.entry : undefined;
+        if (cachedEntry) {
+          const hashMatches = sources().filter((source) => source.fileHash === cachedEntry.sha256 && source.providerId === providerId);
+          const preferred = hashMatches.find((s) => !s.contentMissing && s.davAccountId === accountId)
+            ?? hashMatches.find((s) => !s.contentMissing && !s.davAccountId)
+            ?? hashMatches.find((s) => s.davAccountId === accountId)
+            ?? hashMatches.find((s) => !s.davAccountId);
+          if (preferred) {
+            if (!preferred.davAccountId) {
+              preferred.davAccountId = accountId;
+              preferred.davHref = href;
+            } else {
+              addSourceAlias(preferred, accountId, href);
+            }
+            if (preferred.contentMissing) {
+              preferred.url = cachedEntry.path;
+              preferred.fileSize = cachedEntry.size;
+              preferred.contentMissing = false;
+              preferred.metadataPlaceholder = false;
+              preferred.davEtag = null;
+            }
+            skippedCount += 1;
+            continue;
+          }
+        }
+        const seq = ++batchSeq;
+        const info = cachedEntry ? cachedRecord?.inspected.inspection : undefined;
+        const resolvedTitle = info?.title?.trim() || title;
+        const resolvedAuthor = info?.author?.trim() || "";
+        const resolvedIdentity = info
+          ? (info.identityKey?.trim() || `${providerId}:sha256:${info.fileHash.slice(0, 24)}`)
+          : `webdav:${accountId}:${href}`;
+        const source = {
+          sourceId: `mock-dav-${seq}`, davAccountId: accountId, davHref: href, contentMissing: !cachedEntry,
+          metadataPlaceholder: !cachedEntry,
+          editionId: `mock-ed-${seq}`, workId: `mock-work-${seq}`, providerId, identityKey: resolvedIdentity,
+          title: resolvedTitle, author: resolvedAuthor, url: cachedEntry?.path ?? "", fileHash: cachedEntry?.sha256 ?? null,
+          davEtag: cachedEntry ? null : (item.etag?.startsWith('"') ? item.etag : null),
+          fileSize: cachedEntry?.size ?? item.contentLength, directionPref: "auto" as const,
+        };
+        works().push({
+          workId: source.workId, title: resolvedTitle, author: resolvedAuthor, status: "unread",
+          editions: [{ editionId: source.editionId, workId: source.workId, label: "原版", sources: [source] }],
+          lastReadSourceId: source.sourceId,
+        });
+        importedCount += 1;
+      }
+      return { scannedCount: candidates.length, importedCount, skippedCount, failed: [], works: copy(works()) };
     },
     listen(cb: (progress: BookCacheProgress) => void) {
       listeners.add(cb);
@@ -277,15 +519,18 @@ export function createMockStage3(
         const previous = cache.get(key);
         const path = "mock://dav/" + book.href;
         const confirming = Boolean(input.sourceId && input.confirmChanged);
-        const expectedEtag = !confirming && input.expectedEtag?.startsWith('"') ? input.expectedEtag : null;
-        const expectedSize = confirming ? null : total;
+        const placeholderSource = input.sourceId ? sources().find((item) => item.sourceId === input.sourceId) : undefined;
+        const sourceIsPlaceholder = Boolean(placeholderSource?.metadataPlaceholder);
+        const bypassTransferValidators = confirming || sourceIsPlaceholder;
+        const expectedEtag = !bypassTransferValidators && input.expectedEtag?.startsWith('"') ? input.expectedEtag : null;
+        const expectedSize = bypassTransferValidators ? null : total;
         const matches = (entry: Pick<CachedBookEntry, "etag" | "size" | "sha256">) =>
           (!expectedEtag || expectedEtag === entry.etag)
           && (expectedSize === null || expectedSize === entry.size)
           && (!input.expectedSha256 || input.expectedSha256 === entry.sha256);
         let cached = previous;
         let refreshError: string | null = null;
-        if (!cached || cached.entry.stale || confirming || input.forceRefresh || !matches(cached.entry)) {
+        if (!cached || cached.entry.stale || confirming || sourceIsPlaceholder || input.forceRefresh || !matches(cached.entry)) {
           if (offline) {
             refreshError = "offline";
           } else {
@@ -321,14 +566,30 @@ export function createMockStage3(
           const source = sources().find((item) => item.sourceId === input.sourceId);
           if (!source) throw error("notFound", "找不到來源。");
           if (source.providerId !== info.providerId) throw error("unsupportedFormat", "檔案格式與來源不符。");
-          recovery = mockRecoveryPreview(source, info, input, false);
-          if (!recovery.confirmationRequired) Object.assign(source, {
-            url: path, fileHash: info.fileHash, fileSize: info.fileSize,
-            davAccountId: accountId, davHref: book.href, contentMissing: false,
-          });
+          recovery = mockRecoveryPreview(
+            source, info, input, false, { accountId, href: book.href }, !entry.stale,
+            { etag: entry.etag, size: entry.size, expectedEtag: input.expectedEtag, expectedSize: total },
+          );
+          if (!recovery.confirmationRequired) {
+            const duplicate = deduplicateMockPlaceholder(works(), source, info, path, { accountId, href: book.href });
+            if (duplicate) {
+              emit(entry.stale ? "stale" : "ready", entry.size);
+              return { ...inspected, cached: { entry, refreshError }, ...recovery, resolvedSourceId: duplicate.sourceId, works: copy(works()) };
+            }
+            const readingKnownAlias = Boolean(
+              source.davAccountId && source.davHref
+              && source.davAliases?.some((alias) => alias.accountId === accountId && alias.href === book.href),
+            );
+            Object.assign(source, {
+              url: path, fileHash: info.fileHash, fileSize: info.fileSize,
+              ...(readingKnownAlias ? {} : { davAccountId: accountId, davHref: book.href }),
+              contentMissing: false, davEtag: null,
+            });
+            enrichMockPlaceholder(source, info, works().find((work) => work.workId === source.workId));
+          }
         }
         emit(entry.stale ? "stale" : "ready", entry.size);
-        return { ...inspected, cached: { entry, refreshError }, ...recovery, works: input.sourceId && !recovery.confirmationRequired ? copy(works()) : undefined };
+        return { ...inspected, cached: { entry, refreshError }, ...recovery, resolvedSourceId: input.sourceId && !recovery.confirmationRequired ? input.sourceId : undefined, works: input.sourceId && !recovery.confirmationRequired ? copy(works()) : undefined };
       } catch (err) {
         emit("error");
         throw err;

@@ -16,7 +16,7 @@ use crate::error::CoreError;
 use crate::rules::parse_site_profile;
 use crate::types::{
     ExportedSiteProfile, ProviderSpreadAcceptance, SiteProfileVersionSummary,
-    BootstrapState, CandidateMatch, CandidateMatchKind, CheckStatus, EditionSummary,
+    BootstrapState, CandidateMatch, CandidateMatchKind, CheckStatus, DavSourceAlias, EditionSummary,
     PositionPrecision, ReadingDirection, SiteProfileSummary, SourcePosition, SourceRecord,
     SourceRelation, SpreadMode, Stage1Capability, Stage1CheckRecord, UpsertSourceInput, WorkStatus,
     ReaderSettings, WorkSummary,
@@ -118,6 +118,16 @@ pub fn resolve_data_dir(exe_path: &Path, fallback_app_data: &Path) -> (PathBuf, 
 
 pub(crate) fn now_utc_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+pub(crate) struct TempCover(pub(crate) Option<PathBuf>);
+
+impl Drop for TempCover {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 pub struct ReaderStore {
@@ -284,13 +294,55 @@ impl ReaderStore {
         if !exists {
             return Err(CoreError::NotFound(format!("work '{work_id}'")));
         }
-        let cover_path = self.write_cover(work_id, cover_data_url)?;
-        let changed = self.conn.execute(
+        let mut temp_cover = TempCover(Some(self.write_cover(work_id, cover_data_url)?));
+        let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let old_cover_path: Option<String> = tx
+            .query_row(
+                "SELECT cover_path FROM works WHERE work_id = ?1",
+                [work_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let changed = tx.execute(
             "UPDATE works SET cover_path = ?1, updated_at = ?2 WHERE work_id = ?3",
-            params![cover_path.to_string_lossy(), now_utc_iso(), work_id],
+            params![
+                temp_cover.0.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                now_utc_iso(),
+                work_id
+            ],
         )?;
-        debug_assert_eq!(changed, 1);
+        if changed == 0 {
+            return Err(CoreError::NotFound(format!("work '{work_id}'")));
+        }
+        tx.commit()?;
+        temp_cover.0.take();
+        self.cleanup_unused_cover(old_cover_path.as_deref());
         self.list_works()
+    }
+
+    fn cleanup_unused_cover(&self, old_path: Option<&str>) {
+        let Some(old) = old_path.filter(|value| !value.trim().is_empty()) else {
+            return;
+        };
+        let Some(covers_dir) = self.data_dir.as_ref().map(|dir| dir.join("covers")) else {
+            return;
+        };
+        let path = Path::new(old);
+        if path.parent() != Some(covers_dir.as_path()) {
+            return;
+        }
+        let referenced = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM works WHERE cover_path = ?1)",
+                [old],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(true);
+        if !referenced {
+            let _ = fs::remove_file(path);
+        }
     }
 
     fn write_cover(&self, work_id: &str, data_url: &str) -> Result<PathBuf, CoreError> {
@@ -311,8 +363,8 @@ impl ReaderStore {
             "image/png" => "png",
             "image/webp" => "webp",
             "image/gif" => "gif",
-            _ => return Err(CoreError::LocalParse {
-                format: "cover",
+            _ => return Err(CoreError::UnsupportedFormat {
+                path: "cover".into(),
                 detail: format!("Unsupported cover type '{mime_type}'"),
             }),
         };
@@ -323,7 +375,7 @@ impl ReaderStore {
             })?
             .join("covers");
         fs::create_dir_all(&directory)?;
-        let path = directory.join(format!("{work_id}.{extension}"));
+        let path = directory.join(format!("{}-{}.{}", &crate::local::sha256_bytes(work_id.as_bytes())[..16], uuid::Uuid::new_v4(), extension));
         fs::write(&path, bytes)?;
         Ok(path)
     }
@@ -535,7 +587,7 @@ impl ReaderStore {
             .query_row(
                 "SELECT source_id, edition_id, work_id, provider_id, identity_key, title, author, url,
                         language, file_hash, file_size, edition_label, detected_direction, direction_pref,
-                        dav_account_id, dav_href, content_missing
+                        dav_account_id, dav_href, content_missing, metadata_placeholder, dav_etag
                  FROM sources
                  WHERE source_id = ?1",
                 params![source_id],
@@ -558,6 +610,8 @@ impl ReaderStore {
                         row.get::<_, Option<String>>(14)?,
                         row.get::<_, Option<String>>(15)?,
                         row.get::<_, bool>(16)?,
+                        row.get::<_, bool>(17)?,
+                        row.get::<_, Option<String>>(18)?,
                     ))
                 },
             )
@@ -581,6 +635,8 @@ impl ReaderStore {
             dav_account_id,
             dav_href,
             content_missing,
+            metadata_placeholder,
+            dav_etag,
         )) = row
         else {
             return Ok(None);
@@ -591,6 +647,7 @@ impl ReaderStore {
             .map(ReadingDirection::from_str)
             .transpose()?;
         let position = self.load_position(&sid)?;
+        let dav_aliases = self.load_dav_aliases(&sid)?;
         Ok(Some(SourceRecord {
             source_id: sid,
             edition_id,
@@ -608,9 +665,25 @@ impl ReaderStore {
             direction_pref: ReadingDirection::from_str(&dir_str)?,
             dav_account_id,
             dav_href,
+            dav_etag,
+            dav_aliases,
             content_missing,
+            metadata_placeholder,
             position,
         }))
+    }
+
+    fn load_dav_aliases(&self, source_id: &str) -> Result<Vec<DavSourceAlias>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT account_id, href FROM dav_source_aliases WHERE source_id = ?1 ORDER BY account_id ASC, href ASC",
+        )?;
+        let rows = stmt.query_map([source_id], |row| {
+            Ok(DavSourceAlias {
+                account_id: row.get(0)?,
+                href: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     fn load_position(&self, source_id: &str) -> Result<Option<SourcePosition>, CoreError> {
@@ -755,10 +828,30 @@ impl ReaderStore {
             );
         }
 
+        let mut aliases_by_source: HashMap<String, Vec<DavSourceAlias>> = HashMap::new();
+        {
+            let mut alias_stmt = self.conn.prepare(
+                "SELECT source_id, account_id, href FROM dav_source_aliases ORDER BY account_id ASC, href ASC",
+            )?;
+            let alias_rows = alias_stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    DavSourceAlias {
+                        account_id: row.get(1)?,
+                        href: row.get(2)?,
+                    },
+                ))
+            })?;
+            for row in alias_rows {
+                let (sid, alias) = row?;
+                aliases_by_source.entry(sid).or_default().push(alias);
+            }
+        }
+
         let mut src_stmt = self.conn.prepare(
             "SELECT source_id, edition_id, work_id, provider_id, identity_key, title, author, url,
                     language, file_hash, file_size, edition_label, detected_direction, direction_pref,
-                    dav_account_id, dav_href, content_missing
+                    dav_account_id, dav_href, content_missing, metadata_placeholder, dav_etag
              FROM sources
              ORDER BY created_at ASC, source_id ASC",
         )?;
@@ -781,6 +874,8 @@ impl ReaderStore {
                 row.get::<_, Option<String>>(14)?,
                 row.get::<_, Option<String>>(15)?,
                 row.get::<_, bool>(16)?,
+                row.get::<_, bool>(17)?,
+                row.get::<_, Option<String>>(18)?,
             ))
         })?;
 
@@ -804,8 +899,11 @@ impl ReaderStore {
                 dav_account_id,
                 dav_href,
                 content_missing,
+                metadata_placeholder,
+                dav_etag,
             ) = row?;
             let position = positions_by_source.remove(&source_id);
+            let dav_aliases = aliases_by_source.remove(&source_id).unwrap_or_default();
             let detected_direction = detected_dir_str
                 .as_deref()
                 .map(ReadingDirection::from_str)
@@ -830,7 +928,10 @@ impl ReaderStore {
                     direction_pref: ReadingDirection::from_str(&dir_str)?,
                     dav_account_id,
                     dav_href,
+                    dav_etag,
+                    dav_aliases,
                     content_missing,
+                    metadata_placeholder,
                     position,
                 });
         }
@@ -1217,11 +1318,26 @@ impl ReaderStore {
                 .map(|(bytes, mime)| format!("data:{mime};base64,{}", BASE64_STANDARD.encode(bytes)))
         });
         if let Some(cover_data_url) = cover_data_url {
-            let cover_path = self.write_cover(&final_work_id, &cover_data_url)?;
-            self.conn.execute(
+            let mut temp_cover = TempCover(Some(self.write_cover(&final_work_id, &cover_data_url)?));
+            let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+            let old_cover_path: Option<String> = tx
+                .query_row(
+                    "SELECT cover_path FROM works WHERE work_id = ?1",
+                    [&final_work_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            tx.execute(
                 "UPDATE works SET cover_path = ?1 WHERE work_id = ?2",
-                params![cover_path.to_string_lossy(), final_work_id],
+                params![
+                    temp_cover.0.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    final_work_id
+                ],
             )?;
+            tx.commit()?;
+            temp_cover.0.take();
+            self.cleanup_unused_cover(old_cover_path.as_deref());
         }
         self.list_works()
     }
@@ -1373,7 +1489,7 @@ impl ReaderStore {
             "UPDATE sources
              SET url = ?1, file_hash = ?2, file_size = ?3,
                  detected_direction = COALESCE(?4, detected_direction), updated_at = ?5,
-                 content_missing = 0
+             content_missing = 0, metadata_placeholder = 0, dav_etag = NULL
              WHERE source_id = ?6",
             params![
                 new_path,
@@ -1386,6 +1502,235 @@ impl ReaderStore {
         )?;
         let updated = self.get_source(source_id)?;
         tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn materialize_dav_source_with_enrichment(
+        &mut self,
+        source_id: &str,
+        inspection: &crate::types::LocalFileInspection,
+        binding: Option<(&str, &str)>,
+        expected_source: Option<&SourceRecord>,
+        enrich: bool,
+    ) -> Result<Option<SourceRecord>, CoreError> {
+        let initial = self.get_source(source_id)?;
+        if let Some(expected) = expected_source {
+            if initial.as_ref() != Some(expected) {
+                return Ok(None);
+            }
+        }
+        let Some(source_before) = initial else {
+            return Err(CoreError::NotFound(format!("source '{source_id}'")));
+        };
+        // Perform cover file I/O BEFORE committing DB state so an I/O failure leaves
+        // content_missing and metadata_placeholder untouched for a clean retry.
+        // Unsupported cover MIME types (e.g. image/svg+xml) are skipped cleanly.
+        let mut temp_cover = TempCover(if enrich {
+            match inspection.cover_data_url.as_deref() {
+                Some(cover) => match self.write_cover(&source_before.work_id, cover) {
+                    Ok(path) => Some(path),
+                    Err(CoreError::UnsupportedFormat { .. }) => None,
+                    Err(err) => return Err(err),
+                },
+                None => None,
+            }
+        } else {
+            None
+        });
+        let tx = Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let current_source = self.get_source(source_id)?;
+        if let Some(expected) = expected_source {
+            if current_source.as_ref() != Some(expected) {
+                return Ok(None);
+            }
+        }
+        let Some(current_source) = current_source else {
+            return Err(CoreError::NotFound(format!("source '{source_id}'")));
+        };
+        let now = now_utc_iso();
+        if enrich {
+            let effective_account = binding
+                .map(|(account, _)| account)
+                .or(current_source.dav_account_id.as_deref());
+            let existing: Option<(String, bool, Option<String>, String)> = tx.query_row(
+                "SELECT source_id, content_missing, dav_account_id, url FROM sources
+                 WHERE file_hash=?1 AND source_id<>?2
+                   AND (?3 IS NULL OR dav_account_id IS NULL OR dav_account_id=?3)
+                 ORDER BY content_missing ASC, created_at ASC, source_id ASC LIMIT 1",
+                params![inspection.file_hash, source_id, effective_account],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).optional()?;
+            if let Some((existing_id, existing_missing, existing_dav_account, existing_url)) = existing {
+                let has_position: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM source_positions WHERE source_id=?1)", [source_id], |row| row.get(0))?;
+                if !has_position {
+                    let existing_path = Path::new(&existing_url);
+                    let existing_needs_file = existing_missing
+                        || !existing_path.is_file()
+                        || crate::local::sha256_file(existing_path)
+                            .map(|(hash, _)| !hash.eq_ignore_ascii_case(&inspection.file_hash))
+                            .unwrap_or(true);
+                    if existing_dav_account.is_none() {
+                        if let Some((account, href)) = binding {
+                            stage3::write_cached_dav_binding(&tx, &existing_id, account, href, Some(&inspection.file_hash))?;
+                        } else if let (Some(account), Some(href)) = (
+                            current_source.dav_account_id.as_deref(),
+                            current_source.dav_href.as_deref(),
+                        ) {
+                            stage3::write_dav_binding(&tx, &existing_id, account, href)?;
+                        }
+                    } else if let Some((account, href)) = binding {
+                        let normalized = href.trim_start_matches('/');
+                        if normalized.is_empty() || !crate::webdav::safe_relative(normalized) {
+                            return Err(CoreError::InvalidDavPath);
+                        }
+                        let still_cached: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM book_cache WHERE account_id=?1 AND href=?2 AND sha256=?3)",
+                            params![account, normalized, &inspection.file_hash],
+                            |row| row.get(0),
+                        )?;
+                        if !still_cached {
+                            return Err(CoreError::PreconditionFailed);
+                        }
+                        tx.execute(
+                            "INSERT INTO dav_source_aliases(account_id,href,source_id) VALUES(?1,?2,?3)
+                             ON CONFLICT(account_id,href) DO UPDATE SET source_id=excluded.source_id",
+                            params![account, normalized, existing_id],
+                        )?;
+                    } else if let (Some(account), Some(href)) = (
+                        current_source.dav_account_id.as_deref(),
+                        current_source.dav_href.as_deref(),
+                    ) {
+                        let normalized = href.trim_start_matches('/');
+                        if !normalized.is_empty() && crate::webdav::safe_relative(normalized) {
+                            tx.execute(
+                                "INSERT INTO dav_source_aliases(account_id,href,source_id) VALUES(?1,?2,?3)
+                                 ON CONFLICT(account_id,href) DO UPDATE SET source_id=excluded.source_id",
+                                params![account, normalized, existing_id],
+                            )?;
+                        }
+                    }
+                    tx.execute(
+                        "UPDATE dav_source_aliases SET source_id=?1 WHERE source_id=?2",
+                        params![existing_id, source_id],
+                    )?;
+                    if existing_needs_file {
+                        tx.execute(
+                            "UPDATE sources
+                             SET url = ?1, file_size = COALESCE(?2, file_size),
+                                 detected_direction = COALESCE(?3, detected_direction), updated_at = ?4,
+                                 content_missing = 0, metadata_placeholder = 0, dav_etag = NULL
+                             WHERE source_id = ?5",
+                            params![
+                                inspection.file_path,
+                                i64::try_from(inspection.file_size).ok(),
+                                inspection.detected_direction.map(|d| d.as_str()),
+                                now,
+                                existing_id
+                            ],
+                        )?;
+                    }
+                    let deleted_work_cover: Option<String> = tx
+                        .query_row(
+                            "SELECT cover_path FROM works WHERE work_id = ?1",
+                            [&current_source.work_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    tx.execute("DELETE FROM sources WHERE source_id=?1", [source_id])?;
+                    tx.execute("INSERT OR REPLACE INTO deleted_entities VALUES ('source',?1,?2)", params![source_id, now])?;
+                    cleanup_work_and_edition_tx(&tx, &current_source.work_id, &current_source.edition_id, &now)?;
+                    tx.commit()?;
+                    self.cleanup_unused_cover(deleted_work_cover.as_deref());
+                    return self.get_source(&existing_id);
+                }
+            }
+        }
+        let old_cover_path: Option<String> = if enrich && temp_cover.0.is_some() {
+            tx.query_row(
+                "SELECT cover_path FROM works WHERE work_id = ?1",
+                [&current_source.work_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten()
+        } else {
+            None
+        };
+        if let Some((account, href)) = binding {
+            let normalized = href.trim_start_matches('/');
+            let reading_known_alias = current_source.dav_account_id.is_some()
+                && current_source.dav_href.is_some()
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM dav_source_aliases WHERE source_id=?1 AND account_id=?2 AND href=?3)",
+                    params![source_id, account, normalized],
+                    |row| row.get::<_, bool>(0),
+                )?;
+            if reading_known_alias {
+                let present: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM book_cache WHERE account_id=?1 AND href=?2 AND sha256=?3)",
+                    params![account, normalized, &inspection.file_hash],
+                    |row| row.get(0),
+                )?;
+                if !present {
+                    return Err(CoreError::PreconditionFailed);
+                }
+            } else {
+                stage3::write_cached_dav_binding(&tx, source_id, account, href, Some(&inspection.file_hash))?;
+            }
+        }
+        tx.execute(
+            "UPDATE sources
+             SET url = ?1, file_hash = ?2, file_size = ?3,
+                 detected_direction = COALESCE(?4, detected_direction), updated_at = ?5,
+             content_missing = 0, metadata_placeholder = 0, dav_etag = NULL
+             WHERE source_id = ?6",
+            params![
+                inspection.file_path,
+                inspection.file_hash,
+                i64::try_from(inspection.file_size).ok(),
+                inspection.detected_direction.map(|d| d.as_str()),
+                now,
+                source_id
+            ],
+        )?;
+        if enrich {
+            let title = inspection.title.as_deref().filter(|value| !value.trim().is_empty()).unwrap_or(&current_source.title);
+            let author = inspection.author.as_deref().filter(|value| !value.trim().is_empty()).unwrap_or(&current_source.author);
+            let fallback_identity = format!(
+                "{}:sha256:{}",
+                inspection.provider_id,
+                &inspection.file_hash[..inspection.file_hash.len().min(24)]
+            );
+            let identity_key = inspection
+                .identity_key
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or(&fallback_identity);
+            tx.execute(
+                "UPDATE sources SET identity_key=?1,title=?2,author=?3,language=COALESCE(?4,language),
+                 updated_at=?5 WHERE source_id=?6",
+                params![identity_key, title, author, inspection.language, now, source_id],
+            )?;
+            tx.execute(
+                "UPDATE works SET title=CASE WHEN trim(title)='' OR title=?1 THEN ?2 ELSE title END,
+                 author=CASE WHEN trim(author)='' THEN ?3 ELSE author END, updated_at=?4 WHERE work_id=?5",
+                params![current_source.title, title, author, now, current_source.work_id],
+            )?;
+            if let Some(path) = temp_cover.0.as_ref() {
+                tx.execute("UPDATE works SET cover_path=?1 WHERE work_id=?2", params![path.to_string_lossy(), current_source.work_id])?;
+            }
+            if let Some(name) = inspection.series_name.as_deref().filter(|value| !value.trim().is_empty()) {
+                tx.execute("UPDATE works SET series_name=?1 WHERE work_id=?2 AND (series_name IS NULL OR trim(series_name)='')", params![name, current_source.work_id])?;
+            }
+            if let Some(volume) = inspection.volume_number.as_deref().filter(|value| !value.trim().is_empty()) {
+                tx.execute("UPDATE works SET volume_number=?1 WHERE work_id=?2 AND (volume_number IS NULL OR trim(volume_number)='')", params![volume, current_source.work_id])?;
+            }
+        }
+        let updated = self.get_source(source_id)?;
+        tx.commit()?;
+        temp_cover.0.take();
+        self.cleanup_unused_cover(old_cover_path.as_deref());
         Ok(updated)
     }
 
