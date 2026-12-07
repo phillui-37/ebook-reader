@@ -7,10 +7,10 @@ on:
         description: "Runner for macOS ARM64 DMG build"
         type: choice
         required: false
-        default: self-hosted-mbp
+        default: github-hosted
         options:
-          - self-hosted-mbp
           - github-hosted
+          - self-hosted-mbp
   push:
     tags: ['v*']
 
@@ -119,7 +119,7 @@ jobs:
 
   macos-arm64-hosted:
     needs: [verify-version]
-    if: ${{ github.repository != 'phillui-37/ebook-reader' || (github.event_name == 'workflow_dispatch' && inputs.macos_runner == 'github-hosted') }}
+    if: ${{ !(github.repository == 'phillui-37/ebook-reader' && github.event_name == 'workflow_dispatch' && inputs.macos_runner == 'self-hosted-mbp') }}
     runs-on: macos-15
     timeout-minutes: 40
     steps:
@@ -143,7 +143,7 @@ jobs:
 
   macos-arm64-mbp:
     needs: [verify-version]
-    if: ${{ github.repository == 'phillui-37/ebook-reader' && !(github.event_name == 'workflow_dispatch' && inputs.macos_runner == 'github-hosted') }}
+    if: ${{ github.repository == 'phillui-37/ebook-reader' && github.event_name == 'workflow_dispatch' && inputs.macos_runner == 'self-hosted-mbp' }}
     runs-on: [self-hosted, macOS, ARM64, mbp, macos-arm64]
     timeout-minutes: 40
     steps:
