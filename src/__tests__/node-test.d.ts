@@ -24,7 +24,7 @@ declare module "node:fs" {
     readdirSync(path: string): string[];
     mkdtempSync(prefix: string): string;
     readFileSync(file: string, encoding: string): string;
-    writeFileSync(file: string, data: string, encoding?: string): void;
+    writeFileSync(file: string, data: string, options?: string | { mode?: number }): void;
     rmSync(target: string, options?: { recursive?: boolean; force?: boolean }): void;
   };
   export default fs;
