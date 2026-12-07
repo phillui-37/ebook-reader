@@ -12,3 +12,14 @@ export function extractWindowsSymlinkFallbackSource(
   output: string,
   expectedFilename?: string,
 ): string | undefined;
+export function resolveGradleJavaHome(
+  env: Record<string, string | undefined>,
+  candidates?: string[],
+  platform?: string,
+): {
+  javaHome: string | undefined;
+  major: number | undefined;
+  overridden: boolean;
+  previousJavaHome?: string;
+  previousMajor?: number;
+};
