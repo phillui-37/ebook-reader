@@ -7,8 +7,8 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      use_hosted_mac:
-        description: "Fallback to GitHub-hosted macos-15 instead of local MacBook Pro runner"
+      use_local_mbp:
+        description: "Use local MacBook Pro self-hosted runner instead of GitHub-hosted macos-15"
         type: boolean
         required: false
         default: false
@@ -18,7 +18,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   # Public-repo safety: untrusted pull_request runs stay on free GitHub-hosted runners.
@@ -118,7 +118,7 @@ jobs:
       - run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
 
   macos-hosted:
-    if: ${{ github.event_name == 'pull_request' || github.repository != 'phillui-37/ebook-reader' || (github.event_name == 'workflow_dispatch' && inputs.use_hosted_mac) }}
+    if: ${{ !(github.repository == 'phillui-37/ebook-reader' && github.event_name == 'workflow_dispatch' && inputs.use_local_mbp) }}
     runs-on: macos-15
     timeout-minutes: 25
     steps:
@@ -135,7 +135,7 @@ jobs:
       - run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
 
   macos-local-mbp:
-    if: ${{ github.repository == 'phillui-37/ebook-reader' && github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.use_hosted_mac) }}
+    if: ${{ github.repository == 'phillui-37/ebook-reader' && github.event_name == 'workflow_dispatch' && inputs.use_local_mbp }}
     runs-on: [self-hosted, macOS, ARM64, mbp, macos-arm64]
     timeout-minutes: 25
     steps:
