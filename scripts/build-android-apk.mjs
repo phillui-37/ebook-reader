@@ -6,9 +6,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const TAIL_LIMIT = 65_536;
-const GRADLE_MIN_JAVA_MAJOR = 17;
+const GRADLE_MIN_JAVA_MAJOR = 21;
 const GRADLE_MAX_JAVA_MAJOR = 25;
-const PREFERRED_JAVA_MAJORS = [21, 17, 25, 24, 23, 22, 20, 19, 18];
+const PREFERRED_JAVA_MAJORS = [21, 25, 24, 23, 22];
 
 export function parseAndroidBuildArgs(args) {
   const options = new Map();
@@ -71,31 +71,34 @@ function parseJavaMajorVersion(versionString) {
 
 function resolveJavaHomeLayout(dir, platform) {
   const javaExe = platform === "win32" ? "java.exe" : "java";
+  const javacExe = platform === "win32" ? "javac.exe" : "javac";
   const homebrewHome = path.join(dir, "libexec", "openjdk.jdk", "Contents", "Home");
   for (const home of [homebrewHome, dir]) {
     const javaBin = path.join(home, "bin", javaExe);
     const releasePath = path.join(home, "release");
     if (fs.existsSync(javaBin) && fs.existsSync(releasePath)) {
-      return { javaHome: home, javaBin, releasePath };
+      return { javaHome: home, javaBin, releasePath, hasCompiler: fs.existsSync(path.join(home, "bin", javacExe)) };
     }
   }
   const directBin = path.join(dir, "bin", javaExe);
   if (fs.existsSync(directBin)) {
-    return { javaHome: dir, javaBin: directBin, releasePath: undefined };
+    return { javaHome: dir, javaBin: directBin, releasePath: undefined, hasCompiler: fs.existsSync(path.join(dir, "bin", javacExe)) };
   }
   return undefined;
 }
 
-function inspectJavaHome(dir, platform) {
+function inspectJavaHome(dir, platform, { requireRelease = false, requireCompiler = false } = {}) {
   if (!dir) return undefined;
   const layout = resolveJavaHomeLayout(dir, platform);
   if (!layout) return undefined;
+  if (requireRelease && !layout.releasePath) return undefined;
+  if (requireCompiler && !layout.hasCompiler) return undefined;
   if (layout.releasePath) {
     try {
       const content = fs.readFileSync(layout.releasePath, "utf8");
       const match = content.match(/^JAVA_VERSION="([^"]+)"/m);
       const major = parseJavaMajorVersion(match?.[1]);
-      if (major !== undefined) return { javaHome: layout.javaHome, major };
+      if (major !== undefined) return { javaHome: layout.javaHome, major, hasCompiler: layout.hasCompiler };
     } catch {
       // Fall back to invoking `java -version` below.
     }
@@ -105,7 +108,7 @@ function inspectJavaHome(dir, platform) {
   const combined = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
   const match = combined.match(/version\s+"([^"]+)"/i);
   const major = parseJavaMajorVersion(match?.[1]);
-  return major !== undefined ? { javaHome: layout.javaHome, major } : undefined;
+  return major !== undefined ? { javaHome: layout.javaHome, major, hasCompiler: layout.hasCompiler } : undefined;
 }
 
 function listSubdirs(parent, suffix = "") {
@@ -123,9 +126,7 @@ function discoverJavaHomeCandidates(platform = process.platform) {
   if (platform === "darwin") {
     return [
       "/opt/homebrew/opt/openjdk@21",
-      "/opt/homebrew/opt/openjdk@17",
       "/usr/local/opt/openjdk@21",
-      "/usr/local/opt/openjdk@17",
       ...listSubdirs(path.join(os.homedir(), "Library", "Java", "JavaVirtualMachines"), path.join("Contents", "Home")),
       ...listSubdirs("/Library/Java/JavaVirtualMachines", path.join("Contents", "Home")),
       "/Applications/Android Studio.app/Contents/jbr/Contents/Home",
@@ -159,21 +160,54 @@ function probePathJavaMajor(env, platform) {
   return parseJavaMajorVersion(match?.[1]);
 }
 
+function probePathJavaHome(env, platform, { requireCompiler = true } = {}) {
+  const pathEntry = Object.entries(env).find(([key]) => key.toLowerCase() === "path");
+  if (!pathEntry?.[1]?.trim()) return undefined;
+  const probeEnv = { ...env };
+  delete probeEnv.JAVA_HOME;
+  const javaExe = platform === "win32" ? "java.exe" : "java";
+  const res = spawnSync(javaExe, ["-XshowSettings:properties", "-version"], { encoding: "utf8", env: probeEnv });
+  if (res.status !== 0) return undefined;
+  const combined = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
+  const homeMatch = combined.match(/^\s*java\.home\s*=\s*(.+)$/m);
+  const home = homeMatch?.[1]?.trim();
+  return home ? inspectJavaHome(home, platform, { requireCompiler }) : undefined;
+}
+
 export function resolveGradleJavaHome(env, candidates = discoverJavaHomeCandidates(process.platform), platform = process.platform) {
   const currentJavaHome = env.JAVA_HOME?.trim() || undefined;
   const current = currentJavaHome ? inspectJavaHome(currentJavaHome, platform) : undefined;
-  if (current && isSupportedGradleJava(current.major)) {
+  if (current && current.hasCompiler && isSupportedGradleJava(current.major)) {
     return { javaHome: currentJavaHome, major: current.major, overridden: false };
   }
 
-  const currentMajor = current?.major ?? (!currentJavaHome ? probePathJavaMajor(env, platform) : undefined);
-  if (!currentJavaHome && isSupportedGradleJava(currentMajor)) {
+  const activePathInfo = !currentJavaHome ? probePathJavaHome(env, platform, { requireCompiler: false }) : undefined;
+  const currentMajor = current?.major ?? activePathInfo?.major ?? (!currentJavaHome ? probePathJavaMajor(env, platform) : undefined);
+  if (!currentJavaHome && activePathInfo?.hasCompiler && isSupportedGradleJava(currentMajor)) {
     return { javaHome: undefined, major: currentMajor, overridden: false };
   }
 
   const valid = [];
   for (const candidate of candidates) {
-    const info = inspectJavaHome(candidate, platform);
+    const info = inspectJavaHome(candidate, platform, { requireCompiler: true });
+    if (info && isSupportedGradleJava(info.major)) {
+      valid.push(info);
+    }
+  }
+  const probedPathHome = probePathJavaHome(env, platform);
+  if (probedPathHome && isSupportedGradleJava(probedPathHome.major)) {
+    valid.push(probedPathHome);
+  }
+  const pathValue = Object.entries(env).find(([key]) => key.toLowerCase() === "path")?.[1] ?? "";
+  const pathCandidates = pathValue
+    .split(path.delimiter)
+    .map((dir) => dir.trim())
+    .filter(Boolean)
+    .map((dir) => path.resolve(dir))
+    .filter((dir) => path.basename(dir).toLowerCase() === "bin")
+    .map((dir) => path.dirname(dir));
+  for (const candidate of pathCandidates) {
+    const info = inspectJavaHome(candidate, platform, { requireRelease: true, requireCompiler: true });
     if (info && isSupportedGradleJava(info.major)) {
       valid.push(info);
     }
