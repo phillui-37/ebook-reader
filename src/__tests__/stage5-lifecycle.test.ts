@@ -20,6 +20,7 @@ import {
   extractWindowsSymlinkFallbackSource,
   parseAndroidBuildArgs,
   resolveAndroidTargetSpec,
+  resolveGradleJavaHome,
 } from "../../scripts/build-android-apk.mjs";
 
 const cases = [
@@ -630,4 +631,49 @@ test("android packaging resolves x86_64/arm64 Gradle variants and detects Window
   );
   assert.equal(extractWindowsSymlinkFallbackSource("linux", winErr), undefined);
   assert.equal(extractWindowsSymlinkFallbackSource("win32", "error[E0425]: cannot find value"), undefined);
+});
+
+test("android packaging replaces unsupported JAVA_HOME (e.g. JDK 27) with a Gradle-compatible JDK and fails fast if none exist", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "yean-jdk-test-"));
+  const javaExe = process.platform === "win32" ? "java.exe" : "java";
+  const makeJdk = (name: string, version: string, homebrewLayout = false) => {
+    const base = path.join(root, name);
+    const home = homebrewLayout ? path.join(base, "libexec", "openjdk.jdk", "Contents", "Home") : base;
+    fs.mkdirSync(path.join(home, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(home, "bin", javaExe), "");
+    fs.writeFileSync(path.join(home, "release"), `JAVA_VERSION="${version}"\n`);
+    return { base, home };
+  };
+  try {
+    const jdk8 = makeJdk("jdk8", "1.8.0_514");
+    const jdk11 = makeJdk("jdk11", "11.0.33.1", true);
+    const jdk17 = makeJdk("jdk17", "17.0.14");
+    const jdk21 = makeJdk("jdk21", "21.0.13.1", true);
+    const jdk27 = makeJdk("jdk27", "27.0.1.1", true);
+
+    // Unsupported Homebrew JDK 27 falls back to preferred LTS JDK 21 over JDK 17/11/8.
+    const fallback = resolveGradleJavaHome(
+      { JAVA_HOME: jdk27.base },
+      [jdk8.base, jdk11.base, jdk17.base, jdk21.base],
+    );
+    assert.deepEqual(fallback, {
+      javaHome: jdk21.home,
+      major: 21,
+      overridden: true,
+      previousJavaHome: jdk27.base,
+      previousMajor: 27,
+    });
+
+    // Compatible JAVA_HOME stays untouched.
+    const kept = resolveGradleJavaHome({ JAVA_HOME: jdk17.base }, [jdk21.base]);
+    assert.deepEqual(kept, { javaHome: jdk17.base, major: 17, overridden: false });
+
+    // No compatible fallback throws an actionable error before launching Gradle.
+    assert.throws(
+      () => resolveGradleJavaHome({ JAVA_HOME: jdk27.base }, [jdk8.base, jdk11.base]),
+      /Gradle requires JDK 17-25.*JDK 27/,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -19,7 +19,7 @@ declare module "node:assert/strict" {
 
 declare module "node:fs" {
   const fs: {
-    mkdirSync(path: string): void;
+    mkdirSync(path: string, options?: { recursive?: boolean }): void;
     realpathSync(path: string): string;
     readdirSync(path: string): string[];
     mkdtempSync(prefix: string): string;
