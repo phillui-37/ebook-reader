@@ -1,10 +1,14 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const TAIL_LIMIT = 65_536;
+const GRADLE_MIN_JAVA_MAJOR = 17;
+const GRADLE_MAX_JAVA_MAJOR = 25;
+const PREFERRED_JAVA_MAJORS = [21, 17, 25, 24, 23, 22, 20, 19, 18];
 
 export function parseAndroidBuildArgs(args) {
   const options = new Map();
@@ -56,6 +60,148 @@ export function extractWindowsSymlinkFallbackSource(platform, output, expectedFi
   return sourcePath;
 }
 
+function parseJavaMajorVersion(versionString) {
+  const trimmed = versionString?.trim();
+  if (!trimmed) return undefined;
+  const match = trimmed.match(/^1\.(\d+)|^(\d+)/);
+  if (!match) return undefined;
+  const major = Number.parseInt(match[1] ?? match[2], 10);
+  return Number.isFinite(major) ? major : undefined;
+}
+
+function resolveJavaHomeLayout(dir, platform) {
+  const javaExe = platform === "win32" ? "java.exe" : "java";
+  const homebrewHome = path.join(dir, "libexec", "openjdk.jdk", "Contents", "Home");
+  for (const home of [homebrewHome, dir]) {
+    const javaBin = path.join(home, "bin", javaExe);
+    const releasePath = path.join(home, "release");
+    if (fs.existsSync(javaBin) && fs.existsSync(releasePath)) {
+      return { javaHome: home, javaBin, releasePath };
+    }
+  }
+  const directBin = path.join(dir, "bin", javaExe);
+  if (fs.existsSync(directBin)) {
+    return { javaHome: dir, javaBin: directBin, releasePath: undefined };
+  }
+  return undefined;
+}
+
+function inspectJavaHome(dir, platform) {
+  if (!dir) return undefined;
+  const layout = resolveJavaHomeLayout(dir, platform);
+  if (!layout) return undefined;
+  if (layout.releasePath) {
+    try {
+      const content = fs.readFileSync(layout.releasePath, "utf8");
+      const match = content.match(/^JAVA_VERSION="([^"]+)"/m);
+      const major = parseJavaMajorVersion(match?.[1]);
+      if (major !== undefined) return { javaHome: layout.javaHome, major };
+    } catch {
+      // Fall back to invoking `java -version` below.
+    }
+  }
+  const res = spawnSync(layout.javaBin, ["-version"], { encoding: "utf8" });
+  if (res.status !== 0) return undefined;
+  const combined = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
+  const match = combined.match(/version\s+"([^"]+)"/i);
+  const major = parseJavaMajorVersion(match?.[1]);
+  return major !== undefined ? { javaHome: layout.javaHome, major } : undefined;
+}
+
+function listSubdirs(parent, suffix = "") {
+  if (!parent || !fs.existsSync(parent)) return [];
+  try {
+    return fs.readdirSync(parent, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+      .map((entry) => (suffix ? path.join(parent, entry.name, suffix) : path.join(parent, entry.name)));
+  } catch {
+    return [];
+  }
+}
+
+function discoverJavaHomeCandidates(platform = process.platform) {
+  if (platform === "darwin") {
+    return [
+      "/opt/homebrew/opt/openjdk@21",
+      "/opt/homebrew/opt/openjdk@17",
+      "/usr/local/opt/openjdk@21",
+      "/usr/local/opt/openjdk@17",
+      ...listSubdirs(path.join(os.homedir(), "Library", "Java", "JavaVirtualMachines"), path.join("Contents", "Home")),
+      ...listSubdirs("/Library/Java/JavaVirtualMachines", path.join("Contents", "Home")),
+      "/Applications/Android Studio.app/Contents/jbr/Contents/Home",
+    ];
+  }
+  if (platform === "linux") {
+    return listSubdirs("/usr/lib/jvm");
+  }
+  if (platform === "win32") {
+    const programFiles = process.env.ProgramFiles || "C:\\Program Files";
+    return [
+      path.join(programFiles, "Android", "Android Studio", "jbr"),
+      ...listSubdirs(path.join(programFiles, "Eclipse Adoptium")),
+      ...listSubdirs(path.join(programFiles, "Microsoft")),
+      ...listSubdirs(path.join(programFiles, "Java")),
+    ];
+  }
+  return [];
+}
+
+function isSupportedGradleJava(major) {
+  return major !== undefined && major >= GRADLE_MIN_JAVA_MAJOR && major <= GRADLE_MAX_JAVA_MAJOR;
+}
+
+function probePathJavaMajor(env, platform) {
+  const javaExe = platform === "win32" ? "java.exe" : "java";
+  const res = spawnSync(javaExe, ["-version"], { encoding: "utf8", env });
+  if (res.status !== 0) return undefined;
+  const combined = `${res.stderr ?? ""}\n${res.stdout ?? ""}`;
+  const match = combined.match(/version\s+"([^"]+)"/i);
+  return parseJavaMajorVersion(match?.[1]);
+}
+
+export function resolveGradleJavaHome(env, candidates = discoverJavaHomeCandidates(process.platform), platform = process.platform) {
+  const currentJavaHome = env.JAVA_HOME?.trim() || undefined;
+  const current = currentJavaHome ? inspectJavaHome(currentJavaHome, platform) : undefined;
+  if (current && isSupportedGradleJava(current.major)) {
+    return { javaHome: currentJavaHome, major: current.major, overridden: false };
+  }
+
+  const currentMajor = current?.major ?? (!currentJavaHome ? probePathJavaMajor(env, platform) : undefined);
+  if (!currentJavaHome && isSupportedGradleJava(currentMajor)) {
+    return { javaHome: undefined, major: currentMajor, overridden: false };
+  }
+
+  const valid = [];
+  for (const candidate of candidates) {
+    const info = inspectJavaHome(candidate, platform);
+    if (info && isSupportedGradleJava(info.major)) {
+      valid.push(info);
+    }
+  }
+  valid.sort((a, b) => {
+    const rankA = PREFERRED_JAVA_MAJORS.indexOf(a.major);
+    const rankB = PREFERRED_JAVA_MAJORS.indexOf(b.major);
+    return (rankA === -1 ? 999 : rankA) - (rankB === -1 ? 999 : rankB);
+  });
+
+  if (valid.length > 0) {
+    return {
+      javaHome: valid[0].javaHome,
+      major: valid[0].major,
+      overridden: true,
+      previousJavaHome: currentJavaHome,
+      previousMajor: currentMajor,
+    };
+  }
+
+  if (currentMajor !== undefined) {
+    throw new Error(
+      `Gradle requires JDK ${GRADLE_MIN_JAVA_MAJOR}-${GRADLE_MAX_JAVA_MAJOR}, but ${currentJavaHome ? `JAVA_HOME (${currentJavaHome})` : "java on PATH"} is JDK ${currentMajor}. Install JDK 21 or set JAVA_HOME to a compatible JDK.`,
+    );
+  }
+  return { javaHome: currentJavaHome, major: undefined, overridden: false };
+}
+
 function pipeWithTail(stream, dest, onChunk) {
   stream.setEncoding("utf8");
   stream.on("data", (text) => {
@@ -91,6 +237,20 @@ async function buildAndroidApk({ abi, mode }) {
     if (versions.length) env.NDK_HOME = path.join(ndkRoot, versions.at(-1));
   }
   if (!env.NDK_HOME) throw new Error("Install the Android NDK or set NDK_HOME");
+
+  const javaSelection = resolveGradleJavaHome(env);
+  if (javaSelection.overridden && javaSelection.javaHome) {
+    const prevDesc = javaSelection.previousJavaHome
+      ? `${javaSelection.previousJavaHome}${javaSelection.previousMajor ? ` (JDK ${javaSelection.previousMajor})` : ""}`
+      : `PATH${javaSelection.previousMajor ? ` (JDK ${javaSelection.previousMajor})` : ""}`;
+    console.log(
+      `Active Java ${prevDesc} is incompatible with Gradle (requires JDK ${GRADLE_MIN_JAVA_MAJOR}-${GRADLE_MAX_JAVA_MAJOR}); using JDK ${javaSelection.major} at ${javaSelection.javaHome}`,
+    );
+    env.JAVA_HOME = javaSelection.javaHome;
+    const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+    const javaBinDir = path.join(javaSelection.javaHome, "bin");
+    env[pathKey] = env[pathKey] ? `${javaBinDir}${path.delimiter}${env[pathKey]}` : javaBinDir;
+  }
 
   const signingVars = ["ANDROID_KEYSTORE_PATH", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD"];
   if (mode === "debug") {
