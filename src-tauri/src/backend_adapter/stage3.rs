@@ -101,6 +101,7 @@ struct DirectoryEntry {
     cached: bool,
     stale: bool,
     cached_at: Option<String>,
+    #[serde(rename = "localSha256")]
     local_sha256: Option<String>,
 }
 
@@ -110,6 +111,9 @@ pub struct DavDirectoryListing {
     account_id: String,
     href: String,
     entries: Vec<DirectoryEntry>,
+    cached_at: Option<String>,
+    from_cache: bool,
+    collection_generation: i64,
 }
 
 #[tauri::command]
@@ -119,9 +123,20 @@ pub async fn list_webdav_directory(
     let cache = adapter.book_cache.clone();
     run(&adapter, move |store, _| {
         check_online(&store).map_err(ipc_error)?;
-        let dav = client_for_purpose(&store, &account_id, DavAccountPurpose::Books).map_err(ipc_error)?;
+        let (config, purpose, generation) = store
+            .dav_config_with_purpose_and_generation(&account_id)
+            .map_err(ipc_error)?
+            .ok_or_else(|| ipc_error(CoreError::NotFound("WebDAV account".into())))?;
+        if purpose != DavAccountPurpose::Books {
+            return Err(ipc_error(CoreError::PreconditionFailed));
+        }
+        let request_seq = store.next_dav_dir_cache_seq().map_err(ipc_error)?;
+        let dav = WebDavClient::new(config).map_err(ipc_error)?;
+        let remote_entries = dav.list_depth_one(&href).map_err(ipc_error)?;
+        let json = serde_json::to_string(&remote_entries).map_err(|err| err.to_string())?;
+        store.save_dav_directory_cache(&account_id, &href, &json, generation, request_seq).map_err(ipc_error)?;
         let metadata = cache.list_cached_metadata(&store, &account_id).map_err(ipc_error)?;
-        let entries = dav.list_depth_one(&href).map_err(ipc_error)?.into_iter().map(|remote| {
+        let entries = remote_entries.into_iter().map(|remote| {
             let local = metadata.get(remote.href.trim_start_matches('/')).filter(|_| !remote.is_collection);
             DirectoryEntry {
                 cached: local.is_some(),
@@ -133,7 +148,124 @@ pub async fn list_webdav_directory(
                 remote,
             }
         }).collect();
-        Ok(DavDirectoryListing { account_id, href, entries })
+        Ok(DavDirectoryListing { account_id, href, entries, cached_at: None, from_cache: false, collection_generation: generation })
+    }).await
+}
+
+#[tauri::command]
+pub async fn get_cached_webdav_directory(
+    account_id: String, href: String, adapter: State<'_, BackendAdapter>,
+) -> Result<Option<DavDirectoryListing>, String> {
+    let cache = adapter.book_cache.clone();
+    run(&adapter, move |store, _| {
+        let Some((json, cached_at, generation)) = store.get_dav_directory_cache(&account_id, &href).map_err(ipc_error)? else {
+            return Ok(None);
+        };
+        let remote: Vec<DavEntry> = serde_json::from_str(&json).map_err(|err| err.to_string())?;
+        let metadata = cache.list_cached_metadata(&store, &account_id).map_err(ipc_error)?;
+        let entries = remote.into_iter().map(|remote| {
+            let local = metadata.get(remote.href.trim_start_matches('/')).filter(|_| !remote.is_collection);
+            DirectoryEntry {
+                cached: local.is_some(), stale: local.is_some_and(|entry| entry.stale
+                    || remote.etag.as_ref().is_some_and(|etag| entry.etag.as_ref() != Some(etag))
+                    || remote.content_length.is_some_and(|size| size != entry.size)),
+                cached_at: local.map(|entry| entry.cached_at.clone()),
+                local_sha256: local.map(|entry| entry.sha256.clone()),
+                remote,
+            }
+        }).collect();
+        Ok(Some(DavDirectoryListing { account_id, href, entries, cached_at: Some(cached_at), from_cache: true, collection_generation: generation }))
+    }).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DavBatchImportEntry {
+    href: String,
+    display_name: String,
+    content_length: Option<u64>,
+    #[serde(default)]
+    etag: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DavBatchImportResponse {
+    scanned_count: usize,
+    imported_count: usize,
+    skipped_count: usize,
+    failed: Vec<serde_json::Value>,
+    works: Vec<WorkSummary>,
+}
+
+#[tauri::command]
+pub async fn batch_import_webdav_records(
+    account_id: String,
+    dir_href: Option<String>,
+    entries: Option<Vec<DavBatchImportEntry>>,
+    expected_generation: Option<i64>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<DavBatchImportResponse, String> {
+    let cache = adapter.book_cache.clone();
+    run(&adapter, move |mut store, _| {
+        let (config, purpose, generation) = store
+            .dav_config_with_purpose_and_generation(&account_id)
+            .map_err(ipc_error)?
+            .ok_or_else(|| ipc_error(CoreError::NotFound("WebDAV account".into())))?;
+        if purpose != DavAccountPurpose::Books {
+            return Err(ipc_error(CoreError::PreconditionFailed));
+        }
+        if let Some(expected) = expected_generation {
+            if expected != generation {
+                return Err(ipc_error(CoreError::PreconditionFailed));
+            }
+        }
+        let dav = WebDavClient::new(config).map_err(ipc_error)?;
+        let candidates: Vec<DavBatchImportEntry> = if let Some(entries) = entries {
+            entries
+        } else {
+            let href = dir_href.as_deref().unwrap_or("");
+            check_online(&store).map_err(ipc_error)?;
+            dav.list_depth_one(href).map_err(ipc_error)?
+                .into_iter().filter(|item| !item.is_collection)
+                .map(|item| DavBatchImportEntry {
+                    href: item.href,
+                    display_name: item.display_name,
+                    content_length: item.content_length,
+                    etag: item.etag,
+                }).collect()
+        };
+        let scanned_count = candidates.len();
+        let cached = cache.list_cached_metadata(&store, &account_id).map_err(ipc_error)?;
+        let mut imported_count = 0;
+        let mut skipped_count = 0;
+        let mut failed = Vec::new();
+        for entry in candidates {
+            let normalized = entry.href.trim_start_matches('/');
+            let already_imported = store.dav_href_is_imported(&account_id, normalized).unwrap_or(false);
+            let local = (!already_imported).then(|| cached.get(normalized).filter(|item| {
+                !item.stale
+                    && entry.content_length.is_none_or(|len| len == item.size)
+                    && entry.etag.as_deref().is_none_or(|etag| item.etag.as_deref() == Some(etag))
+                    && reader_core::local::sha256_file(&item.path)
+                        .is_ok_and(|(hash, size)| hash == item.sha256 && size == item.size)
+            })).flatten();
+            let cached_binding = local.map(|item| (item.path.to_string_lossy().into_owned(), item.sha256.clone()));
+            match store.import_dav_metadata_record(
+                &account_id,
+                &entry.href,
+                &entry.display_name,
+                entry.content_length,
+                cached_binding.as_ref().map(|(path, hash)| (path.as_str(), hash.as_str())),
+                Some(generation),
+                entry.etag.as_deref(),
+            ) {
+                Ok(true) => imported_count += 1,
+                Ok(false) => skipped_count += 1,
+                Err(error) => failed.push(serde_json::json!({ "href": entry.href, "error": ipc_error(error) })),
+            }
+        }
+        Ok(DavBatchImportResponse { scanned_count, imported_count, skipped_count, failed, works: store.list_works().map_err(ipc_error)? })
     }).await
 }
 
@@ -161,6 +293,60 @@ pub struct CacheWebDavBookResponse {
     mismatch_reason: Option<String>,
     candidate_hash: Option<String>,
     source_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_source_id: Option<String>,
+}
+
+fn resolve_transfer_guards<'a>(
+    bypass_transfer_validators: bool,
+    expected_size: Option<u64>,
+    listing_etag: Option<&'a str>,
+    from_cached_listing: bool,
+    source_record: Option<&'a reader_core::SourceRecord>,
+    account_id: &str,
+    href: &str,
+) -> (Option<&'a str>, Option<u64>, Option<(u64, Option<&'a str>)>) {
+    let strong_listing_etag = listing_etag.filter(|etag| reader_core::webdav::is_strong_etag(etag));
+    let listing_hint = expected_size.and_then(|size| {
+        if let Some(etag) = strong_listing_etag {
+            Some((size, Some(etag)))
+        } else if from_cached_listing || listing_etag.is_some() {
+            None
+        } else {
+            Some((size, None))
+        }
+    });
+    if !bypass_transfer_validators {
+        // For ordinary downloads from a cached directory snapshot, drop the stale size when no
+        // strong ETag pins the version. For live listings with a weak/malformed ETag, keep
+        // `expected_size` as a mismatch check while leaving `completeness_hint = None` so an
+        // unframed GET still requires independent completeness evidence (Content-Length or SHA-256).
+        let transfer_size = if from_cached_listing && strong_listing_etag.is_none() {
+            None
+        } else {
+            expected_size
+        };
+        return (strong_listing_etag, transfer_size, listing_hint);
+    }
+    let hint = if expected_size.is_some() {
+        listing_hint
+    } else {
+        let normalized_href = href.trim_start_matches('/');
+        source_record.and_then(|source| {
+            if source.dav_account_id.as_deref() != Some(account_id)
+                || source.dav_href.as_deref().map(|value| value.trim_start_matches('/')) != Some(normalized_href)
+            {
+                return None;
+            }
+            let size = source.file_size?;
+            let etag = source
+                .dav_etag
+                .as_deref()
+                .filter(|etag| reader_core::webdav::is_strong_etag(etag))?;
+            Some((size, Some(etag)))
+        })
+    };
+    (None, None, hint)
 }
 
 #[tauri::command]
@@ -168,8 +354,9 @@ pub struct CacheWebDavBookResponse {
 pub async fn cache_webdav_book(
     account_id: String, href: String, request_id: String, source_id: Option<String>,
     expected_etag: Option<String>, expected_size: Option<u64>, expected_sha256: Option<String>,
-    force_refresh: Option<bool>, confirm_changed: Option<bool>, expected_candidate_hash: Option<String>,
-    expected_source_revision: Option<String>, app: AppHandle, adapter: State<'_, BackendAdapter>,
+    force_refresh: Option<bool>, from_cached_listing: Option<bool>, confirm_changed: Option<bool>,
+    expected_candidate_hash: Option<String>, expected_source_revision: Option<String>,
+    app: AppHandle, adapter: State<'_, BackendAdapter>,
 ) -> Result<CacheWebDavBookResponse, String> {
     let progress = |state, received_bytes, total_bytes| {
         let _ = app.emit("book-cache-progress", CacheProgress {
@@ -190,13 +377,29 @@ pub async fn cache_webdav_book(
             });
         };
         let confirming = source_id.is_some() && confirm_changed.unwrap_or(false);
-        let listing_etag = expected_etag.as_deref().filter(|etag| reader_core::webdav::is_strong_etag(etag));
-        // Reinspect the latest candidate on confirmation, even if the listing is now outdated.
-        let cached = cache.ensure_cached(
+        let source_record = source_id.as_deref().map(|id| store.get_source(id)).transpose().map_err(ipc_error)?.flatten();
+        let source_is_placeholder = source_record.as_ref().is_some_and(|source| source.metadata_placeholder);
+        let strong_listing_etag = expected_etag.as_deref().filter(|etag| reader_core::webdav::is_strong_etag(etag));
+        // Reinspect the latest candidate on confirmation or placeholder recovery, even if an older cache exists.
+        // For placeholder recovery, fetch the current remote candidate without failing transfer on stale listing validators
+        // and verify both stored placeholder validators (dav_etag / file_size) and caller listing validators in recover_source
+        // so remote replacements return confirmationRequired + contentChanged instead of a dead-end precondition error.
+        let bypass_transfer_validators = confirming || source_is_placeholder;
+        let (transfer_etag, transfer_size, completeness_hint) = resolve_transfer_guards(
+            bypass_transfer_validators,
+            expected_size,
+            expected_etag.as_deref(),
+            from_cached_listing.unwrap_or(false),
+            source_record.as_ref(),
+            &worker_account,
+            &worker_href,
+        );
+        let cached = cache.ensure_cached_with_size_hint(
             &store, &dav, &worker_account, &worker_href,
-            if confirming { None } else { listing_etag },
-            expected_sha256.as_deref(), if confirming { None } else { expected_size },
-            confirming || force_refresh.unwrap_or(false),
+            transfer_etag,
+            expected_sha256.as_deref(), transfer_size,
+            completeness_hint,
+            confirming || source_is_placeholder || force_refresh.unwrap_or(false),
             |received, total| emit("downloading", received, total.or(expected_size)),
         ).map_err(ipc_error)?;
         emit("verifying", cached.entry.size, Some(cached.entry.size));
@@ -213,21 +416,26 @@ pub async fn cache_webdav_book(
             inspection.file_name = name;
         }
         let candidates = find_candidates(&inspection, &store).map_err(ipc_error)?;
-        let (content_changed, preview, works) = if let Some(id) = source_id {
+        let (content_changed, preview, works, resolved_source_id) = if let Some(id) = source_id {
             let recovery = recover_source(
                 &mut store, &id, &inspection, Some((&worker_account, &cached.entry.href)),
                 RecoveryConfirmation {
                     confirmed: confirm_changed.unwrap_or(false),
                     candidate_hash: expected_candidate_hash.as_deref(),
                     source_revision: expected_source_revision.as_deref(),
+                    verified_fresh: !cached.entry.stale,
+                    cached_etag: cached.entry.etag.as_deref(),
+                    cached_size: Some(cached.entry.size),
+                    expected_etag: strong_listing_etag,
+                    expected_size,
                 },
             )?;
             let works = if recovery.preview.is_none() {
                 Some(store.list_works().map_err(ipc_error)?)
             } else { None };
-            (recovery.mismatch, recovery.preview, works)
+            (recovery.mismatch, recovery.preview, works, Some(recovery.resolved_source_id))
         } else {
-            (false, None, None)
+            (false, None, None, None)
         };
         let confirmation_required = preview.is_some();
         let (mismatch_reason, source_revision) = preview.unzip();
@@ -235,6 +443,7 @@ pub async fn cache_webdav_book(
             candidate_hash: confirmation_required.then(|| inspection.file_hash.clone()),
             cached, inspected: LocalInspectionResponse { inspection, candidates }, works, content_changed,
             confirmation_required, mismatch_reason, source_revision,
+            resolved_source_id: if confirmation_required { None } else { resolved_source_id },
         })
     }).await;
     match &result {
@@ -356,4 +565,108 @@ pub async fn resolve_sync_conflict(
             refreshed,
         })
     }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_transfer_guards;
+    use reader_core::{ReadingDirection, SourceRecord};
+
+    fn sample_placeholder(account_id: &str, href: &str, size: Option<u64>, etag: Option<&str>) -> SourceRecord {
+        SourceRecord {
+            source_id: "src-1".into(),
+            edition_id: "ed-1".into(),
+            work_id: "w-1".into(),
+            provider_id: "local-txt".into(),
+            identity_key: format!("webdav:{account_id}:{href}"),
+            title: "Book".into(),
+            author: String::new(),
+            url: String::new(),
+            language: None,
+            file_hash: None,
+            file_size: size,
+            edition_label: None,
+            detected_direction: None,
+            direction_pref: ReadingDirection::Auto,
+            dav_account_id: Some(account_id.into()),
+            dav_href: Some(href.into()),
+            dav_etag: etag.map(str::to_owned),
+            dav_aliases: Vec::new(),
+            content_missing: true,
+            metadata_placeholder: true,
+            position: None,
+        }
+    }
+
+    #[test]
+    fn transfer_guards_protect_cached_snapshots_ordinary_downloads_and_cross_account_recovery() {
+        let placeholder = sample_placeholder("acct-a", "novels/book.txt", Some(4096), Some("\"v1\""));
+        // Ordinary download (no sourceId) from cached snapshot drops expected_size when strong ETag is absent.
+        assert_eq!(
+            resolve_transfer_guards(false, Some(4096), None, true, None, "acct-a", "novels/book.txt"),
+            (None, None, None),
+        );
+        assert_eq!(
+            resolve_transfer_guards(false, Some(4096), Some("\"v1\""), true, None, "acct-a", "novels/book.txt"),
+            (Some("\"v1\""), Some(4096), Some((4096, Some("\"v1\"")))),
+        );
+        // Ordinary download from live listing:
+        // - ETag-less server carries both expected_size and an ETag-less completeness hint.
+        // - Weak/malformed listing ETag keeps expected_size for mismatch checks but drops the
+        //   unframed completeness hint so a truncated unframed GET cannot be cached as complete.
+        assert_eq!(
+            resolve_transfer_guards(false, Some(8192), None, false, None, "acct-a", "novels/book.txt"),
+            (None, Some(8192), Some((8192, None))),
+        );
+        assert_eq!(
+            resolve_transfer_guards(false, Some(4096), Some("W/\"v1\""), false, None, "acct-a", "novels/book.txt"),
+            (None, Some(4096), None),
+        );
+        assert_eq!(
+            resolve_transfer_guards(false, Some(4096), Some(" "), false, None, "acct-a", "novels/book.txt"),
+            (None, Some(4096), None),
+        );
+        assert_eq!(
+            resolve_transfer_guards(false, Some(4096), Some("\"v1\""), false, None, "acct-a", "novels/book.txt"),
+            (Some("\"v1\""), Some(4096), Some((4096, Some("\"v1\"")))),
+        );
+        // Placeholder live listing size carries its strong ETag when present so an unframed
+        // truncated replacement with a different ETag cannot pass completeness validation.
+        assert_eq!(
+            resolve_transfer_guards(true, Some(4096), Some("\"v1\""), false, Some(&placeholder), "acct-a", "novels/book.txt"),
+            (None, None, Some((4096, Some("\"v1\"")))),
+        );
+        // Live listing with a weak ETag drops the unframed size hint rather than trusting it across versions.
+        assert_eq!(
+            resolve_transfer_guards(true, Some(4096), Some("W/\"v1\""), false, Some(&placeholder), "acct-a", "novels/book.txt"),
+            (None, None, None),
+        );
+        // Live listing from an ETag-less server passes None (accepted only if GET also carries no ETag).
+        assert_eq!(
+            resolve_transfer_guards(true, Some(8192), None, false, Some(&placeholder), "acct-a", "novels/book.txt"),
+            (None, None, Some((8192, None))),
+        );
+        // Placeholder cached directory snapshot size requires a strong ETag.
+        assert_eq!(
+            resolve_transfer_guards(true, Some(4096), None, true, Some(&placeholder), "acct-a", "novels/book.txt"),
+            (None, None, None),
+        );
+        assert_eq!(
+            resolve_transfer_guards(true, Some(4096), Some("\"v1\""), true, Some(&placeholder), "acct-a", "novels/book.txt"),
+            (None, None, Some((4096, Some("\"v1\"")))),
+        );
+        // Bookshelf/recovery fallback requires matching account AND normalized href plus strong ETag.
+        assert_eq!(
+            resolve_transfer_guards(true, None, None, false, Some(&placeholder), "acct-a", "/novels/book.txt"),
+            (None, None, Some((4096, Some("\"v1\"")))),
+        );
+        assert_eq!(
+            resolve_transfer_guards(true, None, None, false, Some(&placeholder), "acct-b", "novels/book.txt"),
+            (None, None, None),
+        );
+        assert_eq!(
+            resolve_transfer_guards(true, None, None, false, Some(&placeholder), "acct-a", "novels/other.txt"),
+            (None, None, None),
+        );
+    }
 }

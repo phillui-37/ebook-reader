@@ -29,11 +29,11 @@ import {
   type WorkStatus,
   type WorkSummary,
 } from "../ipc";
-import type { UpsertSourceInput } from "../types";
+import type { RecoveryPreview, UpsertSourceInput } from "../types";
 import { createExternalCheckpoint, createLifecycleSaveCoordinator, dispatchBackNavigation } from "../stage5-lifecycle";
 import { formatPositionSummary, normalizeStage1Platform } from "../presets";
 import { createNavigationGuard, kindleAsinFromUrl, observationMessage, persistablePosition, retainedPosition } from "../stage4-helpers";
-import { applyBookCacheProgress, DEFAULT_NEXTCLOUD_URL, parseIpcErrorCode } from "../stage3-helpers";
+import { applyBookCacheProgress, DEFAULT_NEXTCLOUD_URL, OFFLINE_BOOK_NOTICE, parseIpcErrorCode } from "../stage3-helpers";
 
 type LocalLifecycle = {
   dismissTools: () => boolean;
@@ -69,7 +69,7 @@ export type ActiveDialog =
   | { kind: "external-tools" }
   | { kind: "relation"; probe: ProbeResult | null }
   | { kind: "local-import"; response: LocalInspectionResponse; davBinding?: DavBinding }
-  | { kind: "missing-content"; sourceId: string }
+  | { kind: "missing-content"; sourceId: string; initialPreview?: RecoveryPreview & { input: Omit<CacheWebDavBookInput, "requestId"> } }
   | { kind: "update" };
 
 export interface AppStoreState {
@@ -245,6 +245,7 @@ export function createAppStore(): AppStoreValue {
   let syncRequest = 0;
   let accountsRequest = 0;
   let updateRequest = 0;
+  let localOpenRequest = 0;
   let downloadActive = false;
 
   function applySyncState(targetId: string, summary: SyncStateSummary, works?: WorkSummary[]) {
@@ -432,8 +433,9 @@ export function createAppStore(): AppStoreValue {
 
     async openBoundBook(sourceId, response) {
       if (!response.works) throw new Error("找不到更新後的書架。");
+      const effectiveSourceId = response.resolvedSourceId ?? sourceId;
       const source = response.works.flatMap((work) => work.editions.flatMap((edition) => edition.sources))
-        .find((entry) => entry.sourceId === sourceId);
+        .find((entry) => entry.sourceId === effectiveSourceId);
       if (!source) throw new Error("找不到已連結的來源。");
       actions.updateWorks(response.works);
       await actions.openLocalReaderForSource(source, undefined, response.contentChanged);
@@ -577,6 +579,7 @@ export function createAppStore(): AppStoreValue {
           return;
         }
       }
+      localOpenRequest++;
       if (state.screen === "external-reader" && target !== "external-reader") invalidateNavigation();
       if (state.activeSession && target !== "external-reader" && target !== "sources") {
         try {
@@ -602,9 +605,43 @@ export function createAppStore(): AppStoreValue {
     },
 
     async openLocalReaderForSource(source, result, contentChanged = false) {
+      const openReq = ++localOpenRequest;
       if (source.contentMissing) {
+        const boundAccount = source.metadataPlaceholder && source.davAccountId && source.davHref
+          ? state.bookAccounts.find((item) => item.accountId === source.davAccountId)
+          : undefined;
+        let initialPreview: (RecoveryPreview & { input: Omit<CacheWebDavBookInput, "requestId"> }) | undefined;
+        if (boundAccount && source.davHref && !downloadActive) {
+          const requestInput: Omit<CacheWebDavBookInput, "requestId"> = {
+            accountId: boundAccount.accountId,
+            href: source.davHref,
+            sourceId: source.sourceId,
+            forceRefresh: true,
+          };
+          try {
+            const response = await actions.cacheBook(requestInput);
+            if (response.works) actions.updateWorks(response.works);
+            if (openReq !== localOpenRequest) return;
+            if (!response.confirmationRequired) {
+              if (response.cached.entry.stale) actions.setNotice(OFFLINE_BOOK_NOTICE);
+              await actions.openBoundBook(source.sourceId, response);
+              return;
+            }
+            initialPreview = {
+              confirmationRequired: response.confirmationRequired,
+              mismatchReason: response.mismatchReason,
+              candidateHash: response.candidateHash,
+              sourceRevision: response.sourceRevision,
+              input: requestInput,
+            };
+          } catch (error) {
+            if (openReq !== localOpenRequest) return;
+            actions.setNotice(String(error));
+          }
+        }
+        if (openReq !== localOpenRequest) return;
         setState((draft) => {
-          draft.dialog = { kind: "missing-content", sourceId: source.sourceId };
+          draft.dialog = { kind: "missing-content", sourceId: source.sourceId, initialPreview };
         });
         return;
       }
@@ -632,6 +669,7 @@ export function createAppStore(): AppStoreValue {
         await actions.openLocalReaderForSource(source);
         return;
       }
+      localOpenRequest++;
       const targetUrl = source.position?.url || source.url;
       await openSession({
         providerId: source.providerId, sourceId: source.sourceId, workId: work.workId,

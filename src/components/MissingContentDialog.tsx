@@ -28,17 +28,20 @@ export function MissingContentDialog() {
   onCleanup(() => davRecovery.dispose());
   let picker: HTMLInputElement | undefined;
 
-  createEffect(sourceId, () => {
+  const dialogState = createMemo(() => state.dialog.kind === "missing-content" ? state.dialog : null);
+
+  createEffect(dialogState, (dialog) => {
     davRecovery.begin();
-    setPreview(null);
+    const initial = dialog?.initialPreview ?? null;
+    setAccountId(initial?.input.accountId ?? "");
+    setPreview(initial);
     setError("");
     setDavAttempt(false);
-    setAccountId("");
   });
 
-  createEffect(selectedAccountId, () => {
+  createEffect(selectedAccountId, (activeAccountId) => {
     davRecovery.begin();
-    setPreview((current) => current && "input" in current ? null : current);
+    setPreview((current) => current && "input" in current && current.input.accountId !== activeAccountId ? null : current);
     setError("");
     setDavAttempt(false);
   });
