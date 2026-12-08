@@ -1,4 +1,11 @@
 import { spreadLabel } from "../stage4-helpers";
+import {
+  DEFAULT_SYNC_HREF,
+  MANUAL_CHECKS_FILENAME,
+  MANUAL_CHECKS_SUBDIR,
+  manualChecksWebdavHref,
+  parseIpcErrorCode,
+} from "../stage3-helpers";
 import { createEffect, createMemo, createSignal, For, Show, useContext } from "solid-js";
 import type { CheckStatus, Stage1Capability } from "../ipc";
 import {
@@ -104,7 +111,29 @@ function DetailCheckRow(props: {
 
 export function Stage1ChecksScreen() {
   const [state, actions] = useContext(AppStoreContext);
+  const [syncBusy, setSyncBusy] = createSignal(false);
+  const [syncError, setSyncError] = createSignal("");
+  const [syncStatus, setSyncStatus] = createSignal("");
   const currentPlatform = createMemo(() => normalizeStage1Platform(state.boot.platform));
+  const activeSyncAccount = createMemo(() =>
+    state.syncAccounts.find((item) => item.accountId === state.syncAccountId),
+  );
+  const remoteTargetPath = createMemo(() => {
+    if (state.syncBackend === "directory") {
+      const base = state.syncDirectory.trim() || "資料目錄/sync-test-dir";
+      return `${base.replace(/\/+$/u, "")}/${MANUAL_CHECKS_SUBDIR}/${MANUAL_CHECKS_FILENAME}`;
+    }
+    const account = activeSyncAccount();
+    if (!account) return "";
+    try {
+      return manualChecksWebdavHref(account.syncHref || DEFAULT_SYNC_HREF);
+    } catch {
+      return "";
+    }
+  });
+  const canSyncChecks = createMemo(() =>
+    state.syncBackend === "directory" || Boolean(activeSyncAccount() && remoteTargetPath()),
+  );
 
   const matrixRows = STAGE1_PLATFORMS.flatMap((platform) =>
     STAGE1_PROVIDERS.map((provider) => ({ platform, provider })),
@@ -112,6 +141,30 @@ export function Stage1ChecksScreen() {
   const detailRows = STAGE1_PROVIDERS.flatMap((provider) =>
     STAGE1_CAPABILITIES.map((capability) => ({ provider, capability })),
   );
+
+  async function handleSyncChecks() {
+    setSyncBusy(true);
+    setSyncError("");
+    setSyncStatus("");
+    try {
+      const outcome = await actions.syncManualChecks();
+      const summary = outcome.uploaded
+        ? "已合併並上傳驗收記錄。"
+        : outcome.revision
+          ? "遠端驗收記錄已是最新，已更新本機資料。"
+          : "目前尚無本機或遠端驗收記錄。";
+      setSyncStatus(summary);
+      actions.setNotice(`✓ ${summary}`);
+    } catch (err) {
+      setSyncError(
+        parseIpcErrorCode(err) === "OFFLINE"
+          ? "目前為離線模式。請於「同步」頁關閉離線模式後再試。"
+          : String(err),
+      );
+    } finally {
+      setSyncBusy(false);
+    }
+  }
 
   async function handleCopyMarkdown() {
     const md = buildStage1MarkdownReport(state.boot);
@@ -163,6 +216,55 @@ export function Stage1ChecksScreen() {
       </div>
 
       <div class="stack">
+        <section class="panel" aria-label="驗收記錄 WebDAV 同步">
+          <div class="heading">
+            <h2>驗收記錄同步（Dev Stage）</h2>
+            <div class="row-actions">
+              <button
+                type="button"
+                class="btn primary"
+                id="btn-sync-manual-checks"
+                disabled={syncBusy() || !canSyncChecks()}
+                onClick={() => void handleSyncChecks()}
+              >
+                {syncBusy() ? "同步中…" : "同步驗收記錄"}
+              </button>
+              <Show when={!canSyncChecks()}>
+                <button
+                  type="button"
+                  class="btn quiet"
+                  onClick={() => void actions.switchScreen("sync")}
+                >
+                  前往同步設定
+                </button>
+              </Show>
+            </div>
+          </div>
+          <Show
+            when={canSyncChecks()}
+            fallback={
+              <p class="meta">
+                尚未設定 WebDAV 同步帳戶。請先於「同步」頁完成設定，即可將各裝置的驗收結果合併至獨立子目錄（不影響進度檔）。
+              </p>
+            }
+          >
+            <p class="meta">
+              目標（{state.syncBackend === "webdav" ? `WebDAV · ${activeSyncAccount()?.name}` : "本機資料夾"}）：
+              <code>{remoteTargetPath()}</code>（獨立子目錄，不影響 <code>progress-v1.json</code>）
+            </p>
+          </Show>
+          <Show when={state.manualChecksLastSync}>
+            {(last) => (
+              <p class="meta">
+                上次同步：{new Date(last().syncedAt).toLocaleString()} ·{" "}
+                {last().uploaded ? "已上傳合併結果" : last().revision ? "與遠端一致" : "無記錄"}
+              </p>
+            )}
+          </Show>
+          <Show when={syncStatus()}><p role="status">{syncStatus()}</p></Show>
+          <Show when={syncError()}><p class="alert" role="alert">{syncError()}</p></Show>
+        </section>
+
         <div class="legend">
           <span>圖例：</span>
           <span class="st-pass">✓ 通過 (pass)</span>

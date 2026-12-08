@@ -7,8 +7,11 @@ import { createMockStage3 } from "../mock-stage3.ts";
 import { mockSetRemotePosition } from "../mock.ts";
 import {
   applyBookCacheProgress, applyDavCacheResult, buildNextcloudDavUrl, DEFAULT_NEXTCLOUD_URL, DEFAULT_SYNC_HREF,
-  confirmRecovery, createOperationScope, davReadOptions, formatSyncConflict, parseIpcErrorCode, validateCustomDavUrl,
+  confirmRecovery, createOperationScope, davReadOptions, formatSyncConflict, manualChecksWebdavHref,
+  parseIpcErrorCode, validateCustomDavUrl,
 } from "../stage3-helpers.ts";
+import { resolveDevChecksEnabled } from "../devChecks.ts";
+import { checkDevChecksBundle, DEV_CHECKS_BUNDLE_MARKERS } from "../../scripts/check-dev-checks-gate.mjs";
 import type { BookCacheProgress, SaveDavAccountInput, SourcePosition, WorkSummary } from "../types.ts";
 
 const CONFIG: SaveDavAccountInput = {
@@ -440,4 +443,56 @@ test("WebDavScreen, SyncScreen, and MissingContentDialog keep book store and syn
 
   assert.match(missingDialog, /state\.bookAccounts/);
   assert.doesNotMatch(missingDialog, /syncAccountId|syncAccounts/);
+});
+
+test("dev-checks build flag defaults to dev/debug only and supports explicit SHUYU_DEV_CHECKS override", () => {
+  assert.equal(resolveDevChecksEnabled("serve", {}), true);
+  assert.equal(resolveDevChecksEnabled("build", {}), false);
+  assert.equal(resolveDevChecksEnabled("build", { TAURI_ENV_DEBUG: "true" }), true);
+  assert.equal(resolveDevChecksEnabled("build", { TAURI_ENV_DEBUG: "false" }), false);
+  assert.equal(resolveDevChecksEnabled("build", { SHUYU_DEV_CHECKS: "1" }), true);
+  assert.equal(resolveDevChecksEnabled("serve", { SHUYU_DEV_CHECKS: "0" }), false);
+  assert.equal(resolveDevChecksEnabled("build", { TAURI_ENV_DEBUG: "true", SHUYU_DEV_CHECKS: "false" }), false);
+
+  const devBundle = DEV_CHECKS_BUNDLE_MARKERS.join(" ");
+  assert.deepEqual(checkDevChecksBundle(devBundle, true), []);
+  assert.equal(checkDevChecksBundle("clean release bundle", false).length, 0);
+  assert.match(checkDevChecksBundle(devBundle, false)[0] ?? "", /leaked/i);
+  assert.match(checkDevChecksBundle("Stage 1 驗收矩陣 only", true)[0] ?? "", /missing/i);
+});
+
+test("manual checks sync resolves into a dedicated dev-checks subdir, enforces sync purpose/offline, and merges results", async () => {
+  assert.equal(manualChecksWebdavHref("/.shuyu/progress-v1.json"), ".shuyu/dev-checks/manual-checks-v1.json");
+  assert.equal(manualChecksWebdavHref("progress-v1.json"), "dev-checks/manual-checks-v1.json");
+  assert.throws(() => manualChecksWebdavHref("/folder/"), /\[invalidDavPath\]/u);
+
+  const syncAccountId = "manual-checks-sync";
+  const bookAccountId = "manual-checks-books";
+  await ipc.saveWebdavConfig({ ...CONFIG, accountId: syncAccountId, purpose: "sync", syncHref: "/.shuyu/progress-v1.json" });
+  await ipc.saveWebdavConfig({ ...CONFIG, accountId: bookAccountId, purpose: "books" });
+
+  await ipc.saveStage1Check("macos", "bilinovel", "login", "pass", "Synced check");
+  await ipc.setProviderSpreadAcceptance("kindle-jp", "macos", "paired", true);
+
+  await assert.rejects(
+    ipc.syncManualChecks({ backend: "webdav", accountId: bookAccountId }),
+    /\[preconditionFailed\]/u,
+  );
+
+  await ipc.setSyncOffline(true);
+  await assert.rejects(
+    ipc.syncManualChecks({ backend: "webdav", accountId: syncAccountId }),
+    /\[offline\]/u,
+  );
+  await ipc.setSyncOffline(false);
+
+  const first = await ipc.syncManualChecks({ backend: "webdav", accountId: syncAccountId });
+  assert.equal(first.remotePath, ".shuyu/dev-checks/manual-checks-v1.json");
+  assert.equal(first.uploaded, true);
+  assert.ok(first.stage1Checks.some((r) => r.platform === "macos" && r.providerId === "bilinovel" && r.status === "pass"));
+  assert.ok(first.spreadAcceptances.some((e) => e.platform === "macos" && e.providerId === "kindle-jp" && e.accepted));
+
+  const second = await ipc.syncManualChecks({ backend: "webdav", accountId: syncAccountId });
+  assert.equal(second.uploaded, false);
+  assert.equal(second.revision, first.revision);
 });

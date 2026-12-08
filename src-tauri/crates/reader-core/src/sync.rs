@@ -10,6 +10,7 @@ use crate::webdav::safe_relative;
 use crate::CoreError;
 
 mod coordinator;
+pub mod manual_checks;
 mod merge;
 mod projection;
 pub mod directory;
@@ -17,6 +18,12 @@ pub mod webdav;
 
 pub use coordinator::{get_sync_state, resolve_sync_conflict, sync_with_adapter};
 pub use directory::DirectorySyncAdapter;
+pub use manual_checks::{
+    manual_checks_webdav_href, merge_manual_checks, sync_manual_checks_with_adapter,
+    DirectoryManualChecksAdapter, ManualChecksSnapshot, ManualChecksSyncAdapter,
+    ManualChecksSyncOutcome, WebDavManualChecksAdapter, MANUAL_CHECKS_FILENAME,
+    MANUAL_CHECKS_SUBDIR,
+};
 pub use merge::merge_snapshots;
 pub use webdav::WebDavSyncAdapter;
 

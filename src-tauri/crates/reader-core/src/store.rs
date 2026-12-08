@@ -581,6 +581,147 @@ impl ReaderStore {
         self.list_stage1_checks()
     }
 
+    pub fn apply_manual_checks(
+        &self,
+        incoming_checks: &[Stage1CheckRecord],
+        incoming_acceptances: &[ProviderSpreadAcceptance],
+    ) -> Result<(Vec<Stage1CheckRecord>, Vec<ProviderSpreadAcceptance>), CoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut current_checks = std::collections::HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT platform, provider_id, capability, status, notes, observed_at
+                 FROM stage1_checks",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (platform, provider_id, cap_str, status_str, notes, observed_at) = row?;
+                let rec = Stage1CheckRecord {
+                    platform,
+                    provider_id,
+                    capability: Stage1Capability::from_str(&cap_str)?,
+                    status: CheckStatus::from_str(&status_str)?,
+                    notes,
+                    observed_at,
+                };
+                current_checks.insert(
+                    (
+                        rec.platform.clone(),
+                        rec.provider_id.clone(),
+                        rec.capability.as_str().to_owned(),
+                    ),
+                    rec,
+                );
+            }
+        }
+        for record in incoming_checks {
+            let key = (
+                record.platform.clone(),
+                record.provider_id.clone(),
+                record.capability.as_str().to_owned(),
+            );
+            let should_write = match current_checks.get(&key) {
+                Some(existing) => crate::sync::manual_checks::is_newer_check(record, existing),
+                None => true,
+            };
+            if should_write {
+                tx.execute(
+                    "INSERT INTO stage1_checks (platform, provider_id, capability, status, notes, observed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(platform, provider_id, capability) DO UPDATE SET
+                         status = excluded.status,
+                         notes = excluded.notes,
+                         observed_at = excluded.observed_at",
+                    params![
+                        record.platform,
+                        record.provider_id,
+                        record.capability.as_str(),
+                        record.status.as_str(),
+                        record.notes,
+                        record.observed_at,
+                    ],
+                )?;
+                current_checks.insert(key, record.clone());
+            }
+        }
+
+        let mut current_acceptances = std::collections::HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT provider_id, platform, mode, accepted, updated_at
+                 FROM provider_spread_acceptances",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (provider_id, platform, mode_str, accepted, updated_at) = row?;
+                let entry = ProviderSpreadAcceptance {
+                    provider_id,
+                    platform,
+                    mode: mode_str.parse()?,
+                    accepted,
+                    updated_at,
+                };
+                current_acceptances.insert(
+                    (
+                        entry.provider_id.clone(),
+                        entry.platform.clone(),
+                        entry.mode.as_str().to_owned(),
+                    ),
+                    entry,
+                );
+            }
+        }
+        for entry in incoming_acceptances {
+            let key = (
+                entry.provider_id.clone(),
+                entry.platform.clone(),
+                entry.mode.as_str().to_owned(),
+            );
+            let should_write = match current_acceptances.get(&key) {
+                Some(existing) => crate::sync::manual_checks::is_newer_acceptance(entry, existing),
+                None => true,
+            };
+            if should_write {
+                tx.execute(
+                    "INSERT INTO provider_spread_acceptances VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(provider_id, platform, mode) DO UPDATE SET
+                     accepted = excluded.accepted, updated_at = excluded.updated_at",
+                    params![
+                        entry.provider_id,
+                        entry.platform,
+                        entry.mode.as_str(),
+                        entry.accepted,
+                        entry.updated_at,
+                    ],
+                )?;
+                current_acceptances.insert(key, entry.clone());
+            }
+        }
+
+        tx.commit()?;
+        Ok((
+            self.list_stage1_checks()?,
+            self.list_provider_spread_acceptances()?,
+        ))
+    }
+
     pub fn get_source(&self, source_id: &str) -> Result<Option<SourceRecord>, CoreError> {
         let row = self
             .conn

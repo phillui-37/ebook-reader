@@ -2,6 +2,20 @@ import type { BookCacheProgress, CachedBookEntry, DavDirectoryEntry, RecoveryCon
 
 export const DEFAULT_NEXTCLOUD_URL = "https://cloud.example.com/";
 export const DEFAULT_SYNC_HREF = "/.shuyu/progress-v1.json";
+export const MANUAL_CHECKS_SUBDIR = "dev-checks";
+export const MANUAL_CHECKS_FILENAME = "manual-checks-v1.json";
+
+export function manualChecksWebdavHref(syncHref: string): string {
+  const trimmed = (syncHref.trim() || DEFAULT_SYNC_HREF).replace(/^\/+/u, "");
+  if (!trimmed || trimmed.endsWith("/") || /[?#\\]/u.test(trimmed)) {
+    throw new Error("[invalidDavPath] 請先設定有效的同步檔案路徑。");
+  }
+  const slash = trimmed.lastIndexOf("/");
+  const parent = slash >= 0 ? trimmed.slice(0, slash).replace(/\/+$/u, "") : "";
+  return parent
+    ? `${parent}/${MANUAL_CHECKS_SUBDIR}/${MANUAL_CHECKS_FILENAME}`
+    : `${MANUAL_CHECKS_SUBDIR}/${MANUAL_CHECKS_FILENAME}`;
+}
 
 export function validateCustomDavUrl(value: string, authenticated = false): URL {
   let url: URL;

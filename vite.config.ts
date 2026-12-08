@@ -1,11 +1,15 @@
 import { defineConfig } from "vite";
 import solidPlugin from "@solidjs/vite-plugin";
+import { resolveDevChecksEnabled } from "./src/devChecks.ts";
 
 const host = process.env.TAURI_DEV_HOST;
 
 // Tauri 2 conventions: fixed dev port 1420, relative asset paths, no screen clearing.
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   plugins: [solidPlugin()],
+  define: {
+    __DEV_CHECKS__: JSON.stringify(resolveDevChecksEnabled(command, process.env)),
+  },
   clearScreen: false,
   base: "./",
   server: {
@@ -24,4 +28,4 @@ export default defineConfig({
     assetsInlineLimit: 0,
     sourcemap: !!process.env.TAURI_ENV_DEBUG,
   },
-});
+}));
