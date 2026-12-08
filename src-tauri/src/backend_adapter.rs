@@ -434,11 +434,12 @@ pub fn update_work_details(
     author: String,
     series_name: String,
     volume_number: String,
+    status: Option<WorkStatus>,
     adapter: State<'_, BackendAdapter>,
 ) -> Result<Vec<WorkSummary>, String> {
     let store = adapter.store.lock().map_err(|e| e.to_string())?;
     store
-        .update_work_details(&work_id, &title, &author, &series_name, &volume_number)
+        .update_work_details(&work_id, &title, &author, &series_name, &volume_number, status)
         .map_err(|e| e.to_string())
 }
 

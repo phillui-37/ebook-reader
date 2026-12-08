@@ -45,6 +45,7 @@ import type {
   Stage1CheckRecord,
   UpdateCheckResult,
   UpsertSourceInput,
+  WorkDetailsInput,
   WorkStatus,
   WorkSummary,
   ReaderSettings,
@@ -56,14 +57,6 @@ export const EXTERNAL_READER_NAVIGATED = "external-reader-navigated";
 export const HEADER_HEIGHT_LOGICAL = 48;
 
 export const isTauri: boolean = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-
-interface WorkDetailsInput {
-  workId: string;
-  title: string;
-  author: string;
-  seriesName: string;
-  volumeNumber: string;
-}
 
 interface CommandMap {
   get_bootstrap_state: { args: undefined; result: BootstrapState };

@@ -96,6 +96,15 @@ export interface WorkSummary {
   coverDataUrl?: string | null;
 }
 
+export interface WorkDetailsInput {
+  workId: string;
+  title: string;
+  author: string;
+  seriesName: string;
+  volumeNumber: string;
+  status?: WorkStatus;
+}
+
 export interface SiteProfileSummary {
   id: string;
   name: string;

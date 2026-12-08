@@ -1165,6 +1165,7 @@ impl ReaderStore {
         author: &str,
         series_name: &str,
         volume_number: &str,
+        status: Option<WorkStatus>,
     ) -> Result<Vec<WorkSummary>, CoreError> {
         let title = title.trim();
         if title.is_empty() {
@@ -1172,12 +1173,14 @@ impl ReaderStore {
         }
         let changed = self.conn.execute(
             "UPDATE works SET title = ?1, author = ?2, series_name = NULLIF(?3, ''),
-             volume_number = NULLIF(?4, ''), updated_at = ?5 WHERE work_id = ?6",
+             volume_number = NULLIF(?4, ''), status = COALESCE(?5, status), updated_at = ?6
+             WHERE work_id = ?7",
             params![
                 title,
                 author.trim(),
                 series_name.trim(),
                 volume_number.trim(),
+                status.map(WorkStatus::as_str),
                 now_utc_iso(),
                 work_id,
             ],
