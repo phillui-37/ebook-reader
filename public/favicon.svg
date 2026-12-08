@@ -1,14 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#172126"/>
+  <rect width="64" height="64" rx="14" fill="#171920"/>
   <!-- Bold optical crescent moon (readable down to 16px) -->
-  <path d="M35.5 7.5 A8.5 8.5 0 1 1 24.8 18.8 A6.6 6.6 0 1 0 35.5 7.5 Z" fill="#efb98b"/>
+  <path d="M35.5 7.5 A8.5 8.5 0 1 1 24.8 18.8 A6.6 6.6 0 1 0 35.5 7.5 Z" fill="#e6c478"/>
   <!-- High-contrast 6-panel accordion orihon (3 peaks, 2 valleys) -->
-  <polygon points="8,30.5 16,26 16,46 8,50.5" fill="#f7ecd4"/>
-  <polygon points="16,26 24,30.5 24,50.5 16,46" fill="#cbb68c"/>
-  <polygon points="24,30.5 32,26 32,46 24,50.5" fill="#f7ecd4"/>
-  <polygon points="32,26 40,30.5 40,50.5 32,46" fill="#c7b286"/>
-  <polygon points="40,30.5 48,26 48,46 40,50.5" fill="#f5e7cb"/>
-  <polygon points="48,26 56,30.5 56,50.5 48,46" fill="#c5af82"/>
+  <polygon points="8,30.5 16,26 16,46 8,50.5" fill="#f2ead9"/>
+  <polygon points="16,26 24,30.5 24,50.5 16,46" fill="#c7bc9f"/>
+  <polygon points="24,30.5 32,26 32,46 24,50.5" fill="#f2ead9"/>
+  <polygon points="32,26 40,30.5 40,50.5 32,46" fill="#c4b89a"/>
+  <polygon points="40,30.5 48,26 48,46 40,50.5" fill="#efe6d3"/>
+  <polygon points="48,26 56,30.5 56,50.5 48,46" fill="#c0b496"/>
   <!-- Bold terracotta bookmark ribbon on rightmost leaf -->
-  <path d="M48 26 L53 28.8 L53 54.5 L50.5 52 L48 54.5 Z" fill="#c64e2d"/>
+  <path d="M48 26 L53 28.8 L53 54.5 L50.5 52 L48 54.5 Z" fill="#b75534"/>
 </svg>
