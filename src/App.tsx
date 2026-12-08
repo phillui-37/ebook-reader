@@ -13,6 +13,7 @@ import { LibraryScreen } from "./screens/LibraryScreen";
 import { LocalReaderScreen } from "./screens/LocalReaderScreen";
 import { SourcesScreen } from "./screens/SourcesScreen";
 import { Stage1ChecksScreen } from "./screens/Stage1ChecksScreen";
+import { DEV_CHECKS_ENABLED } from "./devChecks";
 import { AppStoreContext, createAppStore, type Screen } from "./state/appStore";
 
 const NAV_TABS: ReadonlyArray<{ key: Screen; label: string; shortLabel: string }> = [
@@ -20,7 +21,9 @@ const NAV_TABS: ReadonlyArray<{ key: Screen; label: string; shortLabel: string }
   { key: "sources", label: "開啟／加入網站與 Kindle", shortLabel: "網站" },
   { key: "webdav", label: "WebDAV 書庫", shortLabel: "WebDAV" },
   { key: "sync", label: "同步", shortLabel: "同步" },
-  { key: "stage1-checks", label: "Stage 1 驗收矩陣", shortLabel: "驗收" },
+  ...(DEV_CHECKS_ENABLED
+    ? [{ key: "stage1-checks" as const, label: "Stage 1 驗收矩陣", shortLabel: "驗收" }]
+    : []),
 ];
 
 function NavIcon(props: { screen: Screen }) {
@@ -52,12 +55,14 @@ function NavIcon(props: { screen: Screen }) {
           <path d="M16 16h5v5" />
         </svg>
       </Match>
-      <Match when={props.screen === "stage1-checks"}>
-        <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M9 11l3 3L22 4" />
-          <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
-        </svg>
-      </Match>
+      {DEV_CHECKS_ENABLED ? (
+        <Match when={props.screen === "stage1-checks"}>
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M9 11l3 3L22 4" />
+            <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+          </svg>
+        </Match>
+      ) : null}
     </Switch>
   );
 }
@@ -218,9 +223,11 @@ function Shell() {
             <Match when={state.screen === "local-reader"}>
               <LocalReaderScreen />
             </Match>
-            <Match when={state.screen === "stage1-checks"}>
-              <Stage1ChecksScreen />
-            </Match>
+            {DEV_CHECKS_ENABLED ? (
+              <Match when={state.screen === "stage1-checks"}>
+                <Stage1ChecksScreen />
+              </Match>
+            ) : null}
           </Switch>
         </div>
 

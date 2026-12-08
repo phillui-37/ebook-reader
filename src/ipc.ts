@@ -19,6 +19,8 @@ import type {
   DavBatchImportResponse,
   ResolveConflictResponse,
   SaveDavAccountInput,
+  SyncManualChecksInput,
+  ManualChecksSyncOutcome,
   SyncNowInput,
   SyncNowResponse,
   SyncStateSummary,
@@ -127,6 +129,7 @@ interface CommandMap {
   get_sync_state: { args: { targetId: string }; result: SyncStateSummary };
   set_sync_offline: { args: { offline: boolean; targetId?: string | null }; result: SyncStateSummary };
   sync_now: { args: SyncNowInput; result: SyncNowResponse };
+  sync_manual_checks: { args: SyncManualChecksInput; result: ManualChecksSyncOutcome };
   resolve_sync_conflict: {
     args: { targetId: string; conflictId: string; revision: string; choice: ConflictChoice };
     result: ResolveConflictResponse;
@@ -227,6 +230,7 @@ export const ipc = {
   setSyncOffline: (offline: boolean, targetId?: string | null) =>
     call("set_sync_offline", { offline, targetId }),
   syncNow: (input: SyncNowInput) => call("sync_now", input),
+  syncManualChecks: (input: SyncManualChecksInput) => call("sync_manual_checks", input),
   resolveSyncConflict: (targetId: string, conflictId: string, revision: string, choice: ConflictChoice) =>
     call("resolve_sync_conflict", { targetId, conflictId, revision, choice }),
   loadEpubChapter: (sourceId: string, spineIndex: number) =>

@@ -1,8 +1,10 @@
-import { buildNextcloudDavUrl, validateCustomDavUrl } from "./stage3-helpers.ts";
+import { buildNextcloudDavUrl, manualChecksWebdavHref, MANUAL_CHECKS_FILENAME, MANUAL_CHECKS_SUBDIR, validateCustomDavUrl } from "./stage3-helpers.ts";
 import type {
   BookCacheProgress, CachedBookEntry, CacheWebDavBookInput, CacheWebDavBookResponse,
   ConflictChoice, DavAccountPublic, DavAccountPurpose, DavDirectoryEntry, DavDirectoryListing, LocalInspectionResponse,
-  SaveDavAccountInput, SourcePosition, SourceRecord, RecoveryConfirmation, RecoveryPreview, SyncConflictRecord, SyncNowInput, SyncStateSummary, WorkSummary,
+  ManualChecksSyncOutcome, ProviderSpreadAcceptance,
+  SaveDavAccountInput, SourcePosition, SourceRecord, RecoveryConfirmation, RecoveryPreview,
+  Stage1CheckRecord, SyncConflictRecord, SyncManualChecksInput, SyncNowInput, SyncStateSummary, WorkSummary,
 } from "./types.ts";
 
 const TICK = "2026-12-02T12:00:00.000Z";
@@ -183,6 +185,11 @@ export function createMockStage3(
   const cache = new Map<string, { entry: CachedBookEntry; inspected: LocalInspectionResponse }>();
   const targets = new Map<string, Target>();
   const directorySnapshots = new Map<string, { entries: DavDirectoryListing["entries"]; cachedAt: string }>();
+  const remoteManualChecks = new Map<string, {
+    revision: string;
+    stage1Checks: Stage1CheckRecord[];
+    spreadAcceptances: ProviderSpreadAcceptance[];
+  }>();
   const listeners = new Set<(progress: BookCacheProgress) => void>();
   const works = getWorks;
   const sources = () => works().flatMap((work) => work.editions.flatMap((edition) => edition.sources));
@@ -601,6 +608,67 @@ export function createMockStage3(
       return summary(targetId);
     },
     sync,
+    syncManualChecks(
+      input: SyncManualChecksInput,
+      localChecks: Stage1CheckRecord[],
+      localAcceptances: ProviderSpreadAcceptance[],
+    ): ManualChecksSyncOutcome {
+      requireOnline();
+      let remotePath: string;
+      let key: string;
+      if (input.backend === "webdav") {
+        const cfg = account(input.accountId ?? "", "sync");
+        remotePath = manualChecksWebdavHref(cfg.syncHref);
+        key = `webdav:${cfg.accountId}:${remotePath}`;
+      } else {
+        const base = input.directoryPath?.trim() || "sync-test-dir";
+        remotePath = `${base.replace(/\/+$/u, "")}/${MANUAL_CHECKS_SUBDIR}/${MANUAL_CHECKS_FILENAME}`;
+        key = `directory:${remotePath}`;
+      }
+      const existing = remoteManualChecks.get(key);
+      const rank = { untested: 0, fail: 1, partial: 2, pass: 3 } as const;
+      const checkMap = new Map<string, Stage1CheckRecord>();
+      for (const rec of [...localChecks, ...(existing?.stage1Checks ?? [])]) {
+        const k = `${rec.platform}|${rec.providerId}|${rec.capability}`;
+        const prev = checkMap.get(k);
+        if (!prev || rec.observedAt > prev.observedAt
+          || (rec.observedAt === prev.observedAt && (rank[rec.status] > rank[prev.status]
+            || (rank[rec.status] === rank[prev.status] && rec.notes > prev.notes)))) {
+          checkMap.set(k, copy(rec));
+        }
+      }
+      const acceptMap = new Map<string, ProviderSpreadAcceptance>();
+      for (const entry of [...localAcceptances, ...(existing?.spreadAcceptances ?? [])]) {
+        const k = `${entry.providerId}|${entry.platform}|${entry.mode}`;
+        const prev = acceptMap.get(k);
+        if (!prev || entry.updatedAt > prev.updatedAt
+          || (entry.updatedAt === prev.updatedAt && Number(entry.accepted) > Number(prev.accepted))) {
+          acceptMap.set(k, copy(entry));
+        }
+      }
+      const stage1Checks = [...checkMap.values()].sort((a, b) =>
+        a.platform.localeCompare(b.platform) || a.providerId.localeCompare(b.providerId) || a.capability.localeCompare(b.capability));
+      const spreadAcceptances = [...acceptMap.values()].sort((a, b) =>
+        a.providerId.localeCompare(b.providerId) || a.platform.localeCompare(b.platform) || a.mode.localeCompare(b.mode));
+      const changed = !existing
+        || !same(existing.stage1Checks, stage1Checks)
+        || !same(existing.spreadAcceptances, spreadAcceptances);
+      if (!existing && stage1Checks.length === 0 && spreadAcceptances.length === 0) {
+        return { remotePath, revision: null, syncedAt: TICK, uploaded: false, stage1Checks, spreadAcceptances };
+      }
+      const rev = changed ? `"checks-${++revision}"` : existing.revision;
+      if (changed) {
+        remoteManualChecks.set(key, { revision: rev, stage1Checks: copy(stage1Checks), spreadAcceptances: copy(spreadAcceptances) });
+      }
+      return {
+        remotePath,
+        revision: rev,
+        syncedAt: TICK,
+        uploaded: changed,
+        stage1Checks: copy(stage1Checks),
+        spreadAcceptances: copy(spreadAcceptances),
+      };
+    },
     setRemotePosition(targetId: string, sourceId: string, position: SourcePosition) {
       const t = target(targetId);
       const next = copy(position);

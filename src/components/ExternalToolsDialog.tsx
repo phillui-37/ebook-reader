@@ -9,6 +9,7 @@ import {
 } from "../presets";
 import { AppStoreContext } from "../state/appStore";
 import { findSpreadAcceptance, observationMessage, spreadLabel } from "../stage4-helpers";
+import { DEV_CHECKS_ENABLED } from "../devChecks";
 import { ModalDialog } from "./ModalDialog";
 
 const CHECK_STATUSES: CheckStatus[] = ["untested", "pass", "partial", "fail"];
@@ -51,8 +52,6 @@ export function ExternalToolsDialog() {
         {(session) => {
           const pos = createMemo(() => session().lastProbe?.position);
           const mode = createMemo(() => pos()?.spreadMode ?? "unknown");
-          const accepted = createMemo(() =>
-            findSpreadAcceptance(state.boot.spreadAcceptances, session().providerId, currentPlatform(), mode())?.accepted ?? false);
           const isKindle = createMemo(() => session().providerId === "kindle-jp");
 
           return (
@@ -93,14 +92,26 @@ export function ExternalToolsDialog() {
                     <dt>跨頁排版</dt>
                     <dd>{spreadLabel(mode())}</dd>
                   </dl>
-                  <div class="provider-status">
-                    <strong>目前站點版面：{spreadLabel(mode())}</strong>
-                    <label class="provider-acceptance">
-                      <input type="checkbox" checked={accepted()}
-                        onChange={(event) => void actions.setSpreadAcceptance(mode(), event.currentTarget.checked)} />
-                      接受此平台目前版面或輔助定位
-                    </label>
-                  </div>
+                  {DEV_CHECKS_ENABLED ? (
+                    <div class="provider-status">
+                      <strong>目前站點版面：{spreadLabel(mode())}</strong>
+                      <label class="provider-acceptance">
+                        <input
+                          type="checkbox"
+                          checked={
+                            findSpreadAcceptance(
+                              state.boot.spreadAcceptances,
+                              session().providerId,
+                              currentPlatform(),
+                              mode(),
+                            )?.accepted ?? false
+                          }
+                          onChange={(event) => void actions.setSpreadAcceptance(mode(), event.currentTarget.checked)}
+                        />
+                        接受此平台目前版面或輔助定位
+                      </label>
+                    </div>
+                  ) : null}
                   <Show when={isKindle() && session().lastProbe?.locationTotal}>
                     {(total) => <p class="meta">Location 總數 {total()}</p>}
                   </Show>
@@ -198,63 +209,65 @@ export function ExternalToolsDialog() {
                   </div>
                 </section>
 
-                <section class="overlay-section">
-                  <h3>Stage 1 快速驗收標記 ({session().providerId})</h3>
-                  <p>
-                    <small class="meta">在當前平台快速登錄測試結果：</small>
-                  </p>
-                  <div class="quick-checks">
-                    <For each={STAGE1_CAPABILITIES}>
-                      {(cap: Stage1Capability) => {
-                        const existing = createMemo(
-                          () =>
-                            findCheck(
-                              state.boot.stage1Checks,
-                              currentPlatform(),
-                              session().providerId,
-                              cap,
-                            )?.status ?? "untested",
-                        );
-                        return (
-                          <div class="qc">
-                            <span>{CAPABILITY_LABELS[cap].zh}</span>
-                            <div class="seg" data-cap={cap}>
-                              <For each={CHECK_STATUSES}>
-                                {(st) => (
-                                  <button
-                                    type="button"
-                                    class={[
-                                      "btn",
-                                      { primary: existing() === st, quiet: existing() !== st },
-                                    ]}
-                                    onClick={() => {
-                                      void actions
-                                        .saveStage1Check(
-                                          currentPlatform(),
-                                          session().providerId,
-                                          cap,
-                                          st,
-                                          `在外部閱讀工具快捷更新 (${new Date().toLocaleTimeString()})`,
-                                          true,
-                                        )
-                                        .catch((err) => {
-                                          alert(
-                                            `儲存驗收失敗：${err instanceof Error ? err.message : String(err)}`,
-                                          );
-                                        });
-                                    }}
-                                  >
-                                    {CHECK_STATUS_META[st].glyph}
-                                  </button>
-                                )}
-                              </For>
+                {DEV_CHECKS_ENABLED ? (
+                  <section class="overlay-section">
+                    <h3>Stage 1 快速驗收標記 ({session().providerId})</h3>
+                    <p>
+                      <small class="meta">在當前平台快速登錄測試結果：</small>
+                    </p>
+                    <div class="quick-checks">
+                      <For each={STAGE1_CAPABILITIES}>
+                        {(cap: Stage1Capability) => {
+                          const existing = createMemo(
+                            () =>
+                              findCheck(
+                                state.boot.stage1Checks,
+                                currentPlatform(),
+                                session().providerId,
+                                cap,
+                              )?.status ?? "untested",
+                          );
+                          return (
+                            <div class="qc">
+                              <span>{CAPABILITY_LABELS[cap].zh}</span>
+                              <div class="seg" data-cap={cap}>
+                                <For each={CHECK_STATUSES}>
+                                  {(st) => (
+                                    <button
+                                      type="button"
+                                      class={[
+                                        "btn",
+                                        { primary: existing() === st, quiet: existing() !== st },
+                                      ]}
+                                      onClick={() => {
+                                        void actions
+                                          .saveStage1Check(
+                                            currentPlatform(),
+                                            session().providerId,
+                                            cap,
+                                            st,
+                                            `在外部閱讀工具快捷更新 (${new Date().toLocaleTimeString()})`,
+                                            true,
+                                          )
+                                          .catch((err) => {
+                                            alert(
+                                              `儲存驗收失敗：${err instanceof Error ? err.message : String(err)}`,
+                                            );
+                                          });
+                                      }}
+                                    >
+                                      {CHECK_STATUS_META[st].glyph}
+                                    </button>
+                                  )}
+                                </For>
+                              </div>
                             </div>
-                          </div>
-                        );
-                      }}
-                    </For>
-                  </div>
-                </section>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </section>
+                ) : null}
               </div>
             </>
           );

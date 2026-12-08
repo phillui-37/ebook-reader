@@ -495,6 +495,21 @@ export interface SyncNowResponse {
   works: WorkSummary[];
 }
 
+export interface SyncManualChecksInput {
+  backend: "webdav" | "directory";
+  accountId?: string | null;
+  directoryPath?: string | null;
+}
+
+export interface ManualChecksSyncOutcome {
+  remotePath: string;
+  revision: string | null;
+  syncedAt: string;
+  uploaded: boolean;
+  stage1Checks: Stage1CheckRecord[];
+  spreadAcceptances: ProviderSpreadAcceptance[];
+}
+
 export interface ResolveConflictResponse {
   state: SyncStateSummary;
   works: WorkSummary[];

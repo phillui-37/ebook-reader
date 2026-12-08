@@ -3,14 +3,16 @@ mod dav_server;
 
 use dav_server::{client, DavServer};
 use reader_core::sync::{
-    get_sync_state, resolve_sync_conflict, sync_with_adapter, ConflictChoice, DirectorySyncAdapter,
-    ExpectedRevision, ProgressSyncAdapter, SyncRevision, SyncSnapshot, VersionedSnapshot,
-    WebDavSyncAdapter,
+    get_sync_state, manual_checks_webdav_href, resolve_sync_conflict,
+    sync_manual_checks_with_adapter, sync_with_adapter, ConflictChoice,
+    DirectoryManualChecksAdapter, DirectorySyncAdapter, ExpectedRevision, ManualChecksSnapshot,
+    ManualChecksSyncAdapter, ProgressSyncAdapter, SyncRevision, SyncSnapshot, VersionedSnapshot,
+    WebDavManualChecksAdapter, WebDavSyncAdapter,
 };
 use reader_core::types::{DavAccountInput, DavAccountPurpose, DavPreset};
 use reader_core::{
-    CoreError, PositionPrecision, ReaderStore, ReadingDirection, SourcePosition, SourceRelation,
-    SpreadMode, UpsertSourceInput, WorkStatus,
+    CheckStatus, CoreError, PositionPrecision, ReaderStore, ReadingDirection, SourcePosition,
+    SourceRelation, SpreadMode, Stage1Capability, UpsertSourceInput, WorkStatus,
 };
 use tempfile::tempdir;
 
@@ -656,4 +658,179 @@ fn recovery_compares_the_source_snapshot_before_updating_under_the_writer_lock()
     ).unwrap().unwrap();
     assert_eq!(updated.url, "recovered.pdf");
     assert_eq!(updated.position, current.position);
+}
+
+#[test]
+fn manual_checks_sync_uses_dev_subdir_without_touching_progress_and_merges_devices() {
+    assert_eq!(
+        manual_checks_webdav_href("/.shuyu/progress-v1.json").unwrap(),
+        ".shuyu/dev-checks/manual-checks-v1.json",
+    );
+    assert_eq!(
+        manual_checks_webdav_href("progress-v1.json").unwrap(),
+        "dev-checks/manual-checks-v1.json",
+    );
+    assert!(manual_checks_webdav_href("/.shuyu/").is_err());
+    assert!(manual_checks_webdav_href("../escape.json").is_err());
+
+    let server = DavServer::new();
+    let progress_adapter = WebDavSyncAdapter::new("dav-progress", client(&server));
+    let checks_adapter = WebDavManualChecksAdapter::new(client(&server)).unwrap();
+    assert_eq!(checks_adapter.remote_path(), ".shuyu/dev-checks/manual-checks-v1.json");
+
+    let tmp = tempdir().unwrap();
+    let mut android = ReaderStore::open(&tmp.path().join("android.db"), None).unwrap();
+    let macos = ReaderStore::open(&tmp.path().join("macos.db"), None).unwrap();
+
+    // Seed normal reading progress first so we can prove manual checks sync never touches it.
+    import(&mut android, "progress-book", 'p', None);
+    android.save_local_position("progress-book", position(5), None).unwrap();
+    sync(&android, &progress_adapter);
+    let progress_before = server
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .get("/dav/.shuyu/progress-v1.json")
+        .cloned()
+        .expect("progress-v1.json should exist");
+
+    // Device A (Android) records checks + spread acceptance and syncs.
+    android
+        .save_stage1_check("android", "bilinovel", Stage1Capability::Login, CheckStatus::Pass, "Android login ok")
+        .unwrap();
+    android
+        .save_stage1_check("android", "kindle-jp", Stage1Capability::ReadPosition, CheckStatus::Partial, "Initial")
+        .unwrap();
+    android
+        .set_provider_spread_acceptance("kindle-jp", "android", SpreadMode::Paired, true)
+        .unwrap();
+
+    let first = sync_manual_checks_with_adapter(&android, &checks_adapter).unwrap();
+    assert!(first.uploaded);
+    assert!(first.revision.is_some());
+    assert!(server.state.lock().unwrap().files.contains_key("/dav/.shuyu/dev-checks/manual-checks-v1.json"));
+    assert_eq!(
+        server.state.lock().unwrap().files.get("/dav/.shuyu/progress-v1.json").cloned(),
+        Some(progress_before.clone()),
+    );
+
+    // Device B (macOS) records macOS checks + a newer update to Android's kindle-jp check.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    macos
+        .save_stage1_check("macos", "bilinovel", Stage1Capability::OpenBook, CheckStatus::Pass, "macOS open ok")
+        .unwrap();
+    macos
+        .save_stage1_check("android", "kindle-jp", Stage1Capability::ReadPosition, CheckStatus::Pass, "Verified newer")
+        .unwrap();
+    macos
+        .set_provider_spread_acceptance("bilinovel", "macos", SpreadMode::Single, true)
+        .unwrap();
+
+    let second = sync_manual_checks_with_adapter(&macos, &checks_adapter).unwrap();
+    assert!(second.uploaded);
+    assert_eq!(second.stage1_checks.len(), 3);
+    assert_eq!(second.spread_acceptances.len(), 2);
+
+    // Device A pulls merged state cleanly without an unnecessary PUT.
+    let third = sync_manual_checks_with_adapter(&android, &checks_adapter).unwrap();
+    assert!(!third.uploaded);
+    assert_eq!(third.stage1_checks, second.stage1_checks);
+    assert_eq!(third.spread_acceptances, second.spread_acceptances);
+    let updated_kindle = android
+        .list_stage1_checks()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.platform == "android" && r.provider_id == "kindle-jp")
+        .unwrap();
+    assert_eq!(updated_kindle.status, CheckStatus::Pass);
+    assert_eq!(updated_kindle.notes, "Verified newer");
+
+    // Normal reading progress file remains byte-for-byte untouched.
+    assert_eq!(
+        server.state.lock().unwrap().files.get("/dav/.shuyu/progress-v1.json").cloned(),
+        Some(progress_before),
+    );
+
+    // Directory adapter also isolates manual checks into dev-checks/ subdir.
+    let sync_dir = tmp.path().join("sync-dir");
+    let dir_progress = DirectorySyncAdapter::new("dir-progress", &sync_dir);
+    sync(&android, &dir_progress);
+    let dir_progress_before = std::fs::read(sync_dir.join("progress-v1.json")).unwrap();
+    let dir_checks = DirectoryManualChecksAdapter::new(&sync_dir);
+    let dir_out = sync_manual_checks_with_adapter(&android, &dir_checks).unwrap();
+    assert!(dir_out.uploaded);
+    assert!(sync_dir.join("dev-checks").join("manual-checks-v1.json").is_file());
+    assert_eq!(std::fs::read(sync_dir.join("progress-v1.json")).unwrap(), dir_progress_before);
+}
+
+#[test]
+fn manual_checks_sync_retries_cas_conflict_without_losing_either_device() {
+    use std::sync::Mutex;
+
+    struct RacingAdapter {
+        remote: Mutex<Option<(SyncRevision, ManualChecksSnapshot)>>,
+        injected_race: Mutex<bool>,
+        concurrent_record: reader_core::Stage1CheckRecord,
+    }
+
+    impl ManualChecksSyncAdapter for RacingAdapter {
+        fn remote_path(&self) -> String {
+            ".shuyu/dev-checks/manual-checks-v1.json".into()
+        }
+
+        fn read(&self) -> Result<Option<(SyncRevision, ManualChecksSnapshot)>, CoreError> {
+            Ok(self.remote.lock().unwrap().clone())
+        }
+
+        fn compare_and_swap(
+            &self,
+            expected: &ExpectedRevision,
+            snapshot: &ManualChecksSnapshot,
+        ) -> Result<SyncRevision, CoreError> {
+            let mut injected = self.injected_race.lock().unwrap();
+            if !*injected {
+                *injected = true;
+                *self.remote.lock().unwrap() = Some((
+                    "\"r-other\"".into(),
+                    ManualChecksSnapshot::from_records(vec![self.concurrent_record.clone()], Vec::new()),
+                ));
+                return Err(CoreError::PreconditionFailed);
+            }
+            let mut remote = self.remote.lock().unwrap();
+            match (expected, remote.as_ref()) {
+                (ExpectedRevision::Exact(exp), Some((cur, _))) if exp == cur => {}
+                _ => return Err(CoreError::PreconditionFailed),
+            }
+            let rev = "\"r-merged\"".to_string();
+            *remote = Some((rev.clone(), snapshot.clone()));
+            Ok(rev)
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let store = ReaderStore::open(&tmp.path().join("local.db"), None).unwrap();
+    store
+        .save_stage1_check("windows", "bilinovel", Stage1Capability::Login, CheckStatus::Pass, "Windows ok")
+        .unwrap();
+
+    let adapter = RacingAdapter {
+        remote: Mutex::new(None),
+        injected_race: Mutex::new(false),
+        concurrent_record: reader_core::Stage1CheckRecord {
+            platform: "linux".into(),
+            provider_id: "kindle-jp".into(),
+            capability: Stage1Capability::OpenBook,
+            status: CheckStatus::Pass,
+            notes: "Linux ok".into(),
+            observed_at: "2026-12-08T12:00:00Z".into(),
+        },
+    };
+
+    let outcome = sync_manual_checks_with_adapter(&store, &adapter).unwrap();
+    assert!(outcome.uploaded);
+    assert_eq!(outcome.revision.as_deref(), Some("\"r-merged\""));
+    assert_eq!(outcome.stage1_checks.len(), 2);
+    assert!(outcome.stage1_checks.iter().any(|r| r.platform == "windows"));
+    assert!(outcome.stage1_checks.iter().any(|r| r.platform == "linux"));
 }

@@ -12,6 +12,7 @@ import {
   type DavAccountPublic,
   type DavBinding,
   type LocalBookOpenResult,
+  type ManualChecksSyncOutcome,
   type SyncNowInput,
   type SyncStateSummary,
   type BootstrapState,
@@ -34,6 +35,7 @@ import { createExternalCheckpoint, createLifecycleSaveCoordinator, dispatchBackN
 import { formatPositionSummary, normalizeStage1Platform } from "../presets";
 import { createNavigationGuard, kindleAsinFromUrl, observationMessage, persistablePosition, retainedPosition } from "../stage4-helpers";
 import { applyBookCacheProgress, DEFAULT_NEXTCLOUD_URL, OFFLINE_BOOK_NOTICE, parseIpcErrorCode } from "../stage3-helpers";
+import { DEV_CHECKS_ENABLED } from "../devChecks";
 
 type LocalLifecycle = {
   dismissTools: () => boolean;
@@ -87,6 +89,12 @@ export interface AppStoreState {
   syncAccountId: string;
   syncDirectory: string;
   syncState: SyncStateSummary | null;
+  manualChecksLastSync: {
+    remotePath: string;
+    syncedAt: string;
+    revision: string | null;
+    uploaded: boolean;
+  } | null;
   notice: string;
   dialog: ActiveDialog;
   updateInfo: UpdateCheckResult | null;
@@ -113,6 +121,7 @@ export interface AppStoreActions {
   refreshSyncState: () => Promise<void>;
   toggleSyncOffline: (offline: boolean) => Promise<void>;
   syncNow: () => Promise<void>;
+  syncManualChecks: () => Promise<ManualChecksSyncOutcome>;
   resolveConflict: (conflictId: string, revision: string, choice: ConflictChoice) => Promise<boolean>;
   openReaderForSource: (source: SourceRecord, work: WorkSummary) => Promise<void>;
   openReaderRaw: (providerId: string, url: string, titleHint?: string) => Promise<void>;
@@ -199,6 +208,7 @@ export function createAppStore(): AppStoreValue {
     syncAccountId: globalThis.localStorage?.getItem("shuyu-sync-account") ?? "",
     syncDirectory: globalThis.localStorage?.getItem("shuyu-sync-directory") ?? "",
     syncState: null,
+    manualChecksLastSync: null,
     notice: "",
     dialog: { kind: "none" },
     updateInfo: null,
@@ -490,6 +500,25 @@ export function createAppStore(): AppStoreValue {
       }
     },
 
+    async syncManualChecks() {
+      const outcome = await ipc.syncManualChecks({
+        backend: state.syncBackend,
+        accountId: state.syncAccountId || null,
+        directoryPath: state.syncDirectory.trim() || null,
+      });
+      setState((draft) => {
+        draft.boot.stage1Checks = outcome.stage1Checks;
+        draft.boot.spreadAcceptances = outcome.spreadAcceptances;
+        draft.manualChecksLastSync = {
+          remotePath: outcome.remotePath,
+          syncedAt: outcome.syncedAt,
+          revision: outcome.revision,
+          uploaded: outcome.uploaded,
+        };
+      });
+      return outcome;
+    },
+
     async resolveConflict(conflictId, revision, choice) {
       const target = actions.syncTargetId();
       try {
@@ -571,6 +600,7 @@ export function createAppStore(): AppStoreValue {
     },
 
     async switchScreen(target: Screen) {
+      if (!DEV_CHECKS_ENABLED && target === "stage1-checks") return;
       if (state.screen !== target) {
         try {
           await actions.checkpoint(true);
