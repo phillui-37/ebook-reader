@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Android 13+ monochrome themed icon: single tint color, separation via crisp negative-space cutouts -->
+    <!-- Crescent moon -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M57.6,23.2 A10.2,10.2 0 1,1 44.8,36.6 A8.0,8.0 0 1,0 57.6,23.2 Z" />
+    <!-- 6-panel accordion orihon with clean fold gaps so monochrome silhouette stays unmistakable -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M26,49.5 L34.4,45.2 L34.4,69.8 L26,74.1 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.68"
+        android:pathData="M35.8,45.8 L44.2,50.1 L44.2,74.7 L35.8,70.4 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M45.6,49.5 L54.0,45.2 L54.0,69.8 L45.6,74.1 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.68"
+        android:pathData="M55.4,45.8 L63.8,50.1 L63.8,74.7 L55.4,70.4 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M65.2,49.5 L73.6,45.2 L73.6,69.8 L65.2,74.1 Z" />
+    <!-- Rightmost panel notched cleanly around the bookmark ribbon -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.68"
+        android:pathData="M80.6,48.6 L82.4,49.5 L82.4,74.1 L80.6,73.2 Z" />
+    <!-- Prominent bookmark ribbon tail extending below the fold -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M74.8,45.6 L79.4,48.0 L79.4,79.6 L77.1,77.1 L74.8,79.6 Z" />
+</vector>
