@@ -2,7 +2,7 @@
 name = "reader_core"
 version = "0.1.0"
 edition = "2021"
-description = "Core SQLite store, site profile rule engine, and WebView probe/restore scripts for Yean Reader"
+description = "Core SQLite store, site profile rule engine, and WebView probe/restore scripts for Shuyu"
 
 [lib]
 name = "reader_core"

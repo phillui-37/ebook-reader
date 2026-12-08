@@ -1,7 +1,7 @@
 [package]
 name = "tauri-plugin-external-webview"
 version = "0.1.0"
-description = "Android native WebView child plugin and desktop bridge for Yean Reader"
+description = "Android native WebView child plugin and desktop bridge for Shuyu"
 edition = "2021"
 rust-version = "1.90"
 links = "tauri-plugin-external-webview"

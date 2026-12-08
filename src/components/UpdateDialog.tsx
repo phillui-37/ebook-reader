@@ -2,7 +2,7 @@ import { createMemo, Show, useContext } from "solid-js";
 import { AppStoreContext } from "../state/appStore";
 import { ModalDialog } from "./ModalDialog";
 
-const FALLBACK_RELEASES_URL = "https://github.com/phillui-37/ebook-reader/releases";
+const FALLBACK_RELEASES_URL = "https://github.com/phillui-37/shuyu/releases";
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "";

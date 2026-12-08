@@ -506,7 +506,7 @@ function restore(sourceId: string): RestoreOutcome {
 }
 
 function mockPdfBytes(): ArrayBuffer {
-  const stream = "BT /F1 22 Tf 48 720 Td (Yean Reader - WebDAV sample) Tj ET\n";
+  const stream = "BT /F1 22 Tf 48 720 Td (Shuyu - WebDAV sample) Tj ET\n";
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
     "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
@@ -839,7 +839,7 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
         currentVersion: state.appVersion,
         latestVersion: null,
         releaseName: null,
-        releaseUrl: "https://github.com/phillui-37/ebook-reader/releases",
+        releaseUrl: "https://github.com/phillui-37/shuyu/releases",
         publishedAt: null,
         notes: null,
         matchedAsset: null,

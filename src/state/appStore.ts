@@ -195,9 +195,9 @@ export function createAppStore(): AppStoreValue {
     bookAccounts: [],
     syncAccounts: [],
     cacheProgress: null,
-    syncBackend: globalThis.localStorage?.getItem("yean-sync-backend") === "directory" ? "directory" : "webdav",
-    syncAccountId: globalThis.localStorage?.getItem("yean-sync-account") ?? "",
-    syncDirectory: globalThis.localStorage?.getItem("yean-sync-directory") ?? "",
+    syncBackend: globalThis.localStorage?.getItem("shuyu-sync-backend") === "directory" ? "directory" : "webdav",
+    syncAccountId: globalThis.localStorage?.getItem("shuyu-sync-account") ?? "",
+    syncDirectory: globalThis.localStorage?.getItem("shuyu-sync-directory") ?? "",
     syncState: null,
     notice: "",
     dialog: { kind: "none" },
@@ -377,7 +377,7 @@ export function createAppStore(): AppStoreValue {
         nextSyncAccountId = migrated.length === 1 ? migrated[0].accountId : "";
       }
       if (nextSyncAccountId !== currentSyncId) {
-        globalThis.localStorage?.setItem("yean-sync-account", nextSyncAccountId);
+        globalThis.localStorage?.setItem("shuyu-sync-account", nextSyncAccountId);
       }
       setState((draft) => {
         draft.bookAccounts = bookAccounts;
@@ -455,9 +455,9 @@ export function createAppStore(): AppStoreValue {
         draft.syncAccountId = accountId;
         draft.syncDirectory = directory;
       });
-      globalThis.localStorage?.setItem("yean-sync-backend", backend);
-      globalThis.localStorage?.setItem("yean-sync-account", accountId);
-      globalThis.localStorage?.setItem("yean-sync-directory", directory);
+      globalThis.localStorage?.setItem("shuyu-sync-backend", backend);
+      globalThis.localStorage?.setItem("shuyu-sync-account", accountId);
+      globalThis.localStorage?.setItem("shuyu-sync-directory", directory);
     },
 
     async refreshSyncState() {

@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "xyz.kgy.yeanreader.externalwebview"
+    namespace = "xyz.kgyproduction.shuyu.externalwebview"
     compileSdk = 37
 
     defaultConfig {

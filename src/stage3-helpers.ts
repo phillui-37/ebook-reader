@@ -1,7 +1,7 @@
 import type { BookCacheProgress, CachedBookEntry, DavDirectoryEntry, RecoveryConfirmation, RecoveryPreview, SyncConflictRecord } from "./types.ts";
 
 export const DEFAULT_NEXTCLOUD_URL = "https://nextcloud.kgy-production.xyz/";
-export const DEFAULT_SYNC_HREF = "/.yean-reader/progress-v1.json";
+export const DEFAULT_SYNC_HREF = "/.shuyu/progress-v1.json";
 
 export function validateCustomDavUrl(value: string, authenticated = false): URL {
   let url: URL;

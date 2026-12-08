@@ -44,7 +44,7 @@ jobs:
 
   # Owner-only push / workflow_dispatch runs use local XPS self-hosted Podman workers.
   linux-xps:
-    if: github.repository == 'phillui-37/ebook-reader' && github.event_name != 'pull_request'
+    if: github.repository == 'phillui-37/shuyu' && github.event_name != 'pull_request'
     runs-on: [self-hosted, Linux, X64, xps, linux-x64]
     timeout-minutes: 25
     steps:
@@ -54,8 +54,8 @@ jobs:
           podman run --rm \
             --userns=keep-id \
             --volume "$GITHUB_WORKSPACE:/workspace" \
-            --volume ebook-reader-cargo-cache:/cargo-cache \
-            --volume ebook-reader-npm-cache:/npm-cache \
+            --volume shuyu-cargo-cache:/cargo-cache \
+            --volume shuyu-npm-cache:/npm-cache \
             --workdir /workspace \
             -e CARGO_HOME=/cargo-cache \
             -e npm_config_cache=/npm-cache \
@@ -71,7 +71,7 @@ jobs:
             '
 
   android-xps:
-    if: github.repository == 'phillui-37/ebook-reader' && github.event_name != 'pull_request'
+    if: github.repository == 'phillui-37/shuyu' && github.event_name != 'pull_request'
     runs-on: [self-hosted, Linux, X64, xps, android-kvm]
     timeout-minutes: 35
     steps:
@@ -98,7 +98,7 @@ jobs:
               mkdir -p "$CARGO_HOME" "$npm_config_cache"
               npm ci
               npm run package:android-apk:x86_64
-              ls -lh artifacts/yean-reader-android-x86_64-debug.apk
+              ls -lh artifacts/shuyu-android-x86_64-debug.apk
             '
 
   windows-hosted:
@@ -118,7 +118,7 @@ jobs:
       - run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
 
   macos-hosted:
-    if: ${{ !(github.repository == 'phillui-37/ebook-reader' && github.event_name == 'workflow_dispatch' && inputs.use_local_mbp) }}
+    if: ${{ !(github.repository == 'phillui-37/shuyu' && github.event_name == 'workflow_dispatch' && inputs.use_local_mbp) }}
     runs-on: macos-15
     timeout-minutes: 25
     steps:
@@ -135,7 +135,7 @@ jobs:
       - run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
 
   macos-local-mbp:
-    if: ${{ github.repository == 'phillui-37/ebook-reader' && github.event_name == 'workflow_dispatch' && inputs.use_local_mbp }}
+    if: ${{ github.repository == 'phillui-37/shuyu' && github.event_name == 'workflow_dispatch' && inputs.use_local_mbp }}
     runs-on: [self-hosted, macOS, ARM64, mbp, macos-arm64]
     timeout-minutes: 25
     steps:

@@ -15,46 +15,46 @@ use reader_core::update::{
 use reader_core::ReaderStore;
 
 fn sample_assets() -> Vec<ReleaseAsset> {
-    let base = "https://github.com/phillui-37/ebook-reader/releases/download/v0.2.0";
+    let base = "https://github.com/phillui-37/shuyu/releases/download/v0.2.0";
     vec![
         ReleaseAsset {
-            name: "Yean Reader_0.2.0_x64_en-US.msi".into(),
-            browser_download_url: format!("{base}/Yean.Reader_0.2.0_x64_en-US.msi"),
+            name: "Shuyu_0.2.0_x64_en-US.msi".into(),
+            browser_download_url: format!("{base}/Shuyu_0.2.0_x64_en-US.msi"),
             size: 12_000_000,
         },
         ReleaseAsset {
-            name: "yean-reader-win-x64-portable.zip".into(),
-            browser_download_url: format!("{base}/yean-reader-win-x64-portable.zip"),
+            name: "shuyu-win-x64-portable.zip".into(),
+            browser_download_url: format!("{base}/shuyu-win-x64-portable.zip"),
             size: 11_000_000,
         },
         ReleaseAsset {
-            name: "Yean Reader_0.2.0_arm64_en-US.msi".into(),
-            browser_download_url: format!("{base}/Yean.Reader_0.2.0_arm64_en-US.msi"),
+            name: "Shuyu_0.2.0_arm64_en-US.msi".into(),
+            browser_download_url: format!("{base}/Shuyu_0.2.0_arm64_en-US.msi"),
             size: 11_500_000,
         },
         ReleaseAsset {
-            name: "yean-reader-win-arm64-portable.zip".into(),
-            browser_download_url: format!("{base}/yean-reader-win-arm64-portable.zip"),
+            name: "shuyu-win-arm64-portable.zip".into(),
+            browser_download_url: format!("{base}/shuyu-win-arm64-portable.zip"),
             size: 10_500_000,
         },
         ReleaseAsset {
-            name: "Yean Reader_0.2.0_aarch64.dmg".into(),
-            browser_download_url: format!("{base}/Yean.Reader_0.2.0_aarch64.dmg"),
+            name: "Shuyu_0.2.0_aarch64.dmg".into(),
+            browser_download_url: format!("{base}/Shuyu_0.2.0_aarch64.dmg"),
             size: 14_000_000,
         },
         ReleaseAsset {
-            name: "yean-reader_0.2.0_amd64.AppImage".into(),
-            browser_download_url: format!("{base}/yean-reader_0.2.0_amd64.AppImage"),
+            name: "Shuyu_0.2.0_amd64.AppImage".into(),
+            browser_download_url: format!("{base}/Shuyu_0.2.0_amd64.AppImage"),
             size: 15_000_000,
         },
         ReleaseAsset {
-            name: "yean-reader-android-arm64-release.apk".into(),
-            browser_download_url: format!("{base}/yean-reader-android-arm64-release.apk"),
+            name: "shuyu-android-arm64-release.apk".into(),
+            browser_download_url: format!("{base}/shuyu-android-arm64-release.apk"),
             size: 18_000_000,
         },
         ReleaseAsset {
-            name: "yean-reader-android-x86_64-release.apk".into(),
-            browser_download_url: format!("{base}/yean-reader-android-x86_64-release.apk"),
+            name: "shuyu-android-x86_64-release.apk".into(),
+            browser_download_url: format!("{base}/shuyu-android-x86_64-release.apk"),
             size: 19_000_000,
         },
     ]
@@ -122,55 +122,55 @@ fn asset_matching_covers_all_release_targets_and_rejects_untrusted_urls() {
     assets.insert(
         0,
         ReleaseAsset {
-            name: "yean-reader-win-x64-portable.zip".into(),
-            browser_download_url: "https://evil.example.com/yean-reader-win-x64-portable.zip".into(),
+            name: "shuyu-win-x64-portable.zip".into(),
+            browser_download_url: "https://evil.example.com/shuyu-win-x64-portable.zip".into(),
             size: 123,
         },
     );
 
     assert_eq!(
         select_platform_asset(&assets, "windows", "x86_64", true).unwrap().name,
-        "yean-reader-win-x64-portable.zip"
+        "shuyu-win-x64-portable.zip"
     );
     assert!(select_platform_asset(&assets, "windows", "x86_64", true)
         .unwrap()
         .download_url
-        .starts_with("https://github.com/phillui-37/ebook-reader/releases/"));
+        .starts_with("https://github.com/phillui-37/shuyu/releases/"));
     assert_eq!(
         select_platform_asset(&assets, "windows", "x86_64", false).unwrap().name,
-        "Yean Reader_0.2.0_x64_en-US.msi"
+        "Shuyu_0.2.0_x64_en-US.msi"
     );
     assert_eq!(
         select_platform_asset(&assets, "windows", "aarch64", true).unwrap().name,
-        "yean-reader-win-arm64-portable.zip"
+        "shuyu-win-arm64-portable.zip"
     );
     assert_eq!(
         select_platform_asset(&assets, "windows", "aarch64", false).unwrap().name,
-        "Yean Reader_0.2.0_arm64_en-US.msi"
+        "Shuyu_0.2.0_arm64_en-US.msi"
     );
     assert_eq!(
         select_platform_asset(&assets, "macos", "aarch64", false).unwrap().name,
-        "Yean Reader_0.2.0_aarch64.dmg"
+        "Shuyu_0.2.0_aarch64.dmg"
     );
     assert_eq!(
         select_platform_asset(&assets, "linux", "x86_64", false).unwrap().name,
-        "yean-reader_0.2.0_amd64.AppImage"
+        "Shuyu_0.2.0_amd64.AppImage"
     );
     assert_eq!(
         select_platform_asset(&assets, "android", "aarch64", false).unwrap().name,
-        "yean-reader-android-arm64-release.apk"
+        "shuyu-android-arm64-release.apk"
     );
     assert_eq!(
         select_platform_asset(&assets, "android", "x86_64", false).unwrap().name,
-        "yean-reader-android-x86_64-release.apk"
+        "shuyu-android-x86_64-release.apk"
     );
 }
 
 #[test]
 fn github_release_url_validation_rejects_non_https_and_foreign_hosts() {
-    assert!(validate_github_release_url("https://github.com/phillui-37/ebook-reader/releases/tag/v0.2.0").is_ok());
+    assert!(validate_github_release_url("https://github.com/phillui-37/shuyu/releases/tag/v0.2.0").is_ok());
     assert!(validate_github_release_url("https://objects.githubusercontent.com/some/asset.apk").is_ok());
-    assert!(validate_github_release_url("http://github.com/phillui-37/ebook-reader/releases").is_err());
+    assert!(validate_github_release_url("http://github.com/phillui-37/shuyu/releases").is_err());
     assert!(validate_github_release_url("https://github.com/other/repo/releases").is_err());
     assert!(validate_github_release_url("javascript:alert(1)").is_err());
 }
@@ -182,8 +182,8 @@ fn update_check_caches_etag_respects_cooldown_and_handles_304_404_rate_limit_and
 
     let release_json = serde_json::json!({
         "tag_name": "v0.2.0",
-        "name": "Yean Reader v0.2.0",
-        "html_url": "https://github.com/phillui-37/ebook-reader/releases/tag/v0.2.0",
+        "name": "Shuyu v0.2.0",
+        "html_url": "https://github.com/phillui-37/shuyu/releases/tag/v0.2.0",
         "published_at": "2026-12-07T00:00:00Z",
         "body": "## What's New\n- Faster EPUB turns",
         "draft": false,
@@ -203,7 +203,7 @@ fn update_check_caches_etag_respects_cooldown_and_handles_304_404_rate_limit_and
     let first = check_for_update_with_endpoint(&store, &url, "0.1.0", "android", "aarch64", false, true, t0).unwrap();
     assert_eq!(first.status, UpdateCheckStatus::UpdateAvailable);
     assert_eq!(first.latest_version.as_deref(), Some("0.2.0"));
-    assert_eq!(first.matched_asset.as_ref().unwrap().name, "yean-reader-android-arm64-release.apk");
+    assert_eq!(first.matched_asset.as_ref().unwrap().name, "shuyu-android-arm64-release.apk");
     assert!(!first.from_cache);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 

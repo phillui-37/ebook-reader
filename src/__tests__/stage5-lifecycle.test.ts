@@ -589,7 +589,7 @@ test("portable options default to x64 and validate explicit architecture and tar
 });
 
 test("portable staging excludes databases and data even beside the executable", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "yean-portable-test-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "shuyu-portable-test-"));
   assert.equal(path.dirname(fs.realpathSync(root)), fs.realpathSync(os.tmpdir()));
   try {
     const stage = path.join(root, "stage");
@@ -600,12 +600,12 @@ test("portable staging excludes databases and data even beside the executable", 
     fs.mkdirSync(path.join(profiles, "data.json"));
     fs.writeFileSync(path.join(root, "data/reader.db"), "private");
     fs.writeFileSync(path.join(root, "reader.db"), "private");
-    fs.writeFileSync(path.join(root, "yean-reader.exe"), "fake exe");
+    fs.writeFileSync(path.join(root, "shuyu.exe"), "fake exe");
     fs.writeFileSync(path.join(profiles, "reader.db"), "private");
     fs.writeFileSync(path.join(profiles, "site.json"), "{}");
-    assert.deepEqual(stagePortable(stage, path.join(root, "yean-reader.exe"), profiles).sort(),
-      ["PORTABLE-README.txt", "portable.marker", "site-profiles/", "site-profiles/site.json", "yean-reader.exe"]);
-    assert.deepEqual(fs.readdirSync(stage).sort(), ["PORTABLE-README.txt", "portable.marker", "site-profiles", "yean-reader.exe"]);
+    assert.deepEqual(stagePortable(stage, path.join(root, "shuyu.exe"), profiles).sort(),
+      ["PORTABLE-README.txt", "portable.marker", "shuyu.exe", "site-profiles/", "site-profiles/site.json"]);
+    assert.deepEqual(fs.readdirSync(stage).sort(), ["PORTABLE-README.txt", "portable.marker", "shuyu.exe", "site-profiles"]);
     assert.deepEqual(fs.readdirSync(path.join(stage, "site-profiles")), ["site.json"]);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -624,17 +624,17 @@ test("android packaging resolves x86_64/arm64 Gradle variants and detects Window
     abi: "arm64", mode: "release", tauriTarget: "aarch64",
     rustTriple: "aarch64-linux-android", jniAbiDir: "arm64-v8a", gradleVariant: "Arm64Release",
   });
-  const winErr = 'Failed to create a symbolic link from "D:\\\\custom-target\\\\x86_64-linux-android\\\\debug\\\\libyean_reader_lib.so" to file "D:\\\\repo\\\\jniLibs\\\\x86_64\\\\libyean_reader_lib.so"';
+  const winErr = 'Failed to create a symbolic link from "D:\\\\custom-target\\\\x86_64-linux-android\\\\debug\\\\libshuyu_lib.so" to file "D:\\\\repo\\\\jniLibs\\\\x86_64\\\\libshuyu_lib.so"';
   assert.equal(
     extractWindowsSymlinkFallbackSource("win32", winErr),
-    "D:\\custom-target\\x86_64-linux-android\\debug\\libyean_reader_lib.so",
+    "D:\\custom-target\\x86_64-linux-android\\debug\\libshuyu_lib.so",
   );
   assert.equal(extractWindowsSymlinkFallbackSource("linux", winErr), undefined);
   assert.equal(extractWindowsSymlinkFallbackSource("win32", "error[E0425]: cannot find value"), undefined);
 });
 
 test("android packaging replaces unsupported JAVA_HOME (e.g. JDK 27) with a Gradle-compatible JDK and fails fast if none exist", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "yean-jdk-test-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "shuyu-jdk-test-"));
   const javaExe = process.platform === "win32" ? "java.exe" : "java";
   const javacExe = process.platform === "win32" ? "javac.exe" : "javac";
   const makeJdk = (name: string, version: string, homebrewLayout = false, includeCompiler = true) => {

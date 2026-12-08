@@ -777,7 +777,7 @@ fn book_store_and_sync_webdav_configs_are_isolated_and_legacy_db_migrates() {
         preset: DavPreset::Custom,
         base_url: base.clone(),
         book_root_href: "nonexistent-book-root".into(),
-        sync_href: ".yean-reader/progress-v1.json".into(),
+        sync_href: ".shuyu/progress-v1.json".into(),
         username: "sync-user".into(),
         secret: "sync-pass".into(),
         clear_secret: false,
@@ -836,7 +836,7 @@ fn book_store_and_sync_webdav_configs_are_isolated_and_legacy_db_migrates() {
     let legacy_path = tmp.path().join("legacy-shared.db");
     ReaderStore::open(&legacy_path, None).unwrap();
     let conn = rusqlite::Connection::open(&legacy_path).unwrap();
-    let legacy_target = r#"["webdav","legacy-1","custom","https://dav.example/","lee","/.yean-reader/progress-v1.json"]"#;
+    let legacy_target = r#"["webdav","legacy-1","custom","https://dav.example/","lee","/.shuyu/progress-v1.json"]"#;
     conn.execute_batch(r#"
         DROP TABLE dav_accounts;
         CREATE TABLE dav_accounts (
@@ -846,7 +846,7 @@ fn book_store_and_sync_webdav_configs_are_isolated_and_legacy_db_migrates() {
             collection_generation INTEGER NOT NULL DEFAULT 1
         );
         INSERT INTO dav_accounts(account_id,name,preset,base_url,book_root_href,sync_href,username,secret,updated_at)
-          VALUES('legacy-1','My Cloud','custom','https://dav.example/','books/','/.yean-reader/progress-v1.json','lee','legacy-secret','ts');
+          VALUES('legacy-1','My Cloud','custom','https://dav.example/','books/','/.shuyu/progress-v1.json','lee','legacy-secret','ts');
     "#).unwrap();
     conn.execute(
         "INSERT INTO sync_baselines(target_id,revision,snapshot_json,synced_at) VALUES(?1,'rev-1','{}','ts')",
@@ -869,7 +869,7 @@ fn book_store_and_sync_webdav_configs_are_isolated_and_legacy_db_migrates() {
         assert_eq!(migrated_syncs.len(), 1);
         assert_eq!(migrated_syncs[0].account_id, "legacy-1::sync");
         assert_eq!(migrated_syncs[0].book_root_href, "");
-        assert_eq!(migrated_syncs[0].sync_href, "/.yean-reader/progress-v1.json");
+        assert_eq!(migrated_syncs[0].sync_href, "/.shuyu/progress-v1.json");
         assert!(migrated_syncs[0].has_credential);
         assert_eq!(migrated.dav_config("legacy-1::sync").unwrap().unwrap().secret, "legacy-secret");
     }
@@ -880,7 +880,7 @@ fn book_store_and_sync_webdav_configs_are_isolated_and_legacy_db_migrates() {
         .unwrap();
     assert_eq!(
         rewritten_target,
-        r#"["webdav","legacy-1::sync","custom","https://dav.example/","lee","/.yean-reader/progress-v1.json"]"#
+        r#"["webdav","legacy-1::sync","custom","https://dav.example/","lee","/.shuyu/progress-v1.json"]"#
     );
 }
 
