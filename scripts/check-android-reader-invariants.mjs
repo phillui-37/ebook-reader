@@ -281,6 +281,7 @@ export function loadRepoFiles(repoRoot) {
       "src/components/MissingContentDialog.tsx": read("src/components/MissingContentDialog.tsx"),
       "src/components/SyncConflictDialog.tsx": read("src/components/SyncConflictDialog.tsx"),
       "src/components/UpdateDialog.tsx": read("src/components/UpdateDialog.tsx"),
+      "src/components/WorkDetailsDialog.tsx": read("src/components/WorkDetailsDialog.tsx"),
     },
   };
 }

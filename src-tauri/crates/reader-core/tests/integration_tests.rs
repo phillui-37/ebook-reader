@@ -252,6 +252,41 @@ fn test_store_crud_and_invariants() {
     let works3 = store.set_work_status(&w2.work_id, WorkStatus::Read).unwrap();
     assert_eq!(works3[0].status, WorkStatus::Read);
 
+    let original = &works3[0];
+    let work_id = &original.work_id;
+    let updated = store
+        .update_work_details(work_id, " Revised title ", " Revised author ", " Series ", " 2 ", Some(WorkStatus::Reading))
+        .unwrap();
+    let mut expected = original.clone();
+    expected.title = "Revised title".into();
+    expected.author = "Revised author".into();
+    expected.series_name = Some("Series".into());
+    expected.volume_number = Some("2".into());
+    expected.status = WorkStatus::Reading;
+    assert_eq!(updated, vec![expected.clone()]);
+
+    let reopened = ReaderStore::open(&db_path, None).unwrap();
+    assert_eq!(reopened.get_work(work_id).unwrap(), Some(expected.clone()));
+    assert!(matches!(
+        store.update_work_details(work_id, "　 ", "", "", "", None),
+        Err(reader_core::CoreError::BlankWorkTitle)
+    ));
+    assert!(matches!(
+        store.update_work_details("missing", "Title", "", "", "", None),
+        Err(reader_core::CoreError::NotFound(_))
+    ));
+    assert_eq!(store.get_work(work_id).unwrap(), Some(expected.clone()));
+
+    let cleared = store
+        .update_work_details(work_id, "Revised title", " ", " ", " ", None)
+        .unwrap();
+    expected.author.clear();
+    expected.series_name = None;
+    expected.volume_number = None;
+    assert_eq!(cleared, vec![expected]);
+
+    store.set_work_status(work_id, WorkStatus::Read).unwrap();
+
     // 5. Detach src-2 into its own work
     let works4 = store.detach_source("src-2").unwrap();
     assert_eq!(works4.len(), 2);

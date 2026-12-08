@@ -58,6 +58,9 @@ pub enum CoreError {
     #[error("Entity not found: {0}")]
     NotFound(String),
 
+    #[error("Work title must not be blank")]
+    BlankWorkTitle,
+
     #[error("Invalid enum value '{value}' for {kind}")]
     InvalidEnumValue { kind: &'static str, value: String },
 
@@ -114,6 +117,7 @@ impl CoreError {
             Self::UnsupportedPage { .. } => "unsupportedPage",
             Self::MissingRequiredField { .. } => "missingRequiredField",
             Self::NotFound(_) => "notFound",
+            Self::BlankWorkTitle => "blankWorkTitle",
             Self::InvalidEnumValue { .. } => "invalidEnumValue",
             Self::UnsupportedFormat { .. } => "unsupportedFormat",
             Self::LocalParse { .. } => "localParse",

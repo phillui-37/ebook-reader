@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { parseEpubCfiSpineIndex } from "../epub-cfi.ts";
+import { mockInvoke } from "../mock.ts";
 import { BookPaginationModel, groupWorksBySeries, resolvePairedImageSpread } from "../pagination.ts";
 import { inferProviderFromUrl } from "../presets.ts";
-import type { WorkSummary } from "../types.ts";
+import type { BootstrapState, WorkSummary } from "../types.ts";
 
 test("book pagination includes image sections and remains continuous", () => {
   const model = new BookPaginationModel([
@@ -66,4 +67,80 @@ test("linovelib mirror resolves to bilinovel and CFI spine index parses cleanly"
   assert.equal(inferProviderFromUrl("https://tw.linovelib.com/novel/2600/100948.html"), "bilinovel");
   assert.equal(parseEpubCfiSpineIndex("epubcfi(/6/16!/4/4/2/2/2[toc-001]/1:0)"), 7);
   assert.equal(parseEpubCfiSpineIndex("invalid"), null);
+});
+
+test("mock update_work_details trims metadata, updates optional status, clears blank optional fields, and rejects invalid input", async () => {
+  const boot = (await mockInvoke("get_bootstrap_state", undefined)) as BootstrapState;
+  const original = boot.works[0]!;
+
+  try {
+    const updated = (await mockInvoke("update_work_details", {
+      workId: original.workId,
+      title: "  修訂書名  ",
+      author: "  修訂作者  ",
+      seriesName: "  測試系列  ",
+      volumeNumber: " 2 ",
+      status: "read",
+    })) as WorkSummary[];
+    const match = updated.find((work) => work.workId === original.workId)!;
+    assert.equal(match.title, "修訂書名");
+    assert.equal(match.author, "修訂作者");
+    assert.equal(match.seriesName, "測試系列");
+    assert.equal(match.volumeNumber, "2");
+    assert.equal(match.status, "read");
+
+    await assert.rejects(
+      mockInvoke("update_work_details", {
+        workId: original.workId,
+        title: "   ",
+        author: "",
+        seriesName: "",
+        volumeNumber: "",
+      }),
+      /blank/i,
+    );
+    await assert.rejects(
+      mockInvoke("update_work_details", {
+        workId: "missing-work-id",
+        title: "Valid",
+        author: "",
+        seriesName: "",
+        volumeNumber: "",
+      }),
+      /找不到作品/,
+    );
+    await assert.rejects(
+      mockInvoke("update_work_details", {
+        workId: original.workId,
+        title: "Valid",
+        author: "",
+        seriesName: "",
+        volumeNumber: "",
+        status: "invalid-status",
+      }),
+      /Invalid enum value/,
+    );
+
+    const cleared = (await mockInvoke("update_work_details", {
+      workId: original.workId,
+      title: "修訂書名",
+      author: " ",
+      seriesName: " ",
+      volumeNumber: " ",
+    })) as WorkSummary[];
+    const afterClear = cleared.find((work) => work.workId === original.workId)!;
+    assert.equal(afterClear.author, "");
+    assert.equal(afterClear.seriesName, null);
+    assert.equal(afterClear.volumeNumber, null);
+    assert.equal(afterClear.status, "read");
+  } finally {
+    await mockInvoke("update_work_details", {
+      workId: original.workId,
+      title: original.title,
+      author: original.author,
+      seriesName: original.seriesName ?? "",
+      volumeNumber: original.volumeNumber ?? "",
+      status: original.status,
+    });
+  }
 });

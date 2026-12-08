@@ -45,6 +45,7 @@ import type {
   Stage1CheckRecord,
   UpdateCheckResult,
   UpsertSourceInput,
+  WorkDetailsInput,
   WorkStatus,
   WorkSummary,
   ReaderSettings,
@@ -84,6 +85,7 @@ interface CommandMap {
   upsert_source_and_position: { args: { input: UpsertSourceInput; davBinding?: DavBinding }; result: WorkSummary[] };
   restore_external_position: { args: { sourceId: string }; result: RestoreOutcome };
   set_work_status: { args: { workId: string; status: WorkStatus }; result: WorkSummary[] };
+  update_work_details: { args: WorkDetailsInput; result: WorkSummary[] };
   detach_source: { args: { sourceId: string }; result: WorkSummary[] };
   save_stage1_check: {
     args: { platform: string; providerId: string; capability: Stage1Capability; status: CheckStatus; notes: string };
@@ -188,6 +190,7 @@ export const ipc = {
     call("upsert_source_and_position", { input, davBinding }),
   restoreExternalPosition: (sourceId: string) => call("restore_external_position", { sourceId }),
   setWorkStatus: (workId: string, status: WorkStatus) => call("set_work_status", { workId, status }),
+  updateWorkDetails: (input: WorkDetailsInput) => call("update_work_details", input),
   detachSource: (sourceId: string) => call("detach_source", { sourceId }),
   saveStage1Check: (
     platform: string,

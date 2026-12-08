@@ -834,3 +834,45 @@ fn manual_checks_sync_retries_cas_conflict_without_losing_either_device() {
     assert!(outcome.stage1_checks.iter().any(|r| r.platform == "windows"));
     assert!(outcome.stage1_checks.iter().any(|r| r.platform == "linux"));
 }
+
+#[test]
+fn work_details_updates_sync_across_replicas() {
+    let tmp = tempdir().unwrap();
+    let adapter = DirectorySyncAdapter::new("dir:work-details", tmp.path().join("sync"));
+    let mut a = ReaderStore::open(&tmp.path().join("a.db"), None).unwrap();
+    let b = ReaderStore::open(&tmp.path().join("b.db"), None).unwrap();
+
+    import(&mut a, "src-1", 'a', None);
+    let work_id = a.list_works().unwrap()[0].work_id.clone();
+    sync(&a, &adapter);
+    sync(&b, &adapter);
+
+    a.update_work_details(
+        &work_id,
+        "  Revised Book  ",
+        "  New Author  ",
+        "  Trilogy  ",
+        " 3 ",
+        Some(WorkStatus::Reading),
+    )
+    .unwrap();
+    sync(&a, &adapter);
+    sync(&b, &adapter);
+
+    let synced = b.get_work(&work_id).unwrap().unwrap();
+    assert_eq!(synced.title, "Revised Book");
+    assert_eq!(synced.author, "New Author");
+    assert_eq!(synced.series_name.as_deref(), Some("Trilogy"));
+    assert_eq!(synced.volume_number.as_deref(), Some("3"));
+    assert_eq!(synced.status, WorkStatus::Reading);
+
+    b.update_work_details(&work_id, "Revised Book", "", "", "", None).unwrap();
+    sync(&b, &adapter);
+    sync(&a, &adapter);
+
+    let cleared = a.get_work(&work_id).unwrap().unwrap();
+    assert_eq!(cleared.author, "");
+    assert_eq!(cleared.series_name, None);
+    assert_eq!(cleared.volume_number, None);
+    assert_eq!(cleared.status, WorkStatus::Reading);
+}
