@@ -1,4 +1,4 @@
-package xyz.kgy.shuyu.externalwebview
+package xyz.kgyproduction.shuyu.externalwebview
 
 import android.annotation.SuppressLint
 import android.app.Activity

@@ -269,8 +269,8 @@ export function loadRepoFiles(repoRoot) {
   return {
     stylesCss: read("src/styles.css"),
     appStoreTs: read("src/state/appStore.ts"),
-    mainActivityKt: read("src-tauri/gen/android/app/src/main/java/xyz/kgy/shuyu/MainActivity.kt"),
-    pluginKt: read("src-tauri/plugins/external-webview/android/src/main/java/xyz/kgy/shuyu/externalwebview/ExternalWebViewPlugin.kt"),
+    mainActivityKt: read("src-tauri/gen/android/app/src/main/java/xyz/kgyproduction/shuyu/MainActivity.kt"),
+    pluginKt: read("src-tauri/plugins/external-webview/android/src/main/java/xyz/kgyproduction/shuyu/externalwebview/ExternalWebViewPlugin.kt"),
     androidManifestXml: read("src-tauri/gen/android/app/src/main/AndroidManifest.xml"),
     localReaderScreenTsx: read("src/screens/LocalReaderScreen.tsx"),
     localReaderEngineTs: read("src/reader/localReaderEngine.ts"),
