@@ -4150,6 +4150,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "shuyu"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "objc2-web-kit",
+ "reader_core",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-external-webview",
+ "tokio",
+ "url",
+ "uuid",
+ "webkit2gtk",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5964,26 +5984,6 @@ dependencies = [
  "libc",
  "once_cell",
  "pkg-config",
-]
-
-[[package]]
-name = "yean-reader"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "objc2-web-kit",
- "reader_core",
- "rfd",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-external-webview",
- "tokio",
- "url",
- "uuid",
- "webkit2gtk",
 ]
 
 [[package]]

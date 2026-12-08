@@ -73,11 +73,11 @@ abstract class BuildTask : DefaultTask() {
         val (triple, abi) = rustTripleAndAbi(targetName)
         val profileDir = if (isRelease) "release" else "debug"
         val srcTauriDir = File(proj, rootRel).canonicalFile
-        val builtSo = File(srcTauriDir, "target/$triple/$profileDir/libyean_reader_lib.so")
+        val builtSo = File(srcTauriDir, "target/$triple/$profileDir/libshuyu_lib.so")
         if (!builtSo.isFile) {
             return false
         }
-        val destFile = File(proj, "src/main/jniLibs/$abi/libyean_reader_lib.so")
+        val destFile = File(proj, "src/main/jniLibs/$abi/libshuyu_lib.so")
         destFile.parentFile.mkdirs()
         builtSo.copyTo(destFile, overwrite = true)
         logger.lifecycle("Copied ${builtSo.absolutePath} -> ${destFile.absolutePath} (Windows non-symlink fallback)")

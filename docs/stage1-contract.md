@@ -1,4 +1,4 @@
-# Stage 1 Shared Contract — 頁岸閱讀器 (Tauri 2 WebView Spike)
+# Stage 1 Shared Contract — Shuyu（須臾）(Tauri 2 WebView Spike)
 
 This file defines the authoritative module boundaries, file ownership, and IPC contract for Stage 1 (`1 · 最先驗證 WebView` in `reader-plan.md`).
 
@@ -11,7 +11,7 @@ This file defines the authoritative module boundaries, file ownership, and IPC c
    - `src-tauri/Cargo.toml`, `src-tauri/build.rs`, `src-tauri/tauri.conf.json`, `src-tauri/capabilities/**`, `src-tauri/icons/**`
    - `src-tauri/src/**`
    - `src-tauri/plugins/external-webview/**` (Tauri 2 plugin for Android native `android.webkit.WebView` child surface + Desktop `wry` unstable multi-webview bridge)
-   - `scripts/package-win-portable.ps1` (packages Windows release `.exe` + `portable.marker` + `site-profiles/` into `artifacts/yean-reader-win-x64-portable.zip`)
+   - `scripts/package-win-portable.ps1` (packages Windows release `.exe` + `portable.marker` + `site-profiles/` into `artifacts/shuyu-win-x64-portable.zip`)
 3. **`frontend-ui`** owns:
    - `package.json`, `tsconfig.json`, `vite.config.ts`, `index.html`
    - `src/**`

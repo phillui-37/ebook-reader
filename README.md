@@ -1,4 +1,4 @@
-# 頁岸閱讀器 (Yean Reader)
+# Shuyu（須臾）
 
 跨平台電子書與網站閱讀器（Tauri 2 + Rust + Solid 2.0 / TypeScript / CSS + SQLite），採用非 Material 侘寂（Wabi-sabi）書刊排印與離線內嵌 Noto Sans / Noto Serif 字型。
 
@@ -6,7 +6,7 @@
 
 ## WebDAV 書庫與進度同步
 
-- 在「WebDAV 書庫」儲存 Nextcloud 或自訂 WebDAV 帳戶，測試連線後便可瀏覽並快取 EPUB、PDF、TXT。Nextcloud 可使用包含安裝子路徑的伺服器網址。同步檔預設為 `/.yean-reader/progress-v1.json`，相對於 DAV 集合根目錄。請先在伺服器建立父目錄 `.yean-reader`。
+- 在「WebDAV 書庫」儲存 Nextcloud 或自訂 WebDAV 帳戶，測試連線後便可瀏覽並快取 EPUB、PDF、TXT。Nextcloud 可使用包含安裝子路徑的伺服器網址。同步檔預設為 `/.shuyu/progress-v1.json`，相對於 DAV 集合根目錄。請先在伺服器建立父目錄 `.shuyu`。
 - 在「同步」選擇 WebDAV 帳戶或本機共享資料夾，再按「立即同步」。本機資料夾預設為資料目錄下的 `sync-test-dir`。離線模式會暫停同步及遠端存取，已快取的書檔仍可從書架閱讀。
 - 直接閱讀時，若書庫標示快取已過期，會先嘗試更新。若只能使用離線快取，書庫會保留過期標記，開啟時也會顯示提示。
 - 各裝置各自儲存帳密、書檔與本機檔案路徑。遇到「尚無本機內容」時，可選擇本機書檔或從 WebDAV 快取來續讀。書檔與原有來源不符時，須確認後才會更新連結。若書檔或來源在確認前有變更，畫面會要求再次確認。進度衝突保留基準、本機、遠端三個值，由讀者選擇要採用的位置。

@@ -1,14 +1,14 @@
 [package]
-name = "yean-reader"
+name = "shuyu"
 version = "0.1.0"
-description = "Yean Reader - Cross-platform e-book and web reader"
+description = "Shuyu - Cross-platform e-book and web reader"
 edition = "2021"
 rust-version = "1.90"
 publish = false
 
 [lib]
 # `_lib` suffix avoids the Windows name clash between the lib and bin outputs.
-name = "yean_reader_lib"
+name = "shuyu_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

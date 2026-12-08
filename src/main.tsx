@@ -1,4 +1,4 @@
-// 頁岸閱讀器 · Solid 2.0 Frontend Entry
+// Shuyu (須臾) · Solid 2.0 Frontend Entry
 // Wabi-sabi editorial theme, typed IPC, offline bundled Noto fonts, Zen reader & local EPUB/PDF/TXT reader.
 
 import "./fonts";
