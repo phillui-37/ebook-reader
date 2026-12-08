@@ -232,7 +232,7 @@ export function checkAndroidReaderInvariants(files) {
       'android:scheme="content"',
     ]) {
       if (!files.androidManifestXml.includes(token)) {
-        errors.push(`AndroidManifest.xml: must register ${token} so Android app picker lists Yean Reader for EPUB and PDF files.`);
+        errors.push(`AndroidManifest.xml: must register ${token} so Android app picker lists Shuyu for EPUB and PDF files.`);
       }
     }
   }
@@ -269,8 +269,8 @@ export function loadRepoFiles(repoRoot) {
   return {
     stylesCss: read("src/styles.css"),
     appStoreTs: read("src/state/appStore.ts"),
-    mainActivityKt: read("src-tauri/gen/android/app/src/main/java/xyz/kgy/yeanreader/MainActivity.kt"),
-    pluginKt: read("src-tauri/plugins/external-webview/android/src/main/java/xyz/kgy/yeanreader/externalwebview/ExternalWebViewPlugin.kt"),
+    mainActivityKt: read("src-tauri/gen/android/app/src/main/java/xyz/kgy/shuyu/MainActivity.kt"),
+    pluginKt: read("src-tauri/plugins/external-webview/android/src/main/java/xyz/kgy/shuyu/externalwebview/ExternalWebViewPlugin.kt"),
     androidManifestXml: read("src-tauri/gen/android/app/src/main/AndroidManifest.xml"),
     localReaderScreenTsx: read("src/screens/LocalReaderScreen.tsx"),
     localReaderEngineTs: read("src/reader/localReaderEngine.ts"),

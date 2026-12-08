@@ -6,12 +6,12 @@ Test with an empty app-data directory on each target. Use a scratch library and 
 
 - **Windows x64 and ARM64**. Install the matching MSI or extract the matching portable ZIP to a writable directory. Microsoft Edge WebView2 Runtime is required. Check both installer and portable behavior on each architecture.
 - **Linux x64**. Use a system with WebKitGTK 4.1 and the AppImage's runtime dependencies. Make the AppImage executable and launch it. If the distribution requires FUSE 2 for AppImage mounting, install its compatibility package or use AppImage extraction.
-- **macOS arm64**. On Apple Silicon, mount the DMG, drag Yean Reader.app into Applications, eject the DMG, and launch from Applications. WKWebView ships with macOS. Record any Gatekeeper result for the artifact being tested.
+- **macOS arm64**. On Apple Silicon, mount the DMG, drag Shuyu.app into Applications, eject the DMG, and launch from Applications. WKWebView ships with macOS. Record any Gatekeeper result for the artifact being tested.
 - **Android arm64 and x86_64**. Install the matching APK on an Android 7.0/API 24 or later device with Android System WebView. Build with the Android SDK Platforms 35 through 37, Build Tools, NDK and JDK. Use `adb install <file.apk>` or the package installer. The project acceptance plan starts with the `ReaderPixelFold_API35` emulator and includes arm64 phone, tablet and foldable hardware checks. Verify the signing identity and upgrade behavior when testing a release build.
 
 ## Portable relocation
 
-1. Extract the ZIP and check for `yean-reader.exe`, `portable.marker`, `PORTABLE-README.txt` and `site-profiles/`.
+1. Extract the ZIP and check for `shuyu.exe`, `portable.marker`, `PORTABLE-README.txt` and `site-profiles/`.
 2. Launch it, save local progress and establish a test WebView session. Confirm the app creates `data/` beside the executable.
 3. Close the app completely. Move the entire extracted directory, including `data/`, to another writable path and launch from the new path.
 4. Check that the shelf, progress and WebView profile follow the directory. Open test books from valid paths and exercise relinking when a book path moved.

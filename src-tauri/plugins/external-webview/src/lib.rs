@@ -161,7 +161,7 @@ mod android {
             .invoke_handler(tauri::generate_handler![open, set_visible, close, eval_js, go_back, notify_back_unhandled, set_reading_mode])
             .setup(|app, api| {
                 let handle = api.register_android_plugin(
-                    "xyz.kgy.yeanreader.externalwebview",
+                    "xyz.kgy.shuyu.externalwebview",
                     "ExternalWebViewPlugin",
                 )?;
                 app.manage(AndroidPlugin(handle));

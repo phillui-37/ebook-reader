@@ -13,7 +13,7 @@ WebDAV provides two independent services. The book cache downloads EPUB, PDF and
 
 `ProgressSyncAdapter` in `reader-core/src/sync.rs` exposes `target_id()`, `read() -> Option<VersionedSnapshot>`, and `compare_and_swap(expected, snapshot) -> SyncRevision`. Operations return a `Result`. A revision is opaque, and the expected value is either `Missing` or `Exact(revision)`.
 
-- `WebDavSyncAdapter` reads the configured remote resource (default `.yean-reader/progress-v1.json` relative to the collection root). Create the parent collection before first use. A present resource needs a strong ETag. Writes use `If-None-Match: *` for creation and `If-Match` for replacement. When the write outcome is uncertain, a read-back can confirm an identical canonical snapshot.
+- `WebDavSyncAdapter` reads the configured remote resource (default `.shuyu/progress-v1.json` relative to the collection root). Create the parent collection before first use. A present resource needs a strong ETag. Writes use `If-None-Match: *` for creation and `If-Match` for replacement. When the write outcome is uncertain, a read-back can confirm an identical canonical snapshot.
 - `DirectorySyncAdapter` uses `progress-v1.json` in the configured shared directory, defaulting to `sync-test-dir` under app data. It uses a content digest for the revision and serializes comparison and atomic replacement under a writer lock.
 
 ## Snapshot privacy allowlist

@@ -1,4 +1,4 @@
-package xyz.kgy.yeanreader.externalwebview
+package xyz.kgy.shuyu.externalwebview
 
 import android.annotation.SuppressLint
 import android.app.Activity
@@ -435,7 +435,7 @@ class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    private inner class YeanJsBridge {
+    private inner class ShuyuJsBridge {
         @JavascriptInterface
         fun postResult(reqId: String, ok: Boolean, payload: String) {
             handler.post {
@@ -461,7 +461,7 @@ class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
         view.settings.domStorageEnabled = true
         view.settings.databaseEnabled = true
         view.settings.userAgentString = view.settings.userAgentString.replace("; wv", "")
-        view.addJavascriptInterface(YeanJsBridge(), "__YeanAndroidBridge")
+        view.addJavascriptInterface(ShuyuJsBridge(), "__ShuyuAndroidBridge")
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
         view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
@@ -609,9 +609,9 @@ class ExternalWebViewPlugin(private val activity: Activity) : Plugin(activity) {
                         const __v = await (
                           ${args.script}
                         );
-                        window.__YeanAndroidBridge.postResult($escapedId, true, JSON.stringify(__v));
+                        window.__ShuyuAndroidBridge.postResult($escapedId, true, JSON.stringify(__v));
                       } catch (__e) {
-                        window.__YeanAndroidBridge.postResult($escapedId, false, String(__e && __e.message ? __e.message : __e));
+                        window.__ShuyuAndroidBridge.postResult($escapedId, false, String(__e && __e.message ? __e.message : __e));
                       }
                     })();
                 """.trimIndent()

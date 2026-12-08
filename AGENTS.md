@@ -1,4 +1,4 @@
-# Reader project decisions
+# Shuyu project decisions
 
 Follow `C:/Users/user/.agents/AGENTS.md` and its selected topics. Use `C:/Users/user/.codex/RTK.md` for the client output contract.
 

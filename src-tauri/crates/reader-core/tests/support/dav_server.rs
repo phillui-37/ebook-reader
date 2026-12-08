@@ -198,7 +198,7 @@ pub fn client(server: &DavServer) -> reader_core::webdav::WebDavClient {
     WebDavClient::new(WebDavConfig {
         base_url: format!("{}dav/", server.origin),
         book_root_href: "books/".into(),
-        sync_href: "/.yean-reader/progress-v1.json".into(),
+        sync_href: "/.shuyu/progress-v1.json".into(),
         username: "reader".into(),
         secret: "secret".into(),
         preset: DavPreset::Custom,

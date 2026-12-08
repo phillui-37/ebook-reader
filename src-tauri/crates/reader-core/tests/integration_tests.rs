@@ -11,8 +11,8 @@ fn test_resolve_data_dir() {
     let tmp = tempdir().unwrap();
     let exe_dir = tmp.path().join("bin");
     fs::create_dir_all(&exe_dir).unwrap();
-    let exe_path = exe_dir.join("yean-reader.exe");
-    let fallback = tmp.path().join("AppData/Roaming/YeanReader");
+    let exe_path = exe_dir.join("shuyu.exe");
+    let fallback = tmp.path().join("AppData/Roaming/Shuyu");
 
     // Without marker
     let (dir, is_portable) = resolve_data_dir(&exe_path, &fallback);
