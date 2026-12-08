@@ -1,5 +1,6 @@
-import { createMemo, For, Show, useContext } from "solid-js";
-import type { WorkStatus, WorkSummary } from "../ipc";
+import { createMemo, createSignal, For, Show, useContext } from "solid-js";
+import { ipc, type WorkStatus, type WorkSummary } from "../ipc";
+import { ModalDialog } from "../components/ModalDialog";
 import { groupWorksBySeries } from "../pagination";
 import {
   DIRECTION_LABELS,
@@ -14,7 +15,11 @@ import { AppStoreContext } from "../state/appStore";
 
 const WORK_STATUSES: WorkStatus[] = ["unread", "reading", "read"];
 
-function WorkCard(props: { work: WorkSummary; inSeriesGroup: boolean }) {
+function WorkCard(props: {
+  work: WorkSummary;
+  inSeriesGroup: boolean;
+  onViewDetails: (work: WorkSummary) => void;
+}) {
   const [, actions] = useContext(AppStoreContext);
 
   const totalSources = createMemo(() =>
@@ -83,6 +88,9 @@ function WorkCard(props: { work: WorkSummary; inSeriesGroup: boolean }) {
             </For>
           </select>
         </label>
+        <button type="button" class="btn" onClick={() => props.onViewDetails(props.work)}>
+          作品詳情
+        </button>
       </div>
 
       <For each={props.work.editions}>
@@ -155,6 +163,46 @@ export function LibraryScreen() {
 
   const hero = createMemo(() => pickHeroEntry(state.boot.works));
   const seriesGroups = createMemo(() => groupWorksBySeries(state.boot.works));
+  const [editingWork, setEditingWork] = createSignal<WorkSummary | null>(null);
+  const [saving, setSaving] = createSignal(false);
+  const [saveError, setSaveError] = createSignal("");
+
+  function viewDetails(work: WorkSummary) {
+    if (saving()) return;
+    setSaveError("");
+    setEditingWork(work);
+  }
+
+  async function saveDetails(event: SubmitEvent & { currentTarget: HTMLFormElement }) {
+    event.preventDefault();
+    const work = editingWork();
+    if (!work || saving()) return;
+    const form = new FormData(event.currentTarget);
+    const title = String(form.get("title") ?? "").trim();
+    if (!title) {
+      setSaveError("請輸入書名。");
+      return;
+    }
+    setSaveError("");
+    setSaving(true);
+    try {
+      const works = await ipc.updateWorkDetails({
+        workId: work.workId,
+        title,
+        author: String(form.get("author") ?? ""),
+        seriesName: String(form.get("seriesName") ?? ""),
+        volumeNumber: String(form.get("volumeNumber") ?? ""),
+      });
+      actions.updateWorks(works);
+      setEditingWork(null);
+    } catch (err) {
+      const message = `儲存作品詳情失敗：${err instanceof Error ? err.message : String(err)}`;
+      if (editingWork()) setSaveError(message);
+      else actions.setNotice(message);
+    } finally {
+      setSaving(false);
+    }
+  }
 
   return (
     <>
@@ -240,7 +288,7 @@ export function LibraryScreen() {
             {(group) => (
               <Show
                 when={group.seriesName}
-                fallback={<WorkCard work={group.works[0]!} inSeriesGroup={false} />}
+                fallback={<WorkCard work={group.works[0]!} inSeriesGroup={false} onViewDetails={viewDetails} />}
               >
                 {(seriesName) => (
                   <section class="series-group">
@@ -249,7 +297,7 @@ export function LibraryScreen() {
                       <span class="badge accent">系列 · {group.works.length} 冊</span>
                     </header>
                     <For each={group.works}>
-                      {(work) => <WorkCard work={work} inSeriesGroup={true} />}
+                      {(work) => <WorkCard work={work} inSeriesGroup={true} onViewDetails={viewDetails} />}
                     </For>
                   </section>
                 )}
@@ -258,6 +306,47 @@ export function LibraryScreen() {
           </For>
         </Show>
       </div>
+      <ModalDialog
+        open={editingWork() !== null}
+        onClose={() => setEditingWork(null)}
+        class="sheet"
+        ariaLabel="作品詳情"
+      >
+        <Show when={editingWork()}>
+          {(work) => (
+            <>
+              <div class="overlay-head"><h2 class="serif">作品詳情</h2></div>
+              <form class="overlay-body" onSubmit={(event) => void saveDetails(event)}>
+                <div class="overlay-section">
+                  <label>
+                    書名
+                    <input name="title" type="text" required value={work().title} disabled={saving()} />
+                  </label>
+                  <label>
+                    作者
+                    <input name="author" type="text" value={work().author} disabled={saving()} />
+                  </label>
+                  <label>
+                    系列名稱
+                    <input name="seriesName" type="text" value={work().seriesName ?? ""} disabled={saving()} />
+                  </label>
+                  <label>
+                    卷數／集數
+                    <input name="volumeNumber" type="text" value={work().volumeNumber ?? ""} disabled={saving()} />
+                  </label>
+                  <Show when={saveError()}>
+                    <p class="alert" role="alert">{saveError()}</p>
+                  </Show>
+                </div>
+                <div class="overlay-foot">
+                  <button type="button" class="btn" onClick={() => setEditingWork(null)}>關閉</button>
+                  <button type="submit" class="btn primary" disabled={saving()}>儲存</button>
+                </div>
+              </form>
+            </>
+          )}
+        </Show>
+      </ModalDialog>
     </>
   );
 }

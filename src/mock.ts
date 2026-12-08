@@ -622,6 +622,17 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
     }
     case "restore_external_position":
       return restore(args.sourceId);
+    case "update_work_details": {
+      const title = args.title.trim();
+      if (!title) throw new Error("Work title must not be blank");
+      const work = findWork(args.workId);
+      if (!work) throw new Error("找不到作品");
+      work.title = title;
+      work.author = args.author.trim();
+      work.seriesName = args.seriesName.trim() || null;
+      work.volumeNumber = args.volumeNumber.trim() || null;
+      return clone(state.works);
+    }
     case "set_work_status": {
       const w = findWork(args.workId);
       if (!w) throw new Error("找不到作品");

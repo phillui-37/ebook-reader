@@ -57,6 +57,14 @@ export const HEADER_HEIGHT_LOGICAL = 48;
 
 export const isTauri: boolean = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
+interface WorkDetailsInput {
+  workId: string;
+  title: string;
+  author: string;
+  seriesName: string;
+  volumeNumber: string;
+}
+
 interface CommandMap {
   get_bootstrap_state: { args: undefined; result: BootstrapState };
   save_site_profile: { args: { profileJson: string }; result: SiteProfileSummary };
@@ -84,6 +92,7 @@ interface CommandMap {
   upsert_source_and_position: { args: { input: UpsertSourceInput; davBinding?: DavBinding }; result: WorkSummary[] };
   restore_external_position: { args: { sourceId: string }; result: RestoreOutcome };
   set_work_status: { args: { workId: string; status: WorkStatus }; result: WorkSummary[] };
+  update_work_details: { args: WorkDetailsInput; result: WorkSummary[] };
   detach_source: { args: { sourceId: string }; result: WorkSummary[] };
   save_stage1_check: {
     args: { platform: string; providerId: string; capability: Stage1Capability; status: CheckStatus; notes: string };
@@ -188,6 +197,7 @@ export const ipc = {
     call("upsert_source_and_position", { input, davBinding }),
   restoreExternalPosition: (sourceId: string) => call("restore_external_position", { sourceId }),
   setWorkStatus: (workId: string, status: WorkStatus) => call("set_work_status", { workId, status }),
+  updateWorkDetails: (input: WorkDetailsInput) => call("update_work_details", input),
   detachSource: (sourceId: string) => call("detach_source", { sourceId }),
   saveStage1Check: (
     platform: string,
