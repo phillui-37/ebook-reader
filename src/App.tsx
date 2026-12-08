@@ -5,6 +5,7 @@ import { ExternalToolsDialog } from "./components/ExternalToolsDialog";
 import { LocalImportDialog } from "./components/LocalImportDialog";
 import { MissingContentDialog } from "./components/MissingContentDialog";
 import { UpdateDialog } from "./components/UpdateDialog";
+import { WorkDetailsDialog } from "./components/WorkDetailsDialog";
 import { SyncScreen } from "./screens/SyncScreen";
 import { WebDavScreen } from "./screens/WebDavScreen";
 import { RelationDialog } from "./components/RelationDialog";
@@ -276,6 +277,7 @@ function Shell() {
       <RelationDialog />
       <LocalImportDialog />
       <MissingContentDialog />
+      <WorkDetailsDialog />
       <UpdateDialog />
     </>
   );

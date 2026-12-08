@@ -428,6 +428,22 @@ pub async fn restore_external_position(
 }
 
 #[tauri::command]
+pub fn update_work_details(
+    work_id: String,
+    title: String,
+    author: String,
+    series_name: String,
+    volume_number: String,
+    status: Option<WorkStatus>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<Vec<WorkSummary>, String> {
+    let store = adapter.store.lock().map_err(|e| e.to_string())?;
+    store
+        .update_work_details(&work_id, &title, &author, &series_name, &volume_number, status)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn set_work_status(
     work_id: String,
     status: WorkStatus,

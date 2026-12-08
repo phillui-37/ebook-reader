@@ -27,6 +27,7 @@ import {
   type SpreadMode,
   type Stage1Capability,
   type UpdateCheckResult,
+  type WorkDetailsInput,
   type WorkStatus,
   type WorkSummary,
 } from "../ipc";
@@ -72,6 +73,7 @@ export type ActiveDialog =
   | { kind: "relation"; probe: ProbeResult | null }
   | { kind: "local-import"; response: LocalInspectionResponse; davBinding?: DavBinding }
   | { kind: "missing-content"; sourceId: string; initialPreview?: RecoveryPreview & { input: Omit<CacheWebDavBookInput, "requestId"> } }
+  | { kind: "work-details"; workId: string }
   | { kind: "update" };
 
 export interface AppStoreState {
@@ -141,6 +143,7 @@ export interface AppStoreActions {
     position?: SourcePosition | null;
   }) => Promise<void>;
   setWorkStatus: (workId: string, status: WorkStatus) => Promise<void>;
+  updateWorkDetails: (input: WorkDetailsInput) => Promise<void>;
   detachSource: (sourceId: string) => Promise<void>;
   saveSiteProfile: (rawJson: string) => Promise<void>;
   saveStage1Check: (
@@ -158,6 +161,7 @@ export interface AppStoreActions {
   updateSettings: (settings: ReaderSettings) => void;
   openExternalTools: () => void;
   openRelationDialog: (probe?: ProbeResult | null) => void;
+  openWorkDetails: (workId: string) => void;
   openUpdateDialog: () => void;
   checkForUpdate: (force?: boolean) => Promise<void>;
   openExternalUrl: (url: string) => Promise<void>;
@@ -887,6 +891,14 @@ export function createAppStore(): AppStoreValue {
       });
     },
 
+    async updateWorkDetails(input: WorkDetailsInput) {
+      const works = await ipc.updateWorkDetails(input);
+      setState((draft) => {
+        draft.boot.works = works;
+        draft.notice = `✓ 已更新《${input.title.trim()}》作品詳情`;
+      });
+    },
+
     async detachSource(sourceId: string) {
       const works = await ipc.detachSource(sourceId);
       setState((draft) => {
@@ -1043,6 +1055,12 @@ export function createAppStore(): AppStoreValue {
           kind: "relation",
           probe: probe ?? draft.activeSession?.lastProbe ?? null,
         };
+      });
+    },
+
+    openWorkDetails(workId: string) {
+      setState((draft) => {
+        draft.dialog = { kind: "work-details", workId };
       });
     },
 

@@ -1158,6 +1158,39 @@ impl ReaderStore {
         Ok(works)
     }
 
+    pub fn update_work_details(
+        &self,
+        work_id: &str,
+        title: &str,
+        author: &str,
+        series_name: &str,
+        volume_number: &str,
+        status: Option<WorkStatus>,
+    ) -> Result<Vec<WorkSummary>, CoreError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(CoreError::BlankWorkTitle);
+        }
+        let changed = self.conn.execute(
+            "UPDATE works SET title = ?1, author = ?2, series_name = NULLIF(?3, ''),
+             volume_number = NULLIF(?4, ''), status = COALESCE(?5, status), updated_at = ?6
+             WHERE work_id = ?7",
+            params![
+                title,
+                author.trim(),
+                series_name.trim(),
+                volume_number.trim(),
+                status.map(WorkStatus::as_str),
+                now_utc_iso(),
+                work_id,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound(format!("work '{work_id}'")));
+        }
+        self.list_works()
+    }
+
     pub fn set_work_status(
         &self,
         work_id: &str,

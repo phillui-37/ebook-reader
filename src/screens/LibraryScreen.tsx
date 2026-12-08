@@ -66,23 +66,32 @@ function WorkCard(props: { work: WorkSummary; inSeriesGroup: boolean }) {
           </div>
         </div>
 
-        <label class="work-status">
-          狀態
-          <select
-            class="sel-work-status"
-            value={props.work.status}
-            onChange={(e) => {
-              const status = e.currentTarget.value as WorkStatus;
-              void actions.setWorkStatus(props.work.workId, status).catch((err) => {
-                alert(`變更狀態失敗：${err instanceof Error ? err.message : String(err)}`);
-              });
-            }}
+        <div class="row-actions">
+          <label class="work-status">
+            狀態
+            <select
+              class="sel-work-status"
+              value={props.work.status}
+              onChange={(e) => {
+                const status = e.currentTarget.value as WorkStatus;
+                void actions.setWorkStatus(props.work.workId, status).catch((err) => {
+                  alert(`變更狀態失敗：${err instanceof Error ? err.message : String(err)}`);
+                });
+              }}
+            >
+              <For each={WORK_STATUSES}>
+                {(st) => <option value={st}>{WORK_STATUS_LABELS[st]}</option>}
+              </For>
+            </select>
+          </label>
+          <button
+            type="button"
+            class="btn btn-work-details"
+            onClick={() => actions.openWorkDetails(props.work.workId)}
           >
-            <For each={WORK_STATUSES}>
-              {(st) => <option value={st}>{WORK_STATUS_LABELS[st]}</option>}
-            </For>
-          </select>
-        </label>
+            作品詳情
+          </button>
+        </div>
       </div>
 
       <For each={props.work.editions}>
@@ -204,7 +213,7 @@ export function LibraryScreen() {
               </small>
               <h2 class="serif">{entry().work.title}</h2>
               <p class="meta">
-                {entry().source.author || "佚名"} · {formatPositionSummary(entry().source.position)}
+                {entry().work.author || "佚名"} · {formatPositionSummary(entry().source.position)}
                 <Show when={entry().source.contentMissing}>　<span class="badge accent">尚無本機內容</span></Show>
               </p>
               <div class="row-actions">
