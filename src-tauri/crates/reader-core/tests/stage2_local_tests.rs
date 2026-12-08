@@ -684,9 +684,9 @@ fn test_stage1_migration_and_local_identity_workflows() {
 
 #[test]
 fn test_real_nextcloud_samples_if_env_set() {
-    if let Ok(epub_path) = std::env::var("YEAN_SAMPLE_EPUB") {
+    if let Ok(epub_path) = std::env::var("SHUYU_SAMPLE_EPUB") {
         let p = Path::new(&epub_path);
-        assert!(p.exists(), "YEAN_SAMPLE_EPUB does not exist: {epub_path}");
+        assert!(p.exists(), "SHUYU_SAMPLE_EPUB does not exist: {epub_path}");
         let insp = inspect_local_file(p).expect("inspect real epub failed");
         let manifest = load_epub_manifest(p).expect("load real epub manifest failed");
         assert!(!manifest.spine.is_empty(), "real epub spine is empty");
@@ -710,9 +710,9 @@ fn test_real_nextcloud_samples_if_env_set() {
         );
     }
 
-    if let Ok(pdf_path) = std::env::var("YEAN_SAMPLE_PDF") {
+    if let Ok(pdf_path) = std::env::var("SHUYU_SAMPLE_PDF") {
         let p = Path::new(&pdf_path);
-        assert!(p.exists(), "YEAN_SAMPLE_PDF does not exist: {pdf_path}");
+        assert!(p.exists(), "SHUYU_SAMPLE_PDF does not exist: {pdf_path}");
         let insp = inspect_local_file(p).expect("inspect real pdf failed");
         println!(
             "[REAL PDF] file={} | title={:?} | author={:?} | key={:?} ({:?}) | dir={:?} | pages={:?} | incomplete={}",

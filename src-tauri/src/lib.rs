@@ -215,5 +215,5 @@ pub fn run() {
             backend_adapter::stage3::resolve_sync_conflict,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Yean Reader");
+        .expect("error while running Shuyu");
 }

@@ -12,11 +12,11 @@ use crate::store::now_utc_iso;
 use crate::{CoreError, ReaderStore};
 
 pub const GITHUB_OWNER: &str = "phillui-37";
-pub const GITHUB_REPO: &str = "ebook-reader";
+pub const GITHUB_REPO: &str = "shuyu";
 pub const GITHUB_LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/phillui-37/ebook-reader/releases/latest";
+    "https://api.github.com/repos/phillui-37/shuyu/releases/latest";
 pub const GITHUB_RELEASES_PAGE_URL: &str =
-    "https://github.com/phillui-37/ebook-reader/releases";
+    "https://github.com/phillui-37/shuyu/releases";
 pub const UPDATE_CHECK_COOLDOWN_SECS: i64 = 24 * 60 * 60;
 
 const SETTING_ETAG: &str = "update_check_etag";
@@ -304,9 +304,9 @@ pub fn select_platform_asset(
     };
 
     match (os, cpu, portable) {
-        ("windows", "x64", true) => pick(&|n| n == "yean-reader-win-x64-portable.zip")
+        ("windows", "x64", true) => pick(&|n| n == "shuyu-win-x64-portable.zip")
             .or_else(|| pick(&|n| n.ends_with(".zip") && n.contains("portable") && has_x64_token(n))),
-        ("windows", "arm64", true) => pick(&|n| n == "yean-reader-win-arm64-portable.zip")
+        ("windows", "arm64", true) => pick(&|n| n == "shuyu-win-arm64-portable.zip")
             .or_else(|| pick(&|n| n.ends_with(".zip") && n.contains("portable") && has_arm64_token(n))),
         ("windows", "x64", false) => {
             pick(&|n| n.ends_with(".msi") && has_x64_token(n) && !has_arm64_token(n))
@@ -320,10 +320,10 @@ pub fn select_platform_asset(
                 .or_else(|| pick(&|n| n.ends_with(".appimage") && !has_arm64_token(n)))
         }
         ("linux", "arm64", _) => pick(&|n| n.ends_with(".appimage") && has_arm64_token(n)),
-        ("android", "arm64", _) => pick(&|n| n == "yean-reader-android-arm64-release.apk")
+        ("android", "arm64", _) => pick(&|n| n == "shuyu-android-arm64-release.apk")
             .or_else(|| pick(&|n| n.ends_with(".apk") && has_arm64_token(n) && n.contains("release")))
             .or_else(|| pick(&|n| n.ends_with(".apk") && has_arm64_token(n))),
-        ("android", "x64", _) => pick(&|n| n == "yean-reader-android-x86_64-release.apk")
+        ("android", "x64", _) => pick(&|n| n == "shuyu-android-x86_64-release.apk")
             .or_else(|| pick(&|n| n.ends_with(".apk") && has_x64_token(n) && n.contains("release")))
             .or_else(|| pick(&|n| n.ends_with(".apk") && has_x64_token(n))),
         _ => None,
@@ -541,7 +541,7 @@ pub fn check_for_update_with_endpoint(
     let send = |etag: Option<&str>| {
         let mut req = client
             .get(endpoint_url)
-            .header(USER_AGENT, format!("yean-reader/{current_version}"))
+            .header(USER_AGENT, format!("shuyu/{current_version}"))
             .header(ACCEPT, "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
         if let Some(tag) = etag {

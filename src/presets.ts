@@ -276,7 +276,7 @@ export function findCheck(
 export function buildStage1MarkdownReport(boot: BootstrapState): string {
   const generatedAt = new Date().toISOString();
   const lines: string[] = [
-    "# 頁岸閱讀器 · Stage 1 WebView 驗收報告",
+    "# Shuyu · Stage 1 WebView 驗收報告",
     "",
     `- 匯出時間：\`${generatedAt}\``,
     `- 執行環境：\`${boot.platform}\` / \`${boot.arch}\` · ${boot.portable ? "Portable 免安裝模式" : "標準安裝模式"}`,
@@ -330,7 +330,7 @@ export function buildStage1JsonReport(boot: BootstrapState): string {
   );
   return JSON.stringify(
     {
-      schema: "yean-reader-stage1-report/v1",
+      schema: "shuyu-stage1-report/v1",
       generatedAt: new Date().toISOString(),
       runtime: {
         platform: boot.platform,

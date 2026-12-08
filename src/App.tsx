@@ -164,7 +164,7 @@ function Shell() {
             <span class="mark" aria-hidden="true">
               ◧
             </span>{" "}
-            頁岸
+            Shuyu
           </span>
           <Show when={!isReaderMode() && activeTabLabel()}>
             <span class="masthead-current">{activeTabLabel()}</span>
@@ -245,7 +245,7 @@ function Shell() {
             </div>
             <div class="runtime-actions">
               <small>
-                頁岸閱讀器 v{state.boot.appVersion || "0.1.0"} · Wabi-sabi 侘寂排印
+                Shuyu v{state.boot.appVersion || "0.1.0"} · Wabi-sabi 侘寂排印
               </small>
               <button
                 type="button"

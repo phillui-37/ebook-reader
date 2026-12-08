@@ -670,6 +670,6 @@ test("release version check passes on repo and rejects manifest/tag drift", () =
 test("mock check_for_update returns noRelease and open_external_url enforces https", async () => {
   const result = await ipc.checkForUpdate(true);
   assert.equal(result.status, "noRelease");
-  assert.ok(result.releaseUrl.startsWith("https://github.com/phillui-37/ebook-reader/releases"));
-  await assert.rejects(ipc.openExternalUrl("http://github.com/phillui-37/ebook-reader/releases"), /HTTPS/);
+  assert.ok(result.releaseUrl.startsWith("https://github.com/phillui-37/shuyu/releases"));
+  await assert.rejects(ipc.openExternalUrl("http://github.com/phillui-37/shuyu/releases"), /HTTPS/);
 });

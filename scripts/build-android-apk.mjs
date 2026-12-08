@@ -51,7 +51,7 @@ export function resolveAndroidTargetSpec(abi, mode) {
   throw new Error("Unsupported Android ABI: " + abi);
 }
 
-export function extractWindowsSymlinkFallbackSource(platform, output, expectedFilename = "libyean_reader_lib.so") {
+export function extractWindowsSymlinkFallbackSource(platform, output, expectedFilename = "libshuyu_lib.so") {
   if (platform !== "win32") return undefined;
   const match = output.match(/Failed to create a symbolic link from "([^"]+)" to file "([^"]+)"/i);
   if (!match) return undefined;
@@ -330,7 +330,7 @@ async function buildAndroidApk({ abi, mode }) {
     const jniDir = path.join(gradleDir, "app", "src", "main", "jniLibs", spec.jniAbiDir);
     fs.mkdirSync(jniDir, { recursive: true });
 
-    const destSo = path.join(jniDir, "libyean_reader_lib.so");
+    const destSo = path.join(jniDir, "libshuyu_lib.so");
     fs.rmSync(destSo, { force: true });
     fs.copyFileSync(builtSo, destSo);
 
@@ -354,7 +354,7 @@ async function buildAndroidApk({ abi, mode }) {
   const apkSource = path.join(output, apkName);
   const artifactDir = path.join(repoRoot, "artifacts");
   fs.mkdirSync(artifactDir, { recursive: true });
-  const dest = path.join(artifactDir, "yean-reader-android-" + spec.abi + "-" + mode + ".apk");
+  const dest = path.join(artifactDir, "shuyu-android-" + spec.abi + "-" + mode + ".apk");
   fs.copyFileSync(apkSource, dest);
   console.log("Created APK: " + dest + (mode === "release" && !signing ? " (unsigned)" : ""));
 }

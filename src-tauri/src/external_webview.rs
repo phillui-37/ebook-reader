@@ -189,7 +189,7 @@ mod desktop {
                 }
             })
             .on_document_title_changed(move |webview, title| {
-                if let Some(rest) = title.strip_prefix("__YEAN_IPC__") {
+                if let Some(rest) = title.strip_prefix("__SHUYU_IPC__") {
                     if let Some((request_id, payload)) = rest.split_once(':') {
                         if let Ok(mut waiting) = pending.lock() {
                             if let Some(sender) = waiting.remove(request_id) {
@@ -199,7 +199,7 @@ mod desktop {
                         }
                     }
                 }
-                if title.starts_with("__YEAN_IPC__") { return; }
+                if title.starts_with("__SHUYU_IPC__") { return; }
                 let live_url = webview.url().map(|u| u.to_string()).unwrap_or_default();
                 let _ = app_for_title.emit_to(
                     "main",
@@ -287,7 +287,7 @@ mod desktop {
         let _pending_request = PendingRequest { state: &state, id: request_id.clone() };
         let req_id_json = serde_json::to_string(&request_id).map_err(|e| e.to_string())?;
         let wrapped = format!(
-            "(async()=>{{const __id={req_id_json};const __previous=document.title;const __old=__previous.startsWith('__YEAN_IPC__')?window.__yean_original_title||'':__previous;window.__yean_original_title=__old;try{{const __v=await (\n{script}\n);document.title='__YEAN_IPC__'+__id+':'+JSON.stringify({{ok:true,data:__v}});}}catch(__e){{document.title='__YEAN_IPC__'+__id+':'+JSON.stringify({{ok:false,error:String(__e&&__e.message?__e.message:__e)}});}}setTimeout(()=>{{if(document.title.startsWith('__YEAN_IPC__'+__id+':'))document.title=__old;}},35);}})()"
+            "(async()=>{{const __id={req_id_json};const __previous=document.title;const __old=__previous.startsWith('__SHUYU_IPC__')?window.__shuyu_original_title||'':__previous;window.__shuyu_original_title=__old;try{{const __v=await (\n{script}\n);document.title='__SHUYU_IPC__'+__id+':'+JSON.stringify({{ok:true,data:__v}});}}catch(__e){{document.title='__SHUYU_IPC__'+__id+':'+JSON.stringify({{ok:false,error:String(__e&&__e.message?__e.message:__e)}});}}setTimeout(()=>{{if(document.title.startsWith('__SHUYU_IPC__'+__id+':'))document.title=__old;}},35);}})()"
         );
         webview.eval(&wrapped).map_err(|e| e.to_string())?;
 
@@ -490,7 +490,7 @@ async fn read_page_snapshot(app: &AppHandle) -> Result<PageSnapshot, String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
     // Native title-change events carry bounded payloads, so a full page needs multiple frames.
-    let key = format!("__yean_snapshot_{}", uuid::Uuid::new_v4().simple());
+    let key = format!("__shuyu_snapshot_{}", uuid::Uuid::new_v4().simple());
     let begin = format!(
         r#"(() => {{
             const bytes = new TextEncoder().encode(document.documentElement.outerHTML);

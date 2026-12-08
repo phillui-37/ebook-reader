@@ -1,9 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Yean Reader",
-  "mainBinaryName": "yean-reader",
+  "productName": "Shuyu",
+  "mainBinaryName": "shuyu",
   "version": "0.1.0",
-  "identifier": "xyz.kgy.yeanreader",
+  "identifier": "xyz.kgyproduction.shuyu",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "頁岸閱讀器",
+        "title": "Shuyu",
         "width": 1200,
         "height": 820,
         "minWidth": 360,

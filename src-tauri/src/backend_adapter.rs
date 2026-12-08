@@ -1224,7 +1224,7 @@ mod tests {
             RecoveryConfirmation { confirmed: false, candidate_hash: None, source_revision: None, verified_fresh: false, cached_etag: Some("\"etag-v1\""), cached_size: Some(128), expected_etag: None, expected_size: None },
         ).unwrap();
         assert!(stale_recovery.preview.is_some());
-        let sync_dir = std::env::temp_dir().join(format!("yean-sync-placeholder-{}", uuid::Uuid::new_v4()));
+        let sync_dir = std::env::temp_dir().join(format!("shuyu-sync-placeholder-{}", uuid::Uuid::new_v4()));
         let adapter_a = reader_core::sync::DirectorySyncAdapter::new("dir", sync_dir.clone());
         reader_core::sync::sync_with_adapter(&store, &adapter_a, "dev-a").unwrap();
         let mut store_b = ReaderStore::open(Path::new(":memory:"), None).unwrap();
