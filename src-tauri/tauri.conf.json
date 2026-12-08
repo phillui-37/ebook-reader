@@ -3,7 +3,7 @@
   "productName": "Shuyu",
   "mainBinaryName": "shuyu",
   "version": "0.1.0",
-  "identifier": "xyz.kgy.shuyu",
+  "identifier": "xyz.kgyproduction.shuyu",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",

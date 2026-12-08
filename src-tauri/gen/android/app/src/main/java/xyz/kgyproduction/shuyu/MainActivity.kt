@@ -1,11 +1,11 @@
-package xyz.kgy.shuyu
+package xyz.kgyproduction.shuyu
 
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
-import xyz.kgy.shuyu.externalwebview.ExternalWebViewPlugin
+import xyz.kgyproduction.shuyu.externalwebview.ExternalWebViewPlugin
 
 class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
