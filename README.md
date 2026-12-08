@@ -15,7 +15,7 @@
 
 - 在「開啟／加入書籍與來源」貼上或匯入規則 JSON，按「驗證規則」，再用樣本網址及 HTML 試跑。從外部閱讀器按「網站規則」，可用「現開頁面試跑」測試草稿，並返回同一頁。
 - 驗證通過後按「套用更新」。每次更新都保存前一版，匯出保留目前規則的原始 JSON。
-- 閱讀工具會顯示目前頁面的提取狀態和觀測版面。登入受限、缺欄位、未匹配及沒有閱讀錨點時，保留已存進度。版面接受記錄依提供方、平台及單頁／雙頁模式保存。
+- 閱讀工具會顯示目前頁面的提取狀態和觀測版面。登入受限、缺欄位、未匹配及沒有閱讀錨點時，保留已存進度。在 dev-stage build 下，驗收矩陣、快速驗收標記與版面接受記錄會編譯啟用，並可透過 WebDAV／共享資料夾同步至獨立子目錄 `dev-checks/manual-checks-v1.json`（不影響 `progress-v1.json`）；正式 release build 預設會透過 compile-time flag（`SHUYU_DEV_CHECKS=0`）完全移除相關頁面與指令。
 - Bilinovel 會核對捲動後實際可見的首行。若文字有變或頁面無法捲到已存位置，會顯示已回到章節。Kindle Location 只由可見的閱讀進度指示器驗證。Kindle Cloud Reader 無法驗證跳轉時，可在站內跳到已存 Location，再開閱讀工具確認。跨裝置進度可帶上章節或 Kindle ASIN 及閱讀位置。登入各自在裝置的 WebView 完成。
 
 ## 快速啟動
@@ -40,9 +40,10 @@ npm run ci:check
 # 單獨執行 Solid 2.0 嚴格 lint（禁止所有 Solid 1.9 語法／API）
 npm run lint
 
-# 建置桌面執行檔（Release）
+# 建置桌面執行檔（Release；需要 dev-stage 驗收分頁時可設 SHUYU_DEV_CHECKS=1）
 cargo build --release --manifest-path src-tauri/Cargo.toml
 cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
+SHUYU_DEV_CHECKS=0 cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
 ```
 
 ### Platform packages

@@ -541,6 +541,12 @@ export async function mockInvoke(cmd: string, args: any): Promise<unknown> {
     case "get_sync_state": return stage3.summary(args.targetId);
     case "set_sync_offline": return stage3.setOffline(args.offline, args.targetId ?? undefined);
     case "sync_now": return stage3.sync(args);
+    case "sync_manual_checks": {
+      const outcome = stage3.syncManualChecks(args, state.stage1Checks, state.spreadAcceptances);
+      state.stage1Checks = clone(outcome.stage1Checks);
+      state.spreadAcceptances = clone(outcome.spreadAcceptances);
+      return outcome;
+    }
     case "resolve_sync_conflict": return stage3.resolve(args.targetId, args.conflictId, args.revision, args.choice);
     case "get_bootstrap_state":
       return clone(state);

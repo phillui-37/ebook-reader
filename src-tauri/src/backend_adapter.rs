@@ -2,11 +2,15 @@ pub(crate) mod stage3;
 
 use crate::external_webview;
 use reader_core::{
-    cache::BookCache, local, rules, scripts, BootstrapState, CandidateMatch, CheckStatus, EpubChapterPayload,
-    EpubManifestPayload, ExportedSiteProfile, ProfileValidationResult, ProviderSpreadAcceptance, SpreadMode,
+    cache::BookCache, local, rules, scripts, BootstrapState, CandidateMatch, EpubChapterPayload,
+    EpubManifestPayload, ExportedSiteProfile, ProfileValidationResult,
     LocalBookOpenResult, LocalFormat, LocalInspectionResponse, ProbeResult, ReaderStore,
     ReaderSettings, ReadingDirection, RestoreMethod, RestoreOutcome, SiteProfileSummary, SourcePosition,
-    Stage1Capability, Stage1CheckRecord, UpdateCheckResult, UpsertSourceInput, WorkStatus, WorkSummary,
+    UpdateCheckResult, UpsertSourceInput, WorkStatus, WorkSummary,
+};
+#[cfg(dev_checks)]
+use reader_core::{
+    CheckStatus, ProviderSpreadAcceptance, SpreadMode, Stage1Capability, Stage1CheckRecord,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -193,6 +197,11 @@ pub fn get_bootstrap_state(adapter: State<'_, BackendAdapter>) -> Result<Bootstr
         )
         .map_err(|e| e.to_string())?;
     state.app_version = env!("CARGO_PKG_VERSION").to_string();
+    #[cfg(not(dev_checks))]
+    {
+        state.stage1_checks.clear();
+        state.spread_acceptances.clear();
+    }
     Ok(state)
 }
 
@@ -210,6 +219,11 @@ pub fn save_reader_settings(
         &adapter.data_dir,
     ).map_err(|e| e.to_string())?;
     state.app_version = env!("CARGO_PKG_VERSION").to_string();
+    #[cfg(not(dev_checks))]
+    {
+        state.stage1_checks.clear();
+        state.spread_acceptances.clear();
+    }
     Ok(state)
 }
 
@@ -258,6 +272,7 @@ pub async fn test_live_site_profile(
     rules::evaluate_html(&profile_json, &url, &html).map_err(|e| e.to_string())
 }
 
+#[cfg(dev_checks)]
 #[tauri::command]
 pub fn set_provider_spread_acceptance(
     provider_id: String, platform: String, mode: SpreadMode, accepted: bool,
@@ -434,6 +449,7 @@ pub fn detach_source(
     store.detach_source(&source_id).map_err(|e| e.to_string())
 }
 
+#[cfg(dev_checks)]
 #[tauri::command]
 pub fn save_stage1_check(
     platform: String,

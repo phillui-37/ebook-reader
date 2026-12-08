@@ -11,6 +11,11 @@ on:
         options:
           - github-hosted
           - self-hosted-mbp
+      enable_dev_checks:
+        description: "Include dev-stage checklist & WebDAV check sync (workflow_dispatch only; always off on tagged releases)"
+        type: boolean
+        required: false
+        default: false
   push:
     tags: ['v*']
 
@@ -21,11 +26,23 @@ jobs:
   verify-version:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      dev_checks: ${{ steps.flags.outputs.dev_checks }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 26
+      - name: Resolve build feature flags
+        id: flags
+        env:
+          INPUT_ENABLE_DEV_CHECKS: ${{ inputs.enable_dev_checks }}
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_ENABLE_DEV_CHECKS}" == "true" ]]; then
+            echo "dev_checks=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "dev_checks=0" >> "$GITHUB_OUTPUT"
+          fi
       - name: Verify manifest versions match release tag
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
@@ -38,6 +55,8 @@ jobs:
     needs: [verify-version]
     runs-on: windows-2025
     timeout-minutes: 40
+    env:
+      SHUYU_DEV_CHECKS: ${{ needs.verify-version.outputs.dev_checks }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -49,6 +68,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - run: npm ci
       - run: npm run tauri -- build --ci --target x86_64-pc-windows-msvc --bundles msi
+      - run: npm run check:dev-checks-gate
       - run: npm run package:win-portable:x64
       - uses: actions/upload-artifact@v4
         with:
@@ -63,6 +83,8 @@ jobs:
     needs: [verify-version]
     runs-on: windows-2025
     timeout-minutes: 40
+    env:
+      SHUYU_DEV_CHECKS: ${{ needs.verify-version.outputs.dev_checks }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -74,6 +96,7 @@ jobs:
           targets: aarch64-pc-windows-msvc
       - run: npm ci
       - run: npm run tauri -- build --ci --target aarch64-pc-windows-msvc --bundles msi
+      - run: npm run check:dev-checks-gate
       - run: npm run package:win-portable:arm64
       - uses: actions/upload-artifact@v4
         with:
@@ -89,6 +112,8 @@ jobs:
     if: github.repository == 'phillui-37/shuyu'
     runs-on: [self-hosted, Linux, X64, xps, linux-x64]
     timeout-minutes: 40
+    env:
+      SHUYU_DEV_CHECKS: ${{ needs.verify-version.outputs.dev_checks }}
     steps:
       - uses: actions/checkout@v4
       - name: Build Linux x64 AppImage in XPS Podman container
@@ -103,11 +128,13 @@ jobs:
             -e npm_config_cache=/npm-cache \
             -e HOME=/tmp \
             -e APPIMAGE_EXTRACT_AND_RUN=1 \
+            -e SHUYU_DEV_CHECKS="$SHUYU_DEV_CHECKS" \
             localhost/ci-tauri-linux-android:latest \
             bash -lc '
               set -euo pipefail
               npm ci
               npm run tauri -- build --ci --target x86_64-unknown-linux-gnu --bundles appimage
+              npm run check:dev-checks-gate
             '
       - uses: actions/upload-artifact@v4
         with:
@@ -122,6 +149,8 @@ jobs:
     if: ${{ !(github.repository == 'phillui-37/shuyu' && github.event_name == 'workflow_dispatch' && inputs.macos_runner == 'self-hosted-mbp') }}
     runs-on: macos-15
     timeout-minutes: 40
+    env:
+      SHUYU_DEV_CHECKS: ${{ needs.verify-version.outputs.dev_checks }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -133,6 +162,7 @@ jobs:
           targets: aarch64-apple-darwin
       - run: npm ci
       - run: npm run tauri -- build --ci --target aarch64-apple-darwin --bundles dmg
+      - run: npm run check:dev-checks-gate
       - uses: actions/upload-artifact@v4
         with:
           name: macos-arm64
@@ -146,6 +176,8 @@ jobs:
     if: ${{ github.repository == 'phillui-37/shuyu' && github.event_name == 'workflow_dispatch' && inputs.macos_runner == 'self-hosted-mbp' }}
     runs-on: [self-hosted, macOS, ARM64, mbp, macos-arm64]
     timeout-minutes: 40
+    env:
+      SHUYU_DEV_CHECKS: ${{ needs.verify-version.outputs.dev_checks }}
     steps:
       - uses: actions/checkout@v4
       - name: Build macOS ARM64 DMG on local MacBook Pro
@@ -155,6 +187,7 @@ jobs:
           export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
           npm ci
           npm run tauri -- build --ci --target aarch64-apple-darwin --bundles dmg
+          npm run check:dev-checks-gate
       - uses: actions/upload-artifact@v4
         with:
           name: macos-arm64

@@ -1,6 +1,10 @@
 use super::{find_candidates, recover_source, BackendAdapter, RecoveryConfirmation};
 use reader_core::cache::CacheResult;
 use reader_core::sync::{self, ConflictChoice, DirectorySyncAdapter, SyncOutcome, SyncStateSummary, WebDavSyncAdapter};
+#[cfg(dev_checks)]
+use reader_core::sync::{
+    DirectoryManualChecksAdapter, ManualChecksSyncOutcome, WebDavManualChecksAdapter,
+};
 use reader_core::webdav::WebDavClient;
 use reader_core::{
     local, CoreError, DavAccountInput, DavAccountPublic, DavAccountPurpose, DavConnectionStatus,
@@ -539,6 +543,38 @@ pub async fn sync_now(
             works: store.list_works().map_err(ipc_error)?,
         })
     }).await
+}
+
+#[cfg(dev_checks)]
+#[tauri::command]
+pub async fn sync_manual_checks(
+    backend: SyncBackend,
+    account_id: Option<String>,
+    directory_path: Option<String>,
+    adapter: State<'_, BackendAdapter>,
+) -> Result<ManualChecksSyncOutcome, String> {
+    run(&adapter, move |store, data_dir| {
+        check_online(&store).map_err(ipc_error)?;
+        match backend {
+            SyncBackend::Webdav => {
+                let id = account_id
+                    .as_deref()
+                    .ok_or_else(|| ipc_error(CoreError::NotFound("WebDAV account".into())))?;
+                let dav = client_for_purpose(&store, id, DavAccountPurpose::Sync).map_err(ipc_error)?;
+                let checks_adapter = WebDavManualChecksAdapter::new(dav).map_err(ipc_error)?;
+                sync::sync_manual_checks_with_adapter(&store, &checks_adapter)
+            }
+            SyncBackend::Directory => {
+                let directory = directory_path
+                    .filter(|path| !path.trim().is_empty())
+                    .map_or_else(|| data_dir.join("sync-test-dir"), PathBuf::from);
+                let checks_adapter = DirectoryManualChecksAdapter::new(directory);
+                sync::sync_manual_checks_with_adapter(&store, &checks_adapter)
+            }
+        }
+        .map_err(ipc_error)
+    })
+    .await
 }
 
 #[derive(Serialize)]
