@@ -15,7 +15,18 @@ import {
 import { ipc } from "../ipc.ts";
 import { LocalReaderEngine } from "../reader/localReaderEngine.ts";
 import type { LocalBookOpenResult, SourcePosition } from "../types.ts";
-import { parsePortableArgs, stagePortable } from "../../scripts/package-win-portable.mjs";
+import {
+  parsePortableArgs,
+  resolvePortableReleaseExe,
+  stagePortable,
+} from "../../scripts/package-win-portable.mjs";
+import {
+  buildTauriWinArgs,
+  findBuiltMsi,
+  parseWinBuildArgs,
+  resolveWinDevChecksEnv,
+  resolveWinTargetSpec,
+} from "../../scripts/build-win.mjs";
 import {
   extractWindowsSymlinkFallbackSource,
   parseAndroidBuildArgs,
@@ -835,4 +846,114 @@ test("Android debug build uses .debug applicationIdSuffix for side-by-side coexi
   assert.match(mainStrings, /<string name="app_name">"Shuyu"<\/string>/);
   assert.match(debugStrings, /<string name="app_name">"Shuyu Debug"<\/string>/);
   assert.match(debugStrings, /<string name="main_activity_title">"Shuyu Debug"<\/string>/);
+});
+
+test("Windows build script parses arguments, resolves SHUYU_DEV_CHECKS, builds Tauri args, and finds MSI", () => {
+  assert.deepEqual(parseWinBuildArgs([]), {
+    arch: "x64",
+    bundle: "all",
+    devChecks: undefined,
+    targetDir: undefined,
+    ci: false,
+  });
+  assert.deepEqual(
+    parseWinBuildArgs(["--arch", "arm64", "--bundle", "portable", "--dev-checks", "--target-dir", "custom-target", "--ci"]),
+    {
+      arch: "arm64",
+      bundle: "portable",
+      devChecks: true,
+      targetDir: path.resolve("custom-target"),
+      ci: true,
+    },
+  );
+  assert.equal(parseWinBuildArgs(["--no-dev-checks"]).devChecks, false);
+  assert.throws(() => parseWinBuildArgs(["--dev-checks", "--no-dev-checks"]), /Usage:/);
+  assert.throws(() => parseWinBuildArgs(["--arch", "x86"]), /Usage:/);
+  assert.throws(() => parseWinBuildArgs(["--bundle", "nsis"]), /Usage:/);
+  assert.throws(() => parseWinBuildArgs(["--target-dir"]), /Usage:/);
+  assert.throws(() => parseWinBuildArgs(["--unknown"]), /Usage:/);
+
+  const x64Spec = resolveWinTargetSpec("x64");
+  const arm64Spec = resolveWinTargetSpec("arm64");
+  assert.deepEqual(x64Spec, { arch: "x64", rustTriple: "x86_64-pc-windows-msvc" });
+  assert.deepEqual(arm64Spec, { arch: "arm64", rustTriple: "aarch64-pc-windows-msvc" });
+
+  assert.equal(resolveWinDevChecksEnv(undefined, {}), "0");
+  assert.equal(resolveWinDevChecksEnv(undefined, { SHUYU_DEV_CHECKS: "1" }), "1");
+  assert.equal(resolveWinDevChecksEnv(undefined, { SHUYU_DEV_CHECKS: "true" }), "1");
+  assert.equal(resolveWinDevChecksEnv(false, { SHUYU_DEV_CHECKS: "1" }), "0");
+  assert.equal(resolveWinDevChecksEnv(true, { SHUYU_DEV_CHECKS: "0" }), "1");
+
+  assert.deepEqual(buildTauriWinArgs(x64Spec, { bundle: "all", ci: false }), [
+    "build", "--target", "x86_64-pc-windows-msvc", "--bundles", "msi",
+  ]);
+  assert.deepEqual(buildTauriWinArgs(arm64Spec, { bundle: "msi", ci: true }), [
+    "build", "--ci", "--target", "aarch64-pc-windows-msvc", "--bundles", "msi",
+  ]);
+  assert.deepEqual(buildTauriWinArgs(x64Spec, { bundle: "portable", ci: false }), [
+    "build", "--target", "x86_64-pc-windows-msvc", "--no-bundle",
+  ]);
+  assert.deepEqual(buildTauriWinArgs(x64Spec, { bundle: "none", ci: true }), [
+    "build", "--ci", "--target", "x86_64-pc-windows-msvc", "--no-bundle",
+  ]);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "shuyu-msi-test-"));
+  try {
+    assert.throws(() => findBuiltMsi(root, "0.2.0"), /No \.msi installer found/);
+    const oldMsi = path.join(root, "Shuyu_0.1.0_x64_en-US.msi");
+    const newMatch = path.join(root, "Shuyu_0.2.0_x64_en-US.msi");
+    const newerWrongVer = path.join(root, "Shuyu_0.3.0_x64_en-US.msi");
+    fs.writeFileSync(oldMsi, "old");
+    fs.writeFileSync(newMatch, "match");
+    fs.writeFileSync(newerWrongVer, "other");
+    fs.utimesSync(oldMsi, new Date(1000), new Date(1000));
+    fs.utimesSync(newMatch, new Date(2000), new Date(2000));
+    fs.utimesSync(newerWrongVer, new Date(3000), new Date(3000));
+    assert.equal(findBuiltMsi(root, "0.2.0"), newMatch);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("portable binary resolution checks PE architecture and prefers the newest matching binary", () => {
+  const makeFakePe = (filePath: string, machine: number, mtimeMs: number) => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const bytes = new Uint8Array(0x88);
+    const view = new DataView(bytes.buffer);
+    bytes[0] = 0x4d; // 'M'
+    bytes[1] = 0x5a; // 'Z'
+    view.setUint32(60, 0x80, true);
+    view.setUint32(0x80, 0x4550, true);
+    view.setUint16(0x84, machine, true);
+    fs.writeFileSync(filePath, bytes);
+    const t = new Date(mtimeMs);
+    fs.utimesSync(filePath, t, t);
+  };
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "shuyu-win-exe-test-"));
+  try {
+    assert.throws(() => resolvePortableReleaseExe(root, "x64"), /Release executable not found/);
+
+    const x64TripleExe = path.join(root, "x86_64-pc-windows-msvc", "release", "shuyu.exe");
+    const arm64TripleExe = path.join(root, "aarch64-pc-windows-msvc", "release", "shuyu.exe");
+    const nativeExe = path.join(root, "release", "shuyu.exe");
+
+    // Triple-only
+    makeFakePe(x64TripleExe, 0x8664, 1000);
+    assert.equal(resolvePortableReleaseExe(root, "x64"), x64TripleExe);
+
+    // Newer matching native binary beats older triple binary
+    makeFakePe(nativeExe, 0x8664, 5000);
+    assert.equal(resolvePortableReleaseExe(root, "x64"), nativeExe);
+
+    // arm64 selects matching arm64 triple over newer x64 native binary
+    makeFakePe(arm64TripleExe, 0xaa64, 2000);
+    assert.equal(resolvePortableReleaseExe(root, "arm64"), arm64TripleExe);
+
+    // Native-only fallback when triple is absent
+    fs.rmSync(x64TripleExe);
+    assert.equal(resolvePortableReleaseExe(root, "x64"), nativeExe);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

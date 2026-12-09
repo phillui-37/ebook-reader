@@ -23,7 +23,7 @@
 ### 前置需求
 - Rust `1.90+`（`cargo` / `rustc`）
 - Node.js `26` 與 `npm`
-- Windows：WebView2 Runtime（Windows 11 內建）
+- Windows：Visual Studio Build Tools（C++ / MSVC 工具鏈；交叉編譯 ARM64 另需安裝 ARM64 C++ 元件）、WebView2 Runtime（Windows 11 內建）、PowerShell 7（`pwsh`）與系統內建 `tar.exe`（打包 MSI 時 Tauri 會自動下載 WiX Tools）
 - Linux：WebKitGTK 4.1（`webkit2gtk-4.1`）
 - macOS：Apple Silicon macOS（`WKWebView` 內建）
 - Android：Android SDK + NDK + Emulator（如 `ReaderPixelFold_API35`）
@@ -40,24 +40,44 @@ npm run ci:check
 # 單獨執行 Solid 2.0 嚴格 lint（禁止所有 Solid 1.9 語法／API）
 npm run lint
 
-# 建置桌面執行檔（Release；需要 dev-stage 驗收分頁時可設 SHUYU_DEV_CHECKS=1）
+# 建置桌面執行檔（須先執行 npm run build 產出 dist/；完整 Windows 安裝檔與可攜版請用 npm run build:win:x64）
+npm run build
 cargo build --release --manifest-path src-tauri/Cargo.toml
 cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
+# POSIX (bash/zsh)
 SHUYU_DEV_CHECKS=0 cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline
+```
+
+```powershell
+# Windows (PowerShell 7) 檢查關閉 dev-stage 驗收分頁的 Tauri host 編譯
+$env:SHUYU_DEV_CHECKS = "0"; try { cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline } finally { Remove-Item Env:SHUYU_DEV_CHECKS -ErrorAction SilentlyContinue }
 ```
 
 ### Platform packages
 
 Run each desktop build on its packaging OS. Install the relevant Rust target with `rustup target add <target>` first.
 
+```powershell
+# Windows one-step build (builds Release MSI + portable ZIP, verifies dev-checks gate, copies outputs to artifacts/)
+npm run build:win:x64
+npm run build:win:arm64
+
+# Windows variants (portable only, dev-stage build, custom Cargo target dir, or PowerShell 7 wrapper)
+npm run build:win:x64 -- --bundle portable
+npm run build:win:x64 -- --dev-checks
+npm run build:win -- --arch arm64 --target-dir "path/to/target"
+pwsh -NoLogo -NoProfile -File scripts/build-win.ps1 -Arch x64 -Bundle all
+```
+
 ```bash
-# Windows MSI and portable ZIP (run the matching build before packaging)
+# Windows two-step commands (used by CI or custom Tauri/portable workflows)
 npm run tauri -- build --target x86_64-pc-windows-msvc --bundles msi
 npm run package:win-portable:x64
 npm run tauri -- build --target aarch64-pc-windows-msvc --bundles msi
 npm run package:win-portable:arm64
-# Optional Cargo target root
+# Optional Cargo target root or PowerShell portable entry point
 npm run package:win-portable -- --arch arm64 --target-dir "path/to/target"
+# pwsh -NoLogo -NoProfile -File scripts/package-win-portable.ps1 -Arch x64
 
 # Linux x64 AppImage
 npm run tauri -- build --target x86_64-unknown-linux-gnu --bundles appimage
@@ -72,6 +92,6 @@ npm run package:android-apk:x86_64 -- --mode release
 npm run package:android-apk:arm64 -- --mode release
 ```
 
-Desktop installers are under `src-tauri/target/<target>/release/bundle/`. Portable ZIPs and APKs are under `artifacts/`. The default portable command targets x64 and the default Android command builds an x86_64 debug APK. The PowerShell portable entry point accepts the same options.
+Desktop installers are under `src-tauri/target/<target>/release/bundle/`. Windows `build:win` also copies MSI installers to `artifacts/Shuyu_<version>_<arch>_en-US.msi`, and portable ZIPs (`artifacts/shuyu-win-<arch>-portable.zip`) and APKs are written under `artifacts/`. The default Windows build/portable command targets x64 (`SHUYU_DEV_CHECKS=0` by default in `build:win`) and the default Android command builds an x86_64 debug APK. Both `scripts/build-win.ps1` and `scripts/package-win-portable.ps1` forward PowerShell parameters to their `.mjs` entry points.
 
-Set `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` together to sign a release APK. Debug builds ignore release signing variables. Local release builds without signing variables yield unsigned APKs. The release workflow uses `ANDROID_KEYSTORE_BASE64` and the three signing credentials from GitHub Actions Secrets, or packages debug APKs when no signing secrets are configured. Manual workflow runs upload artifacts. Matching `v*` tags also attach them to the GitHub release.
+Set `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` together to sign a release APK. Debug builds ignore release signing variables. Local release builds without signing variables yield unsigned APKs. On `v*` tags (and manual `workflow_dispatch`), `.github/workflows/release.yml` builds desktop packages (`windows-x64`, `windows-arm64`, `linux-x64`, `macos-arm64`) with `SHUYU_DEV_CHECKS=0` by default (or `enable_dev_checks=true` on `workflow_dispatch`) and publishes `SHA256SUMS-desktop.txt` alongside the GitHub release; signed Android release APKs are built and uploaded separately by the self-hosted release pipeline.

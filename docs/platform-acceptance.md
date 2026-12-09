@@ -4,7 +4,7 @@
 
 Test with an empty app-data directory on each target. Use a scratch library and record the OS, CPU, runtime and artifact name. Open an EPUB, PDF and TXT, use an external child WebView, perform sync, then restart and reopen each saved position. Verify the supplied site profiles load at first start.
 
-- **Windows x64 and ARM64**. Install the matching MSI or extract the matching portable ZIP to a writable directory. Microsoft Edge WebView2 Runtime is required. Check both installer and portable behavior on each architecture.
+- **Windows x64 and ARM64**. Build via `npm run build:win:x64` or `npm run build:win:arm64` (outputs under `artifacts/`). Install the matching MSI or extract the matching portable ZIP to a writable directory. Microsoft Edge WebView2 Runtime is required. Check both installer and portable behavior on each architecture.
 - **Linux x64**. Use a system with WebKitGTK 4.1 and the AppImage's runtime dependencies. Make the AppImage executable and launch it. If the distribution requires FUSE 2 for AppImage mounting, install its compatibility package or use AppImage extraction.
 - **macOS arm64**. On Apple Silicon, mount the DMG, drag Shuyu.app into Applications, eject the DMG, and launch from Applications. WKWebView ships with macOS. Record any Gatekeeper result for the artifact being tested.
 - **Android arm64 and x86_64**. Install the matching APK on an Android 7.0/API 24 or later device with Android System WebView. Build with the Android SDK Platforms 35 through 37, Build Tools, NDK and JDK. Use `adb install <file.apk>` or the package installer. The project acceptance plan starts with the `ReaderPixelFold_API35` emulator and includes arm64 phone, tablet and foldable hardware checks. Verify the signing identity and upgrade behavior when testing a release build.
@@ -28,6 +28,6 @@ Test with an empty app-data directory on each target. Use a scratch library and 
 
 ## Automated verification and manual acceptance
 
-`npm run ci:check` runs Solid 2.0 lint, TypeScript checks, frontend tests, the production build and the offline Rust core test suite. `cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline` checks the Tauri host for the current compiler target. CI runs these commands on Windows and Linux. The release workflow builds and uploads the target artifacts independently.
+`npm run ci:check` runs Solid 2.0 lint, TypeScript checks, frontend tests, the production build and the offline Rust core test suite. `cargo check --manifest-path src-tauri/Cargo.toml --all-targets --offline` checks the Tauri host for the current compiler target. CI runs these commands on Windows, Linux and macOS (plus an Android x86_64 debug APK build on owner runs). The release workflow builds and uploads the target artifacts independently.
 
 Device and live-service acceptance remains a separate gate. Record actual installs, physical fold behavior, the user-selected local book samples, Nextcloud download and two-device sync, and the Bilinovel and Kindle JP login, metadata, save and restore matrix. Record positioning fallbacks and obtain user acceptance where a provider offers lower precision. The original acceptance conditions are in the [reader plan](../reader-plan.md).
