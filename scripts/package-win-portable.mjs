@@ -41,17 +41,38 @@ export function stagePortable(stageDir, releaseExe, profilesDir) {
   return ["shuyu.exe", "portable.marker", "PORTABLE-README.txt", "site-profiles/", ...profiles.map((name) => "site-profiles/" + name)];
 }
 
-function packagePortable({ arch, targetDir }) {
-  const target = targetDir ?? path.resolve(repoRoot, "src-tauri", "target");
-  const tripleExe = path.join(target, triples.get(arch), "release", "shuyu.exe");
-  const nativeExe = path.join(target, "release", "shuyu.exe");
-  const releaseExe = fs.existsSync(tripleExe) ? tripleExe : nativeExe;
-  if (!fs.existsSync(releaseExe)) throw new Error("Release executable not found: " + releaseExe);
-  const header = fs.readFileSync(releaseExe);
-  const pe = header.length >= 64 ? header.readUInt32LE(60) : header.length;
+export function matchesPeArchitecture(filePath, arch) {
   const machine = arch === "arm64" ? 0xaa64 : 0x8664;
-  if (header.toString("ascii", 0, 2) !== "MZ" || pe > header.length - 6 ||
-      header.readUInt32LE(pe) !== 0x4550 || header.readUInt16LE(pe + 4) !== machine) {
+  const header = fs.readFileSync(filePath);
+  const pe = header.length >= 64 ? header.readUInt32LE(60) : header.length;
+  return header.toString("ascii", 0, 2) === "MZ" && pe <= header.length - 6
+    && header.readUInt32LE(pe) === 0x4550 && header.readUInt16LE(pe + 4) === machine;
+}
+
+export function resolvePortableReleaseExe(targetDir, arch) {
+  const triple = triples.get(arch);
+  if (!triple) throw new Error("Unsupported portable architecture: " + arch);
+  const tripleExe = path.join(targetDir, triple, "release", "shuyu.exe");
+  const nativeExe = path.join(targetDir, "release", "shuyu.exe");
+  const existing = [tripleExe, nativeExe].filter((candidate) => fs.existsSync(candidate));
+  if (existing.length === 0) {
+    throw new Error(
+      `Release executable not found at ${tripleExe} or ${nativeExe}. Run "npm run build:win:${arch}" (or "npm run tauri -- build --target ${triple} --bundles msi") first.`,
+    );
+  }
+  if (existing.length === 1) return existing[0];
+  const matching = existing.filter((candidate) => matchesPeArchitecture(candidate, arch));
+  if (matching.length === 0) return tripleExe;
+  if (matching.length === 1) return matching[0];
+  return fs.statSync(nativeExe).mtimeMs > fs.statSync(tripleExe).mtimeMs ? nativeExe : tripleExe;
+}
+
+export function packagePortable({ arch = "x64", targetDir } = {}) {
+  const target = targetDir ?? (process.env.CARGO_TARGET_DIR
+    ? path.resolve(process.env.CARGO_TARGET_DIR)
+    : path.resolve(repoRoot, "src-tauri", "target"));
+  const releaseExe = resolvePortableReleaseExe(target, arch);
+  if (!matchesPeArchitecture(releaseExe, arch)) {
     throw new Error("Executable architecture does not match " + arch + ": " + releaseExe);
   }
 
@@ -72,12 +93,14 @@ function packagePortable({ arch, targetDir }) {
     }
     const zip = path.join(output, zipName);
     fs.renameSync(tempZip, zip);
+    console.log("Packaged binary: " + releaseExe);
     console.log("Created portable archive: " + zip);
+    return { zipPath: zip, releaseExe };
   } finally {
     fs.rmSync(stage, { recursive: true, force: true });
   }
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
   packagePortable(parsePortableArgs(process.argv.slice(2)));
 }
