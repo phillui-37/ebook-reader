@@ -5,7 +5,7 @@ import type { ConflictChoice, SyncConflictRecord, SyncNowInput } from "../types"
 import {
   buildNextcloudDavUrl,
   createOperationScope,
-  DEFAULT_NEXTCLOUD_URL,
+  NEXTCLOUD_URL_PLACEHOLDER,
   DEFAULT_SYNC_HREF,
   formatSyncConflict,
   parseIpcErrorCode,
@@ -19,7 +19,7 @@ function syncAccountFields(account?: DavAccountPublic): SaveDavAccountInput {
     name: account?.name ?? "WebDAV 同步",
     purpose: "sync",
     preset: account?.preset ?? "nextcloud",
-    baseUrl: account?.baseUrl ?? DEFAULT_NEXTCLOUD_URL,
+    baseUrl: account?.baseUrl ?? "",
     bookRootHref: "",
     syncHref: account?.syncHref || DEFAULT_SYNC_HREF,
     username: account?.username ?? "",
@@ -97,8 +97,6 @@ export function SyncScreen() {
     setForm((draft) => {
       if (draft.preset === preset) return;
       draft.preset = preset;
-      if (preset === "custom" && draft.baseUrl === DEFAULT_NEXTCLOUD_URL) draft.baseUrl = "";
-      if (preset === "nextcloud" && !draft.baseUrl) draft.baseUrl = DEFAULT_NEXTCLOUD_URL;
     });
   }
 
@@ -289,7 +287,7 @@ export function SyncScreen() {
                   <input value={form.name} onInput={(event) => setForm((draft) => { draft.name = event.currentTarget.value; })} />
                 </label>
                 <label>伺服器網址
-                  <input type="url" value={form.baseUrl} placeholder={form.preset === "nextcloud" ? DEFAULT_NEXTCLOUD_URL : "https://host/dav/"} required={form.preset === "custom"}
+                  <input type="url" value={form.baseUrl} placeholder={form.preset === "nextcloud" ? NEXTCLOUD_URL_PLACEHOLDER : "https://host/dav/"} required
                     onInput={(event) => setForm((draft) => { draft.baseUrl = event.currentTarget.value; })} />
                 </label>
                 <label>使用者名稱

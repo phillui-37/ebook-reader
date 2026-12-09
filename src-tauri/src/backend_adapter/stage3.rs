@@ -511,11 +511,7 @@ pub async fn sync_now(
                             reader_core::DavPreset::Nextcloud => "nextcloud",
                             reader_core::DavPreset::Custom => "custom",
                         };
-                        let expected_base = if config.base_url.is_empty() {
-                            reader_core::webdav::DEFAULT_NEXTCLOUD_ORIGIN
-                        } else {
-                            config.base_url.as_str()
-                        };
+                        let expected_base = config.base_url.as_str();
                         let matches = parsed.len() == 6
                             && parsed[1].as_str() == Some(id)
                             && parsed[2].as_str() == Some(preset_str)

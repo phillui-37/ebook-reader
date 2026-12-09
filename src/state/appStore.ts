@@ -35,7 +35,7 @@ import type { RecoveryPreview, UpsertSourceInput } from "../types";
 import { createExternalCheckpoint, createLifecycleSaveCoordinator, dispatchBackNavigation } from "../stage5-lifecycle";
 import { formatPositionSummary, normalizeStage1Platform } from "../presets";
 import { createNavigationGuard, kindleAsinFromUrl, observationMessage, persistablePosition, retainedPosition } from "../stage4-helpers";
-import { applyBookCacheProgress, DEFAULT_NEXTCLOUD_URL, OFFLINE_BOOK_NOTICE, parseIpcErrorCode } from "../stage3-helpers";
+import { applyBookCacheProgress, OFFLINE_BOOK_NOTICE, parseIpcErrorCode } from "../stage3-helpers";
 import { DEV_CHECKS_ENABLED } from "../devChecks";
 
 type LocalLifecycle = {
@@ -458,8 +458,8 @@ export function createAppStore(): AppStoreValue {
     syncTargetId() {
       if (state.syncBackend === "directory") return `directory:${state.syncDirectory.trim()}`;
       const account = state.syncAccounts.find((item) => item.accountId === state.syncAccountId);
-      if (!account) return "webdav";
-      const url = new URL(account.baseUrl || DEFAULT_NEXTCLOUD_URL);
+      if (!account || !account.baseUrl.trim()) return "webdav";
+      const url = new URL(account.baseUrl);
       return JSON.stringify(["webdav", account.accountId, account.preset, url.href, account.username, account.syncHref]);
     },
 

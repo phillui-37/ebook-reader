@@ -2,7 +2,7 @@ import type { CacheWebDavBookInput, RecoveryPreview } from "../types";
 import { createEffect, createMemo, createSignal, createStore, flush, For, onCleanup, Show, useContext } from "solid-js";
 import { BookCacheProgress } from "../components/BookCacheProgress";
 import { ipc, type DavAccountPublic, type DavDirectoryEntry, type DavPreset, type SaveDavAccountInput } from "../ipc";
-import { applyDavCacheResult, buildNextcloudDavUrl, confirmRecovery, createOperationScope, davReadOptions, DEFAULT_NEXTCLOUD_URL, OFFLINE_BOOK_NOTICE, validateCustomDavUrl } from "../stage3-helpers";
+import { applyDavCacheResult, buildNextcloudDavUrl, confirmRecovery, createOperationScope, davReadOptions, NEXTCLOUD_URL_PLACEHOLDER, OFFLINE_BOOK_NOTICE, validateCustomDavUrl } from "../stage3-helpers";
 import { AppStoreContext } from "../state/appStore";
 import { buildImportedSourceMap, filterSortDavEntries, isSupportedBookEntry, normalizeDavDirHref, normalizeDavHref, selectableHrefs, shouldCancelLongPress, toggleHrefSelection, type DavFormatFilter, type DavLocalFilter, type DavSort } from "../webdav-helpers";
 
@@ -12,7 +12,7 @@ function accountFields(account?: DavAccountPublic): SaveDavAccountInput {
     name: account?.name ?? "WebDAV 書庫",
     purpose: "books",
     preset: account?.preset ?? "nextcloud",
-    baseUrl: account?.baseUrl ?? DEFAULT_NEXTCLOUD_URL,
+    baseUrl: account?.baseUrl ?? "",
     bookRootHref: account?.bookRootHref ?? "/",
     syncHref: "",
     username: account?.username ?? "",
@@ -188,8 +188,6 @@ export function WebDavScreen() {
     setForm((draft) => {
       if (draft.preset === preset) return;
       draft.preset = preset;
-      if (preset === "custom" && draft.baseUrl === DEFAULT_NEXTCLOUD_URL) draft.baseUrl = "";
-      if (preset === "nextcloud" && !draft.baseUrl) draft.baseUrl = DEFAULT_NEXTCLOUD_URL;
     });
   }
 
@@ -469,7 +467,7 @@ export function WebDavScreen() {
                 <input value={form.name} onInput={(event) => setForm((draft) => { draft.name = event.currentTarget.value; })} />
               </label>
               <label>伺服器網址
-                <input type="url" value={form.baseUrl} placeholder={form.preset === "nextcloud" ? DEFAULT_NEXTCLOUD_URL : "https://host/dav/"} required={form.preset === "custom"}
+                <input type="url" value={form.baseUrl} placeholder={form.preset === "nextcloud" ? NEXTCLOUD_URL_PLACEHOLDER : "https://host/dav/"} required
                   onInput={(event) => setForm((draft) => { draft.baseUrl = event.currentTarget.value; })} />
               </label>
               <label>使用者名稱

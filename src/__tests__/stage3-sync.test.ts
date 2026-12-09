@@ -6,7 +6,7 @@ import { ipc, onBookCacheProgress } from "../ipc.ts";
 import { createMockStage3 } from "../mock-stage3.ts";
 import { mockSetRemotePosition } from "../mock.ts";
 import {
-  applyBookCacheProgress, applyDavCacheResult, buildNextcloudDavUrl, DEFAULT_NEXTCLOUD_URL, DEFAULT_SYNC_HREF,
+  applyBookCacheProgress, applyDavCacheResult, buildNextcloudDavUrl, DEFAULT_SYNC_HREF, NEXTCLOUD_URL_PLACEHOLDER,
   confirmRecovery, createOperationScope, davReadOptions, formatSyncConflict, manualChecksWebdavHref,
   parseIpcErrorCode, validateCustomDavUrl,
 } from "../stage3-helpers.ts";
@@ -14,9 +14,10 @@ import { resolveDevChecksEnabled } from "../devChecks.ts";
 import { checkDevChecksBundle, DEV_CHECKS_BUNDLE_MARKERS } from "../../scripts/check-dev-checks-gate.mjs";
 import type { BookCacheProgress, SaveDavAccountInput, SourcePosition, WorkSummary } from "../types.ts";
 
+const TEST_NEXTCLOUD_URL = "https://cloud.example.com/";
 const CONFIG: SaveDavAccountInput = {
   accountId: "test-main", name: "Test DAV", preset: "nextcloud",
-  baseUrl: DEFAULT_NEXTCLOUD_URL, username: "lee", bookRootHref: "/", syncHref: DEFAULT_SYNC_HREF,
+  baseUrl: TEST_NEXTCLOUD_URL, username: "lee", bookRootHref: "/", syncHref: DEFAULT_SYNC_HREF,
 };
 const SOURCE_ID = "s-sample-local-epub";
 const MOCK_TIME = "2026-12-02T12:00:00.000Z";
@@ -37,8 +38,9 @@ function position(chapter: number): SourcePosition {
 }
 
 test("Nextcloud preview preserves installation paths and percent-encodes the username", () => {
-  assert.equal(buildNextcloudDavUrl("", "reader"), DEFAULT_NEXTCLOUD_URL + "remote.php/dav/files/reader/");
-  assert.equal(buildNextcloudDavUrl(DEFAULT_NEXTCLOUD_URL, "reader"), DEFAULT_NEXTCLOUD_URL + "remote.php/dav/files/reader/");
+  assert.equal(NEXTCLOUD_URL_PLACEHOLDER, TEST_NEXTCLOUD_URL);
+  assert.throws(() => buildNextcloudDavUrl("", "reader"), /\[invalidDavPath\]/u);
+  assert.equal(buildNextcloudDavUrl(TEST_NEXTCLOUD_URL, "reader"), TEST_NEXTCLOUD_URL + "remote.php/dav/files/reader/");
   assert.equal(buildNextcloudDavUrl("https://host/cloud/", "山 @a/b+!"), "https://host/cloud/remote.php/dav/files/%E5%B1%B1%20%40a%2Fb%2B%21/");
   assert.equal(buildNextcloudDavUrl("https://host/cloud/remote.php/dav/files/lee", "lee"), "https://host/cloud/remote.php/dav/files/lee/");
   assert.throws(() => buildNextcloudDavUrl("https://host/", ".."), /\[invalidDavPath\]/u);
@@ -67,6 +69,7 @@ test("DAV account IPC redacts credentials and retains a blank credential only fo
     assert.equal(JSON.stringify(entry).includes(secret), false);
   }
   assert.equal((await ipc.saveWebdavConfig({ ...CONFIG, baseUrl: "https://CLOUD.example.com:443/cloud", secret: "" })).hasCredential, true);
+  await assert.rejects(ipc.saveWebdavConfig({ ...CONFIG, baseUrl: "", secret }), /\[invalidDavPath\]/u);
   assert.equal((await ipc.saveWebdavConfig({ ...CONFIG, username: "another", secret: "" })).hasCredential, false);
   await ipc.saveWebdavConfig({ ...CONFIG, secret });
   assert.equal((await ipc.saveWebdavConfig({ ...CONFIG, baseUrl: "https://other.example/", secret: "" })).hasCredential, false);

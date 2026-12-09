@@ -331,7 +331,7 @@ export function createMockStage3(
       if (old && old.purpose !== purpose) {
         throw error("preconditionFailed", "無法變更既有 WebDAV 設定的用途。");
       }
-      const url = validateCustomDavUrl(baseUrl || (preset === "nextcloud" ? buildNextcloudDavUrl("", username) : ""), Boolean(username || secret));
+      const url = validateCustomDavUrl(baseUrl, preset === "nextcloud" || Boolean(username || secret));
       const endpoint = preset === "nextcloud" ? buildNextcloudDavUrl(baseUrl, username) : url.href;
       safeHref(bookRootHref);
       safeHref(syncHref);

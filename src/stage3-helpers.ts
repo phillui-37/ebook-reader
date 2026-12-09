@@ -1,6 +1,6 @@
 import type { BookCacheProgress, CachedBookEntry, DavDirectoryEntry, RecoveryConfirmation, RecoveryPreview, SyncConflictRecord } from "./types.ts";
 
-export const DEFAULT_NEXTCLOUD_URL = "https://cloud.example.com/";
+export const NEXTCLOUD_URL_PLACEHOLDER = "https://cloud.example.com/";
 export const DEFAULT_SYNC_HREF = "/.shuyu/progress-v1.json";
 export const MANUAL_CHECKS_SUBDIR = "dev-checks";
 export const MANUAL_CHECKS_FILENAME = "manual-checks-v1.json";
@@ -39,7 +39,7 @@ export function buildNextcloudDavUrl(serverUrl: string, username: string): strin
   if (!username || username === "." || username === "..") {
     throw new Error("[invalidDavPath] 請輸入 Nextcloud 使用者名稱。");
   }
-  const url = validateCustomDavUrl(serverUrl || DEFAULT_NEXTCLOUD_URL, true);
+  const url = validateCustomDavUrl(serverUrl.trim(), true);
   const collection = "/remote.php/dav/files";
   const path = url.pathname.replace(/\/+$/u, "");
   const encoded = encodeURIComponent(username).replace(/[!'()*]/gu, (ch) =>

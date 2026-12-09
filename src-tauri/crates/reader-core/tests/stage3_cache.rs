@@ -216,10 +216,25 @@ fn migration_preserves_stage2_database_and_account_updates_keep_secret() {
     let store = ReaderStore::open(&path, None).unwrap();
     let input = |secret: &str, clear_secret| DavAccountInput {
         account_id: "account".into(), name: "Nextcloud".into(), purpose: DavAccountPurpose::Books,
-        preset: DavPreset::Nextcloud, base_url: String::new(), book_root_href: String::new(),
+        preset: DavPreset::Nextcloud, base_url: "https://cloud.example.com/".into(), book_root_href: String::new(),
         sync_href: "progress-v1.json".into(), username: "name+字@domain".into(),
         secret: secret.into(), clear_secret,
     };
+    assert!(matches!(
+        store.save_dav_account(DavAccountInput { base_url: String::new(), ..input("password", false) }),
+        Err(CoreError::InvalidDavPath)
+    ));
+    assert!(matches!(
+        collection_url(&WebDavConfig {
+            base_url: String::new(),
+            book_root_href: String::new(),
+            sync_href: String::new(),
+            username: "reader".into(),
+            secret: String::new(),
+            preset: DavPreset::Nextcloud,
+        }),
+        Err(CoreError::InvalidDavPath)
+    ));
     assert!(store.save_dav_account(input("password", false)).unwrap().has_credential);
     assert!(store.save_dav_account(input("", false)).unwrap().has_credential);
     let config = store.dav_config("account").unwrap().unwrap();

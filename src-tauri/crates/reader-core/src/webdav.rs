@@ -10,8 +10,6 @@ use crate::sync::ExpectedRevision;
 use crate::types::{DavConnectionStatus, DavDownloadMeta, DavEntry, DavPreset};
 use crate::CoreError;
 
-pub const DEFAULT_NEXTCLOUD_ORIGIN: &str = "https://cloud.example.com/";
-
 #[derive(Clone)]
 pub struct WebDavConfig {
     pub base_url: String,
@@ -39,11 +37,7 @@ fn http_url(value: &str) -> Result<Url, CoreError> {
 }
 
 pub(crate) fn base_url(config: &WebDavConfig) -> Result<Url, CoreError> {
-    http_url(if config.base_url.is_empty() && config.preset == DavPreset::Nextcloud {
-        DEFAULT_NEXTCLOUD_ORIGIN
-    } else {
-        &config.base_url
-    })
+    http_url(&config.base_url)
 }
 
 pub fn collection_url(config: &WebDavConfig) -> Result<Url, CoreError> {
