@@ -781,3 +781,58 @@ test("android packaging replaces unsupported JAVA_HOME (e.g. JDK 27) with a Grad
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+function extractGradleBlock(source: string, headerPattern: RegExp): string {
+  const match = headerPattern.exec(source);
+  assert.ok(match, `Missing Gradle block matching ${headerPattern}`);
+  const openIdx = source.indexOf("{", match.index);
+  assert.ok(openIdx >= 0, `Missing opening brace for ${headerPattern}`);
+  let depth = 0;
+  for (let i = openIdx; i < source.length; i++) {
+    if (source[i] === "{") depth++;
+    else if (source[i] === "}") {
+      depth--;
+      if (depth === 0) return source.slice(openIdx, i + 1);
+    }
+  }
+  throw new Error(`Unclosed Gradle block for ${headerPattern}`);
+}
+
+test("Android debug build uses .debug applicationIdSuffix for side-by-side coexistence", () => {
+  const root = process.cwd();
+  const tauriConf = JSON.parse(
+    fs.readFileSync(path.join(root, "src-tauri/tauri.conf.json"), "utf8"),
+  ) as { identifier?: string; bundle?: { android?: { debugApplicationIdSuffix?: string } } };
+  assert.equal(tauriConf.identifier, "xyz.kgyproduction.shuyu");
+  assert.equal(tauriConf.bundle?.android?.debugApplicationIdSuffix, ".debug");
+
+  const appGradle = fs.readFileSync(
+    path.join(root, "src-tauri/gen/android/app/build.gradle.kts"),
+    "utf8",
+  );
+  assert.match(appGradle, /namespace\s*=\s*"xyz\.kgyproduction\.shuyu"/);
+  assert.match(appGradle, /applicationId\s*=\s*"xyz\.kgyproduction\.shuyu"/);
+
+  const debugBlock = extractGradleBlock(appGradle, /getByName\(\s*"debug"\s*\)\s*\{/);
+  const releaseBlock = extractGradleBlock(appGradle, /getByName\(\s*"release"\s*\)\s*\{/);
+  assert.match(debugBlock, /applicationIdSuffix\s*=\s*"\.debug"/);
+  assert.doesNotMatch(releaseBlock, /applicationIdSuffix/);
+
+  const manifestXml = fs.readFileSync(
+    path.join(root, "src-tauri/gen/android/app/src/main/AndroidManifest.xml"),
+    "utf8",
+  );
+  assert.match(manifestXml, /android:authorities="\$\{applicationId\}\.fileprovider"/);
+
+  const mainStrings = fs.readFileSync(
+    path.join(root, "src-tauri/gen/android/app/src/main/res/values/strings.xml"),
+    "utf8",
+  );
+  const debugStrings = fs.readFileSync(
+    path.join(root, "src-tauri/gen/android/app/src/debug/res/values/strings.xml"),
+    "utf8",
+  );
+  assert.match(mainStrings, /<string name="app_name">"Shuyu"<\/string>/);
+  assert.match(debugStrings, /<string name="app_name">"Shuyu Debug"<\/string>/);
+  assert.match(debugStrings, /<string name="main_activity_title">"Shuyu Debug"<\/string>/);
+});
